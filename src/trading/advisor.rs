@@ -24,7 +24,7 @@ use crate::{
 };
 
 use super::datalake::{MarketHistoricalFeatures, market_feature_key};
-use super::octobot::{MarketSnapshot, OctobotPortfolio};
+use super::octobot::{CurrencyBalance, MarketSnapshot, OctobotPortfolio};
 use super::refiner::ResearchContext;
 
 const TRADING_ADVISORY_OUTPUT_TOKENS_DEFAULT: u32 = 2_048;
@@ -34,6 +34,8 @@ const TRADING_CONTEXT_WINDOW_TOKENS: usize = 16_384;
 const TRADING_PROMPT_SAFETY_MARGIN_TOKENS: usize = 512;
 const TRADING_CHARS_PER_TOKEN: usize = 3;
 const TRADING_CHUNK_OVERHEAD_CHARS: usize = 1_024;
+/// A venue needs at least this much valued balance to count as funded.
+const PORTFOLIO_DUST_THRESHOLD_USD: f64 = 1.0;
 
 // ---------------------------------------------------------------------------
 // Domain types
@@ -200,6 +202,7 @@ impl TradingAdvisor {
         let ranked_snapshots = rank_advisory_candidates_with_history(
             market_snapshots,
             historical_features,
+            &funded_exchanges(portfolio),
             self.candidate_limit,
         );
         let prompt =
@@ -407,14 +410,61 @@ async fn collect_advice_wave(
 /// are retained with stable lexical tie-breaking.
 #[cfg(test)]
 fn rank_advisory_candidates(snapshots: &[MarketSnapshot], limit: usize) -> Vec<MarketSnapshot> {
-    rank_advisory_candidates_with_history(snapshots, &HashMap::new(), limit)
+    rank_advisory_candidates_with_history(snapshots, &HashMap::new(), &HashSet::new(), limit)
 }
 
+/// Whether a row carries real 24h statistics rather than missing ones.
+fn has_real_24h_stats(snapshot: &MarketSnapshot) -> bool {
+    snapshot
+        .price_change_pct_24h
+        .is_some_and(|value| value.is_finite())
+        && snapshot.volume_24h.is_some_and(|value| value.is_finite())
+}
+
+/// USD value of one balance, taking a stablecoin at face value when OctoBot
+/// did not price it.
+fn balance_value_usd(asset: &str, balance: &CurrencyBalance) -> Option<f64> {
+    balance
+        .value_usd
+        .or_else(|| super::is_stablecoin(asset).then_some(balance.total))
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+/// Lower-cased venues whose valued balances reach the dust threshold.
+fn funded_exchanges(portfolio: &OctobotPortfolio) -> HashSet<String> {
+    portfolio
+        .exchange_currencies
+        .iter()
+        .filter(|(_, balances)| {
+            balances
+                .iter()
+                .filter_map(|(asset, balance)| balance_value_usd(asset, balance))
+                .sum::<f64>()
+                >= PORTFOLIO_DUST_THRESHOLD_USD
+        })
+        .map(|(exchange, _)| exchange.trim().to_ascii_lowercase())
+        .collect()
+}
+
+/// Rows are ordered by evidence first and score second. A funded venue with
+/// real 24h statistics comes first, then any row with real statistics, then
+/// rows whose statistics are missing. The candidate set and limit are
+/// unchanged; only the order in which rows reach the bounded prompt changes.
 fn rank_advisory_candidates_with_history(
     snapshots: &[MarketSnapshot],
     historical_features: &HashMap<String, MarketHistoricalFeatures>,
+    funded_exchanges: &HashSet<String>,
     limit: usize,
 ) -> Vec<MarketSnapshot> {
+    let evidence_tier = |snapshot: &MarketSnapshot| {
+        let funded = funded_exchanges.contains(&snapshot.exchange.trim().to_ascii_lowercase());
+        match (has_real_24h_stats(snapshot), funded) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        }
+    };
     let mut ranked = snapshots
         .iter()
         .filter(|snapshot| snapshot.price.is_finite() && snapshot.price > 0.0)
@@ -450,8 +500,9 @@ fn rank_advisory_candidates_with_history(
                 ((snapshot.volume_24h.unwrap_or(0.0) + 1.0).ln() / 20.0).clamp(0.0, 1.0);
             (movement * 0.40 + history * 0.35 + liquidity * 0.25).clamp(0.0, 1.0)
         };
-        score(right)
-            .total_cmp(&score(left))
+        evidence_tier(left)
+            .cmp(&evidence_tier(right))
+            .then_with(|| score(right).total_cmp(&score(left)))
             .then_with(|| left.exchange.cmp(&right.exchange))
             .then_with(|| left.symbol.cmp(&right.symbol))
     });
@@ -942,36 +993,38 @@ fn build_advisory_prompt(
             .take(10)
             .enumerate()
             .map(|(index, s)| {
-                let trend = match s.price_change_pct_24h {
-                    Some(p) if p > 3.0 => "↑↑",
-                    Some(p) if p > 0.5 => "↑",
-                    Some(p) if p < -3.0 => "↓↓",
-                    Some(p) if p < -0.5 => "↓",
-                    _ => "→",
+                let change = s.price_change_pct_24h.filter(|value| value.is_finite());
+                let trend = match change {
+                    Some(p) if p > 3.0 => " ↑↑",
+                    Some(p) if p > 0.5 => " ↑",
+                    Some(p) if p < -3.0 => " ↓↓",
+                    Some(p) if p < -0.5 => " ↓",
+                    Some(_) => " →",
+                    None => "",
                 };
                 let historical = historical_features
                     .get(&market_feature_key(&s.exchange, &s.symbol))
                     .map(|features| {
                         format!(
-                            ", hist[m_short={:.2}% m_mid={:.2}% m_long={:.2}% vol={:.2}% dd={:.2}% v_reg={:.2}x]",
-                            features.momentum_short_pct.unwrap_or(0.0),
-                            features.momentum_mid_pct.unwrap_or(0.0),
-                            features.momentum_long_pct.unwrap_or(0.0),
-                            features.volatility_pct.unwrap_or(0.0),
-                            features.drawdown_pct.unwrap_or(0.0),
-                            features.volume_ratio_short_long.unwrap_or(1.0),
+                            ", hist[m_short={} m_mid={} m_long={} vol={} dd={} v_reg={}]",
+                            prompt_stat(features.momentum_short_pct, "%"),
+                            prompt_stat(features.momentum_mid_pct, "%"),
+                            prompt_stat(features.momentum_long_pct, "%"),
+                            prompt_stat(features.volatility_pct, "%"),
+                            prompt_stat(features.drawdown_pct, "%"),
+                            prompt_stat(features.volume_ratio_short_long, "x"),
                         )
                     })
                     .unwrap_or_default();
                 format!(
-                    "  rank={}: {}/{}: price={:.4}, 24h_chg={:.2}% {}, vol24h={:.2}{}",
+                    "  rank={}: {}/{}: price={:.4}, 24h_chg={}{}, vol24h={}{}",
                     index + 1,
                     s.exchange,
                     s.symbol,
                     s.price,
-                    s.price_change_pct_24h.unwrap_or(0.0),
+                    prompt_stat(change, "%"),
                     trend,
-                    s.volume_24h.unwrap_or(0.0),
+                    prompt_stat(s.volume_24h, ""),
                     historical,
                 )
             })
@@ -1047,6 +1100,15 @@ fn build_advisory_prompt(
     format!(
         "MARKET DATA:\n{market_section}\n\nPORTFOLIO:\n{portfolio_section}\n\nRESEARCH:\n{research_section}\n\nProvide your trading recommendation as JSON."
     )
+}
+
+/// Render an optional statistic for the prompt. A missing value is "n/a":
+/// rendering it as zero told advisors the market was flat with no volume.
+fn prompt_stat(value: Option<f64>, unit: &str) -> String {
+    value
+        .filter(|value| value.is_finite())
+        .map(|value| format!("{value:.2}{unit}"))
+        .unwrap_or_else(|| "n/a".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1699,6 +1761,105 @@ mod tests {
         );
         assert_eq!(consensus.vote_distribution["partial_evidence"], true);
         assert!(consensus.confidence < 0.8);
+    }
+
+    fn balance(total: f64, value_usd: Option<f64>) -> CurrencyBalance {
+        CurrencyBalance {
+            free: total,
+            locked: 0.0,
+            total,
+            value_usd,
+        }
+    }
+
+    fn market(
+        exchange: &str,
+        symbol: &str,
+        change: Option<f64>,
+        volume: Option<f64>,
+    ) -> MarketSnapshot {
+        MarketSnapshot {
+            exchange: exchange.to_string(),
+            symbol: symbol.to_string(),
+            price: 10.0,
+            price_change_pct_24h: change,
+            volume_24h: volume,
+            ..MarketSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn advisory_prompt_renders_missing_stats_as_unknown_not_zero() {
+        let snapshots = vec![
+            market("binance", "BTC/USDT", Some(-0.55), Some(1_234.5)),
+            market("bitget", "XRP/USDT", None, None),
+        ];
+        let features = HashMap::from([(
+            market_feature_key("binance", "BTC/USDT"),
+            MarketHistoricalFeatures {
+                momentum_short_pct: Some(-0.12),
+                volatility_pct: Some(0.4),
+                ..MarketHistoricalFeatures::default()
+            },
+        )]);
+        let prompt = build_advisory_prompt(
+            &snapshots,
+            &features,
+            &ResearchContext::empty("crypto"),
+            &OctobotPortfolio::default(),
+        );
+        assert!(prompt.contains(
+            "binance/BTC/USDT: price=10.0000, 24h_chg=-0.55% ↓, vol24h=1234.50, \
+             hist[m_short=-0.12% m_mid=n/a m_long=n/a vol=0.40% dd=n/a v_reg=n/a]"
+        ));
+        assert!(prompt.contains("bitget/XRP/USDT: price=10.0000, 24h_chg=n/a, vol24h=n/a\n"));
+        assert!(
+            !prompt.contains("0.00%"),
+            "missing values must not read as zero"
+        );
+        assert!(!prompt.contains("vol24h=0.00"));
+    }
+
+    #[test]
+    fn advisory_ranking_puts_funded_venues_with_real_stats_first_without_dropping_rows() {
+        let snapshots = vec![
+            market("kucoin", "DOGE/USDT", None, None),
+            market("binance", "SOL/USDT", None, None),
+            market("bitget", "PEPE/USDT", Some(25.0), Some(9.0e12)),
+            market("binance", "BTC/USDT", Some(-0.55), Some(1_000.0)),
+        ];
+        let portfolio = OctobotPortfolio {
+            exchange_currencies: HashMap::from([
+                (
+                    "Binance".to_string(),
+                    HashMap::from([("USDT".to_string(), balance(30.0, None))]),
+                ),
+                (
+                    "kucoin".to_string(),
+                    HashMap::from([("HELLO".to_string(), balance(100.0, Some(0.03)))]),
+                ),
+            ]),
+            ..OctobotPortfolio::default()
+        };
+        let funded = funded_exchanges(&portfolio);
+        assert_eq!(funded, HashSet::from(["binance".to_string()]));
+        let ranked = rank_advisory_candidates_with_history(&snapshots, &HashMap::new(), &funded, 8);
+        let order = ranked
+            .iter()
+            .map(|snapshot| format!("{}/{}", snapshot.exchange, snapshot.symbol))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            [
+                "binance/BTC/USDT",
+                "bitget/PEPE/USDT",
+                "binance/SOL/USDT",
+                "kucoin/DOGE/USDT"
+            ]
+        );
+        let bounded =
+            rank_advisory_candidates_with_history(&snapshots, &HashMap::new(), &funded, 2);
+        assert_eq!(bounded.len(), 2, "the candidate limit is unchanged");
     }
 
     #[test]
