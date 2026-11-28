@@ -34,8 +34,11 @@ const TRADING_CONTEXT_WINDOW_TOKENS: usize = 16_384;
 const TRADING_PROMPT_SAFETY_MARGIN_TOKENS: usize = 512;
 const TRADING_CHARS_PER_TOKEN: usize = 3;
 const TRADING_CHUNK_OVERHEAD_CHARS: usize = 1_024;
-/// A venue needs at least this much valued balance to count as funded.
+/// Holdings worth less than this are summarised as dust in the prompt, and a
+/// venue needs at least this much valued balance to count as funded.
 const PORTFOLIO_DUST_THRESHOLD_USD: f64 = 1.0;
+const PORTFOLIO_PROMPT_HOLDINGS: usize = 8;
+const PORTFOLIO_PROMPT_UNVALUED_NAMES: usize = 12;
 
 // ---------------------------------------------------------------------------
 // Domain types
@@ -1032,41 +1035,7 @@ fn build_advisory_prompt(
         lines.join("\n")
     };
 
-    let portfolio_section = {
-        let total = portfolio
-            .total_value_usd
-            .map(|v| format!("${v:.2}"))
-            .unwrap_or_else(|| "unknown".to_string());
-        let top: Vec<String> = portfolio
-            .currencies
-            .iter()
-            .filter(|(_, b)| b.total > 0.0)
-            .take(8)
-            .map(|(sym, b)| {
-                format!(
-                    "  {sym}: {:.6} (${:.2})",
-                    b.total,
-                    b.value_usd.unwrap_or(0.0)
-                )
-            })
-            .collect();
-        let unvalued = portfolio
-            .currencies
-            .iter()
-            .filter(|(_, b)| b.total > 0.0 && b.value_usd.is_none())
-            .map(|(sym, _)| sym.as_str())
-            .take(12)
-            .collect::<Vec<_>>();
-        let unvalued_line = if unvalued.is_empty() {
-            "Unvalued holdings: none".to_string()
-        } else {
-            format!("Unvalued holdings: {}", unvalued.join(", "))
-        };
-        format!(
-            "Total portfolio value: {total}\n{unvalued_line}\n{}",
-            top.join("\n")
-        )
-    };
+    let portfolio_section = portfolio_prompt_section(portfolio);
 
     let research_section = if research.is_empty() {
         "No research context available.".to_string()
@@ -1109,6 +1078,94 @@ fn prompt_stat(value: Option<f64>, unit: &str) -> String {
         .filter(|value| value.is_finite())
         .map(|value| format!("{value:.2}{unit}"))
         .unwrap_or_else(|| "n/a".to_string())
+}
+
+/// Holdings are listed by USD value, largest first, so the prompt shows the
+/// positions that carry the exposure. `HashMap` order used to put dust ahead
+/// of them. Dust and unpriced holdings are summarised separately.
+fn portfolio_prompt_section(portfolio: &OctobotPortfolio) -> String {
+    let total = portfolio
+        .total_value_usd
+        .filter(|value| value.is_finite())
+        .map(|value| format!("${value:.2}"))
+        .unwrap_or_else(|| "unknown".to_string());
+    let mut holdings = Vec::new();
+    let (mut dust_count, mut dust_usd) = (0usize, 0.0_f64);
+    let mut unvalued = Vec::new();
+    for (symbol, balance) in &portfolio.currencies {
+        if !(balance.total.is_finite() && balance.total > 0.0) {
+            continue;
+        }
+        match balance
+            .value_usd
+            .filter(|value| value.is_finite() && *value >= 0.0)
+        {
+            Some(value) if value >= PORTFOLIO_DUST_THRESHOLD_USD => {
+                holdings.push((symbol.as_str(), balance.total, value));
+            }
+            Some(value) => {
+                dust_count += 1;
+                dust_usd += value;
+            }
+            None => unvalued.push(symbol.as_str()),
+        }
+    }
+    holdings.sort_by(|left, right| right.2.total_cmp(&left.2).then_with(|| left.0.cmp(right.0)));
+    unvalued.sort_unstable();
+
+    let mut lines = vec![
+        format!("Total portfolio value: {total}"),
+        format!(
+            "Holdings of ${PORTFOLIO_DUST_THRESHOLD_USD:.2} or more, largest first: {}",
+            holdings.len()
+        ),
+    ];
+    lines.extend(
+        holdings
+            .iter()
+            .take(PORTFOLIO_PROMPT_HOLDINGS)
+            .map(|(symbol, amount, value)| format!("  {symbol}: {amount:.6} (${value:.2})")),
+    );
+    if let Some(rest) = holdings
+        .get(PORTFOLIO_PROMPT_HOLDINGS..)
+        .filter(|rest| !rest.is_empty())
+    {
+        lines.push(format!(
+            "  {} smaller {} totalling ${:.2}",
+            rest.len(),
+            if rest.len() == 1 {
+                "holding"
+            } else {
+                "holdings"
+            },
+            rest.iter().map(|(_, _, value)| value).sum::<f64>()
+        ));
+    }
+    lines.push(if dust_count == 0 {
+        format!("Dust holdings under ${PORTFOLIO_DUST_THRESHOLD_USD:.2}: none")
+    } else {
+        format!(
+            "Dust holdings under ${PORTFOLIO_DUST_THRESHOLD_USD:.2}: {dust_count} totalling ${dust_usd:.2}"
+        )
+    });
+    lines.push(if unvalued.is_empty() {
+        "Unvalued holdings (no USD price): none".to_string()
+    } else {
+        let more = unvalued
+            .len()
+            .saturating_sub(PORTFOLIO_PROMPT_UNVALUED_NAMES);
+        format!(
+            "Unvalued holdings (no USD price): {} ({}{})",
+            unvalued.len(),
+            unvalued[..unvalued.len().min(PORTFOLIO_PROMPT_UNVALUED_NAMES)].join(", "),
+            if more > 0 {
+                format!(", and {more} more")
+            } else {
+                String::new()
+            }
+        )
+    });
+    lines.join("\n")
 }
 
 // ---------------------------------------------------------------------------
@@ -1860,6 +1917,49 @@ mod tests {
         let bounded =
             rank_advisory_candidates_with_history(&snapshots, &HashMap::new(), &funded, 2);
         assert_eq!(bounded.len(), 2, "the candidate limit is unchanged");
+    }
+
+    #[test]
+    fn portfolio_section_lists_largest_holdings_and_summarises_dust_and_unvalued() {
+        let mut currencies = HashMap::from([
+            ("A".to_string(), balance(3.2, None)),
+            ("HELLO".to_string(), balance(410.0, Some(0.03))),
+            ("QNT".to_string(), balance(0.004, Some(0.45))),
+            ("BONK".to_string(), balance(9_000.0, Some(0.12))),
+            ("SOL".to_string(), balance(0.31, Some(41.2))),
+            ("XRP".to_string(), balance(11.0, Some(23.75))),
+            ("ETH".to_string(), balance(0.019, Some(58.1))),
+            ("ADA".to_string(), balance(28.0, Some(11.4))),
+            ("USDT".to_string(), balance(30.55, Some(30.55))),
+            ("EMPTY".to_string(), balance(0.0, Some(0.0))),
+        ]);
+        for (index, value) in [5.0, 4.0, 3.0, 2.0, 1.5].into_iter().enumerate() {
+            currencies.insert(format!("ALT{index}"), balance(1.0, Some(value)));
+        }
+        let section = portfolio_prompt_section(&OctobotPortfolio {
+            currencies,
+            total_value_usd: Some(181.1),
+            ..OctobotPortfolio::default()
+        });
+        let lines = section.lines().collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                "Total portfolio value: $181.10",
+                "Holdings of $1.00 or more, largest first: 10",
+                "  ETH: 0.019000 ($58.10)",
+                "  SOL: 0.310000 ($41.20)",
+                "  USDT: 30.550000 ($30.55)",
+                "  XRP: 11.000000 ($23.75)",
+                "  ADA: 28.000000 ($11.40)",
+                "  ALT0: 1.000000 ($5.00)",
+                "  ALT1: 1.000000 ($4.00)",
+                "  ALT2: 1.000000 ($3.00)",
+                "  2 smaller holdings totalling $3.50",
+                "Dust holdings under $1.00: 3 totalling $0.60",
+                "Unvalued holdings (no USD price): 1 (A)",
+            ]
+        );
     }
 
     #[test]
