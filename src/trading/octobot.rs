@@ -1984,7 +1984,7 @@ impl OctobotClient {
             let Some(graph) = self.get_optional_json(&graph_path, "price graph").await? else {
                 return Ok(None);
             };
-            if let Some(snapshot) = parse_graph_snapshot(exchange, symbol, &graph) {
+            if let Some(snapshot) = parse_graph_snapshot(exchange, symbol, &time_frame, &graph) {
                 return Ok(Some(snapshot));
             }
             if let Some(error) = graph_error_message(&graph) {
@@ -2893,40 +2893,179 @@ fn parse_ticker_snapshot(exchange: &str, symbol: &str, body: &Value) -> MarketSn
     }
 }
 
-fn parse_graph_snapshot(exchange: &str, symbol: &str, body: &Value) -> Option<MarketSnapshot> {
-    let candles = body.get("candles").unwrap_or(&Value::Null);
-    let closes = value_array(candles, "close");
-    if closes.as_ref().is_none_or(Vec::is_empty) {
-        return None;
+const TRAILING_DAY_SECONDS: f64 = 86_400.0;
+
+/// OHLCV fields of one candle that a trailing-day aggregate needs.
+#[derive(Clone, Copy, Debug)]
+struct DayCandle {
+    close: f64,
+    high: Option<f64>,
+    low: Option<f64>,
+    volume: Option<f64>,
+}
+
+/// The `*_24h` fields of a snapshot, aggregated over one trailing day.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct TrailingDayStats {
+    price_change_pct: Option<f64>,
+    volume: Option<f64>,
+    high: Option<f64>,
+    low: Option<f64>,
+}
+
+impl TrailingDayStats {
+    /// `reference_close` is the last close at or before the start of the day
+    /// and `window` holds every candle inside the day, newest last.
+    ///
+    /// Without a reference the series does not span a full day. Nothing is
+    /// reported then, because a shorter window labelled "24h" understates
+    /// volume and range. Volume, high and low also need every candle in the
+    /// window to carry that field, so a gap is not mistaken for a quiet hour.
+    fn from_window(reference_close: Option<f64>, window: &[DayCandle]) -> Self {
+        let reference_close = reference_close.filter(|close| close.is_finite() && *close > 0.0);
+        let (Some(reference_close), Some(latest)) = (reference_close, window.last()) else {
+            return Self::default();
+        };
+        let extreme = |field: fn(&DayCandle) -> Option<f64>, pick: fn(f64, f64) -> f64| {
+            window
+                .iter()
+                .map(field)
+                .collect::<Option<Vec<_>>>()
+                .and_then(|values| values.into_iter().reduce(pick))
+        };
+        Self {
+            price_change_pct: Some((latest.close - reference_close) / reference_close * 100.0),
+            volume: window.iter().map(|candle| candle.volume).sum(),
+            high: extreme(|candle| candle.high, f64::max),
+            low: extreme(|candle| candle.low, f64::min),
+        }
     }
-    let highs = value_array(candles, "high");
-    let lows = value_array(candles, "low");
-    let volumes = value_array(candles, "volume").or_else(|| value_array(candles, "vol"));
-    let price = closes
-        .as_ref()
-        .and_then(|values| values.last().copied())
-        .unwrap_or(0.0);
-    let first_close = closes.as_ref().and_then(|values| values.first().copied());
-    let price_change_pct_24h = first_close
-        .filter(|first| first.abs() > f64::EPSILON)
-        .map(|first| ((price - first) / first) * 100.0);
+}
+
+fn candle_number(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+}
+
+fn candle_open_time(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .map(normalise_unix_timestamp)
+        .or_else(|| value.as_str().and_then(parse_dashboard_time_to_ts))
+        .filter(|value| value.is_finite() && *value > 0.0)
+}
+
+/// Build a live snapshot from OctoBot's dashboard price graph.
+///
+/// The live graph returns every candle OctoBot holds for the watched pair,
+/// often weeks of 1h candles, so the `*_24h` fields use only the trailing
+/// day. The change is measured from the close 24h before the newest candle.
+/// Volume, high and low cover the candles inside that day. The day is
+/// measured back from the newest candle, not the wall clock, because the
+/// dashboard renders candle times in OctoBot's local timezone. A graph with
+/// no `time` column falls back to the watched time frame's candle spacing.
+fn parse_graph_snapshot(
+    exchange: &str,
+    symbol: &str,
+    time_frame: &str,
+    body: &Value,
+) -> Option<MarketSnapshot> {
+    let candles = body.get("candles").unwrap_or(&Value::Null);
+    let closes = candles.get("close").and_then(Value::as_array)?;
+    // Columns are row-aligned. A column of a different length cannot be
+    // matched to its closes, so it is ignored rather than guessed.
+    let column = |key: &str| {
+        candles
+            .get(key)
+            .and_then(Value::as_array)
+            .filter(|values| values.len() == closes.len())
+    };
+    let times = column("time");
+    let highs = column("high");
+    let lows = column("low");
+    let volumes = column("volume").or_else(|| column("vol"));
+    let rows = closes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, close)| {
+            let field = |values: Option<&Vec<Value>>| {
+                values.and_then(|values| candle_number(&values[index]))
+            };
+            Some((
+                times.and_then(|values| candle_open_time(&values[index])),
+                DayCandle {
+                    close: candle_number(close)?,
+                    high: field(highs),
+                    low: field(lows),
+                    volume: field(volumes),
+                },
+            ))
+        })
+        .collect::<Vec<_>>();
+    let price = rows.last()?.1.close;
+    let stats = if times.is_some() {
+        trailing_day_stats_by_time(&rows)
+    } else {
+        trailing_day_stats_by_frame(&rows, time_frame)
+    };
     Some(MarketSnapshot {
         exchange: exchange.to_string(),
         symbol: symbol.to_string(),
         price,
         price_change_pct_1h: None,
-        price_change_pct_24h,
-        volume_24h: volumes.as_ref().map(|items| items.iter().sum()),
+        price_change_pct_24h: stats.price_change_pct,
+        volume_24h: stats.volume,
         volume_change_pct: None,
-        high_24h: highs
-            .as_ref()
-            .and_then(|items| items.iter().copied().reduce(f64::max)),
-        low_24h: lows
-            .as_ref()
-            .and_then(|items| items.iter().copied().reduce(f64::min)),
+        high_24h: stats.high,
+        low_24h: stats.low,
         fetched_at: current_unix_timestamp_f64(),
         microstructure: MarketMicrostructure::default(),
     })
+}
+
+fn trailing_day_stats_by_time(rows: &[(Option<f64>, DayCandle)]) -> TrailingDayStats {
+    let Some(latest_open) = rows.last().and_then(|(opened_at, _)| *opened_at) else {
+        return TrailingDayStats::default();
+    };
+    let timed = rows
+        .iter()
+        .filter_map(|(opened_at, candle)| opened_at.map(|opened_at| (opened_at, *candle)))
+        .collect::<Vec<_>>();
+    if timed.windows(2).any(|pair| pair[1].0 <= pair[0].0) {
+        return TrailingDayStats::default();
+    }
+    let day_start = latest_open - TRAILING_DAY_SECONDS;
+    let first_in_day = timed.partition_point(|(opened_at, _)| *opened_at <= day_start);
+    let reference_close = first_in_day
+        .checked_sub(1)
+        .map(|index| timed[index].1.close);
+    let window = timed[first_in_day..]
+        .iter()
+        .map(|(_, candle)| *candle)
+        .collect::<Vec<_>>();
+    TrailingDayStats::from_window(reference_close, &window)
+}
+
+fn trailing_day_stats_by_frame(
+    rows: &[(Option<f64>, DayCandle)],
+    time_frame: &str,
+) -> TrailingDayStats {
+    let step = time_frame_to_seconds(time_frame);
+    if step == 0 || step as f64 > TRAILING_DAY_SECONDS {
+        return TrailingDayStats::default();
+    }
+    let candles_per_day = (TRAILING_DAY_SECONDS as u64).div_ceil(step) as usize;
+    if rows.len() <= candles_per_day {
+        return TrailingDayStats::default();
+    }
+    let first_in_day = rows.len() - candles_per_day;
+    let window = rows[first_in_day..]
+        .iter()
+        .map(|(_, candle)| *candle)
+        .collect::<Vec<_>>();
+    TrailingDayStats::from_window(Some(rows[first_in_day - 1].1.close), &window)
 }
 
 fn parse_graph_history_snapshots(
@@ -2973,6 +3112,10 @@ fn parse_graph_history_snapshots(
             .filter(|value| value.is_finite())
     };
     let mut snapshots = Vec::with_capacity(closes.len());
+    // Raw per-candle values, index-aligned with `snapshots`, from which each
+    // row's trailing-day aggregates are built.
+    let mut accepted_candles: Vec<DayCandle> = Vec::with_capacity(closes.len());
+    let mut first_in_day = 0usize;
     let mut last_timestamp = f64::NEG_INFINITY;
     for (idx, value) in closes.iter().enumerate() {
         let Some(close) = number(value).filter(|value| *value > 0.0) else {
@@ -3001,23 +3144,38 @@ fn parse_graph_history_snapshots(
             continue;
         }
         last_timestamp = fetched_at;
-        // Preserve the existing per-candle optional OHLCV fields. Time-based
-        // features are calculated by the datalake from actual observation times.
-        let price_change_pct_24h = snapshots
-            .iter()
-            .rev()
-            .find(|snapshot: &&MarketSnapshot| snapshot.fetched_at <= fetched_at - 86_400.0)
-            .map(|snapshot| ((close - snapshot.price) / snapshot.price) * 100.0);
+        // Each row's `*_24h` fields describe the day ending at that candle's
+        // close, the same contract as a live snapshot. Storing one candle's
+        // volume or range there would mix 1h and 24h values in one lake
+        // series and distort the short/long volume ratio and drawdown.
+        accepted_candles.push(DayCandle {
+            close,
+            high,
+            low,
+            volume,
+        });
+        let day_start = fetched_at - TRAILING_DAY_SECONDS;
+        while snapshots
+            .get(first_in_day)
+            .is_some_and(|snapshot: &MarketSnapshot| snapshot.fetched_at <= day_start)
+        {
+            first_in_day += 1;
+        }
+        let reference_close = first_in_day
+            .checked_sub(1)
+            .map(|index| snapshots[index].price);
+        let stats =
+            TrailingDayStats::from_window(reference_close, &accepted_candles[first_in_day..]);
         snapshots.push(MarketSnapshot {
             exchange: exchange.to_string(),
             symbol: symbol.to_string(),
             price: close,
             price_change_pct_1h: None,
-            price_change_pct_24h,
-            volume_24h: volume,
+            price_change_pct_24h: stats.price_change_pct,
+            volume_24h: stats.volume,
             volume_change_pct: None,
-            high_24h: high,
-            low_24h: low,
+            high_24h: stats.high,
+            low_24h: stats.low,
             fetched_at,
             microstructure: MarketMicrostructure::default(),
         });
@@ -3043,19 +3201,6 @@ fn normalise_unix_timestamp(value: f64) -> f64 {
     } else {
         value
     }
-}
-
-fn value_array(body: &Value, key: &str) -> Option<Vec<f64>> {
-    body.get(key).and_then(Value::as_array).map(|values| {
-        values
-            .iter()
-            .filter_map(|value| {
-                value
-                    .as_f64()
-                    .or_else(|| value.as_str().and_then(|text| text.parse::<f64>().ok()))
-            })
-            .collect::<Vec<_>>()
-    })
 }
 
 fn split_symbol_assets(symbol: &str) -> Option<(&str, &str)> {
@@ -5603,5 +5748,200 @@ mod microstructure_tests {
         assert_eq!(enriched.price_change_pct_24h, Some(2.5));
         assert_eq!(enriched.microstructure.best_bid, Some(2_999.5));
         assert_eq!(enriched.executable_depth_usd(), Some(90_000.0));
+    }
+}
+
+#[cfg(test)]
+mod trailing_day_tests {
+    use super::*;
+    use serde_json::json;
+
+    const HOUR: f64 = 3_600.0;
+
+    /// OctoBot's dashboard renders candle times as `%y-%m-%d %H:%M:%S`.
+    fn dashboard_time(timestamp: f64) -> String {
+        let seconds = timestamp as i64;
+        let (days, second_of_day) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+        // Civil date from days since 1970-01-01 (Hinnant's algorithm).
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        format!(
+            "{:02}-{:02}-{:02} {:02}:{:02}:{:02}",
+            year % 100,
+            month,
+            day,
+            second_of_day / 3_600,
+            second_of_day % 3_600 / 60,
+            second_of_day % 60
+        )
+    }
+
+    /// Regression for the 28 Nov 2026 advisor prompt: binance BTC/USDT had
+    /// 1,012 one-hour candles from 17 Oct, so the whole-series "24h" change
+    /// read -27.2 % against a true 24h move of -0.55 %, and the "24h high"
+    /// was the 42-day high.
+    #[test]
+    fn live_graph_24h_stats_use_only_the_trailing_day_of_a_multi_week_series() {
+        let start = parse_dashboard_time_to_ts("26-10-17 00:00:00").unwrap();
+        let count = 1_012;
+        let reference_index = count - 25;
+        let reference_close = 73_200.0;
+        let closes = (0..count)
+            .map(|index| {
+                if index <= reference_index {
+                    100_000.0
+                        - (100_000.0 - reference_close) * index as f64 / reference_index as f64
+                } else {
+                    let progress = (index - reference_index) as f64 / 24.0;
+                    reference_close * (1.0 - 0.0055 * progress)
+                }
+            })
+            .collect::<Vec<f64>>();
+        let mut highs = closes.iter().map(|close| close + 100.0).collect::<Vec<_>>();
+        let mut lows = closes.iter().map(|close| close - 100.0).collect::<Vec<_>>();
+        highs[10] = 126_000.0;
+        lows[200] = 60_000.0;
+        let volumes = (0..count)
+            .map(|index| if index > reference_index { 2.0 } else { 50.0 })
+            .collect::<Vec<_>>();
+        let times = (0..count)
+            .map(|index| dashboard_time(start + index as f64 * HOUR))
+            .collect::<Vec<_>>();
+        assert_eq!(times[0], "26-10-17 00:00:00");
+        assert!(times[count - 1].starts_with("26-11-28"));
+        let body = json!({"candles": {
+            "time": times, "close": closes, "high": highs, "low": lows, "volume": volumes,
+        }});
+
+        let snapshot = parse_graph_snapshot("binance", "BTC/USDT", "1h", &body).unwrap();
+
+        let price = closes[count - 1];
+        assert_eq!(snapshot.price, price);
+        let whole_series_change = (price - closes[0]) / closes[0] * 100.0;
+        assert!((whole_series_change + 27.2).abs() < 0.01);
+        let change = snapshot.price_change_pct_24h.unwrap();
+        assert!((change + 0.55).abs() < 1e-9, "24h change was {change}");
+        assert_eq!(snapshot.volume_24h, Some(48.0));
+        assert_eq!(snapshot.high_24h, Some(closes[reference_index + 1] + 100.0));
+        assert_eq!(snapshot.low_24h, Some(price - 100.0));
+    }
+
+    #[test]
+    fn live_graph_shorter_than_a_day_reports_no_24h_stats() {
+        let body = json!({"candles": {
+            "time": (0..10).map(|hour| 1_790_000_000.0 + hour as f64 * HOUR).collect::<Vec<_>>(),
+            "close": (0..10).map(|hour| 100.0 + hour as f64).collect::<Vec<_>>(),
+            "high": vec![120.0; 10],
+            "low": vec![90.0; 10],
+            "volume": vec![5.0; 10],
+        }});
+        let snapshot = parse_graph_snapshot("bitget", "SOL/USDT", "1h", &body).unwrap();
+        assert_eq!(snapshot.price, 109.0);
+        assert_eq!(snapshot.price_change_pct_24h, None);
+        assert_eq!(snapshot.volume_24h, None);
+        assert_eq!(snapshot.high_24h, None);
+        assert_eq!(snapshot.low_24h, None);
+    }
+
+    #[test]
+    fn live_graph_without_times_uses_the_watched_time_frame_spacing() {
+        // 30 four-hour candles: the trailing day is the last six.
+        let closes = (0..30).map(|index| 10.0 + index as f64).collect::<Vec<_>>();
+        let volumes = (0..30).map(|index| index as f64).collect::<Vec<_>>();
+        let body = json!({"candles": {"close": closes, "volume": volumes}});
+        let four_hour = parse_graph_snapshot("binance", "ETH/USDT", "4h", &body).unwrap();
+        assert_eq!(four_hour.price, 39.0);
+        assert_eq!(
+            four_hour.price_change_pct_24h,
+            Some((39.0 - 33.0) / 33.0 * 100.0)
+        );
+        assert_eq!(four_hour.volume_24h, Some((24..30).sum::<i32>() as f64));
+        assert_eq!(four_hour.high_24h, None, "no high column");
+
+        let one_hour = parse_graph_snapshot("binance", "ETH/USDT", "1h", &body).unwrap();
+        assert_eq!(
+            one_hour.price_change_pct_24h,
+            Some((39.0 - 15.0) / 15.0 * 100.0)
+        );
+        assert_eq!(one_hour.volume_24h, Some((6..30).sum::<i32>() as f64));
+
+        let weekly = parse_graph_snapshot("binance", "ETH/USDT", "1w", &body).unwrap();
+        assert_eq!(weekly.price, 39.0);
+        assert_eq!(
+            weekly.price_change_pct_24h, None,
+            "a weekly candle has no 24h view"
+        );
+        assert_eq!(weekly.volume_24h, None);
+    }
+
+    #[test]
+    fn live_graph_does_not_aggregate_incomplete_or_misaligned_columns() {
+        let times = (0..26)
+            .map(|hour| hour as f64 * HOUR + 1_790_000_000.0)
+            .collect::<Vec<_>>();
+        let closes = vec![100.0; 26];
+        let mut volumes = vec![json!(1.0); 26];
+        volumes[20] = Value::Null;
+        let body = json!({"candles": {
+            "time": times,
+            "close": closes,
+            "high": vec![101.0; 25],
+            "low": vec![99.0; 26],
+            "volume": volumes,
+        }});
+        let snapshot = parse_graph_snapshot("binance", "XRP/USDT", "1h", &body).unwrap();
+        assert_eq!(snapshot.price_change_pct_24h, Some(0.0));
+        assert_eq!(
+            snapshot.volume_24h, None,
+            "a null volume in the day is not zero"
+        );
+        assert_eq!(snapshot.high_24h, None, "misaligned high column is ignored");
+        assert_eq!(snapshot.low_24h, Some(99.0));
+    }
+
+    #[test]
+    fn history_rows_carry_trailing_day_aggregates_not_single_candles() {
+        let opened = |index: usize| 1_790_000_000.0 + index as f64 * HOUR;
+        let count = 30;
+        let closes = (0..count)
+            .map(|index| 100.0 + index as f64)
+            .collect::<Vec<_>>();
+        let highs = closes.iter().map(|close| close + 1.0).collect::<Vec<_>>();
+        let lows = closes.iter().map(|close| close - 1.0).collect::<Vec<_>>();
+        let volumes = (0..count)
+            .map(|index| index as f64 + 1.0)
+            .collect::<Vec<_>>();
+        let body = json!({"candles": {
+            "time": (0..count).map(opened).collect::<Vec<_>>(),
+            "close": closes, "high": highs, "low": lows, "volume": volumes,
+        }});
+        let rows = parse_graph_history_snapshots("binance", "BTC/USDT", "1h", &body);
+        assert_eq!(rows.len(), count);
+        for row in &rows[..24] {
+            assert_eq!(row.price_change_pct_24h, None);
+            assert_eq!(row.volume_24h, None, "the first day has no full window");
+            assert_eq!(row.high_24h, None);
+            assert_eq!(row.low_24h, None);
+        }
+        // Row 24 closes 24h after row 0, so its day is candles 1..=24.
+        let row = &rows[24];
+        assert_eq!(row.price, 124.0);
+        assert_eq!(
+            row.price_change_pct_24h,
+            Some((124.0 - 100.0) / 100.0 * 100.0)
+        );
+        assert_eq!(row.volume_24h, Some((2..=25).sum::<i32>() as f64));
+        assert_eq!(row.high_24h, Some(125.0));
+        assert_eq!(row.low_24h, Some(100.0));
+        let last = rows.last().unwrap();
+        assert_eq!(last.volume_24h, Some((7..=30).sum::<i32>() as f64));
+        assert_eq!(last.low_24h, Some(105.0));
     }
 }

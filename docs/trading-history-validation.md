@@ -24,6 +24,17 @@ bootstrap. It does not alter exchange ledgers or promote a model. Price history
 does not reconstruct historical spread, book depth or derivatives telemetry;
 replay continues to use its documented conservative fallbacks.
 
+Datalake schema 4 fixes what the `*_24h` fields of a row mean. Each is a
+trailing-day aggregate: the change from the close 24h earlier, plus the volume,
+high and low of the candles inside that day. Before schema 4, live dashboard
+snapshots summed every candle OctoBot held for the pair, often 40 days of 1h
+candles, so their "24h" change, volume and range were multi-week values.
+Bootstrap rows held one candle's volume and range instead. Mixing the two
+distorted the volume-ratio and drawdown features. A row whose history does not
+reach back a full day reports no 24h statistics rather than a partial window.
+Schema 3 rows are retained for audit and excluded in the same way as legacy
+rows, and the change requests a fresh history bootstrap.
+
 A partial bootstrap persists successful rows but remains failed/retryable until
 every requested venue/symbol/timeframe has returned nonempty history. This
 prevents one healthy venue from hiding another venue's missing data behind a

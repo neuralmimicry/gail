@@ -5482,11 +5482,23 @@ mod tests {
             ))
             .and(query_param("display_orders", "false"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                // Two days of hourly candles: only the last 24 form the day.
                 "candles": {
-                    "close": [100.0, 110.0],
-                    "high": [101.0, 112.0],
-                    "low": [99.0, 105.0],
-                    "volume": [10.0, 15.0]
+                    "time": (0..48)
+                        .map(|hour| 1_790_000_000.0 + f64::from(hour) * 3_600.0)
+                        .collect::<Vec<_>>(),
+                    "close": (0..48)
+                        .map(|hour| if hour < 24 { 80.0 } else { 100.0 + f64::from(hour - 23) * 0.5 })
+                        .collect::<Vec<_>>(),
+                    "high": (0..48)
+                        .map(|hour| if hour < 24 { 200.0 } else { 113.0 })
+                        .collect::<Vec<_>>(),
+                    "low": (0..48)
+                        .map(|hour| if hour < 24 { 50.0 } else { 99.0 })
+                        .collect::<Vec<_>>(),
+                    "volume": (0..48)
+                        .map(|hour| if hour < 24 { 1_000.0 } else { 1.0 })
+                        .collect::<Vec<_>>()
                 }
             })))
             .expect(1)
@@ -5500,10 +5512,11 @@ mod tests {
             .unwrap();
         assert_eq!(snapshot.exchange, "binance");
         assert_eq!(snapshot.symbol, "BTC/USDT");
-        assert_eq!(snapshot.price, 110.0);
-        assert_eq!(snapshot.price_change_pct_24h, Some(10.0));
-        assert_eq!(snapshot.volume_24h, Some(25.0));
-        assert_eq!(snapshot.high_24h, Some(112.0));
+        assert_eq!(snapshot.price, 112.0);
+        // Measured from the close 24h earlier (80), not the first candle.
+        assert_eq!(snapshot.price_change_pct_24h, Some(40.0));
+        assert_eq!(snapshot.volume_24h, Some(24.0));
+        assert_eq!(snapshot.high_24h, Some(113.0));
         assert_eq!(snapshot.low_24h, Some(99.0));
         server.verify().await;
     }
@@ -5715,7 +5728,10 @@ mod tests {
         assert_eq!(history.len(), 3);
         assert_eq!(history[0].price, 100.0);
         assert_eq!(history[2].price, 110.0);
-        assert_eq!(history[2].volume_24h, Some(12.0));
+        assert_eq!(
+            history[2].volume_24h, None,
+            "three hourly candles do not span a day"
+        );
         assert!(history[0].fetched_at > 1_700_000_000.0);
         assert!(history[2].fetched_at > history[0].fetched_at);
         server.verify().await;
