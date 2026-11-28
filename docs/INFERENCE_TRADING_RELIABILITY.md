@@ -168,6 +168,53 @@ snapshot or the new complete snapshot, not a partially written JSON document.
 In-flight claims are intentionally runtime-only; filled trades are the durable
 cross-restart deduplication record.
 
+### Advisor starvation alerting
+
+A round with no advisor response does not fail. The execution gate records
+`No advisor responses available` and every decision becomes Hold. From 13 to
+28 November 2026, every trading round ended that way for 14.5 days without
+an alert. Each `TradingAdvisor::consult_all` call is one advisory round: an
+evaluation cycle, a discovery review or a pruning review. Every round is
+exported on the unauthenticated `/metrics` endpoint:
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `gail_trading_advisory_cycles_total` | counter | Rounds completed, with or without a response. |
+| `gail_trading_no_advisor_cycles_total` | counter | Rounds with no advisor response. |
+| `gail_trading_no_advisor_cycle_streak` | gauge | Consecutive no-response rounds; 0 after any responding round. |
+| `gail_trading_last_advisory_cycle_timestamp_seconds` | gauge | Unix time of the last round; 0 if none. |
+| `gail_trading_last_advisor_response_timestamp_seconds` | gauge | Unix time of the last round with a response; 0 if none. |
+
+These values persist with the other provider metrics, so a restart loop cannot
+reset the streak. A responding round resets it. Gail also logs
+`trading: N consecutive advisory rounds returned no advisor response` at warn
+level every 20 consecutive rounds, which is about hourly at the 3-minute cycle.
+
+This repository holds no Prometheus alert rules. SwarmHPC's Prometheus stack
+(`swarmhpc/ansible/roles/continuum_tenant_k8s_app/templates/prometheus-stack.yaml.j2`)
+has a `gail` scrape job, enabled by `prometheus_gail_targets`, but only BMC
+rules. The following pair can be added there as a Gail rule group. It covers
+both a starved advisor pool and a stalled trading loop:
+
+```yaml
+- alert: GailTradingNoAdvisorResponses
+  expr: gail_trading_no_advisor_cycle_streak >= 20
+  for: 10m
+  annotations:
+    summary: Gail trading advisors returned nothing for 20+ consecutive rounds; every decision is Hold.
+- alert: GailTradingAdvisorSilent
+  expr: >
+    (time() - gail_trading_last_advisor_response_timestamp_seconds) > 3600
+    and increase(gail_trading_advisory_cycles_total[1h]) > 0
+  annotations:
+    summary: No Gail trading advisory round has had a response for over an hour.
+```
+
+When either alert fires, compare `gail_requests_in_progress` with
+`gail_requests_unaccounted_total` and the llama.cpp `/slots` activity before
+assuming the providers are down. Leaked load reservations look like idle slots
+and a matching in-progress count.
+
 ## Configuration reference
 
 | Setting | Default | Purpose |

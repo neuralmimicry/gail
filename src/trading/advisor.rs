@@ -39,6 +39,9 @@ const TRADING_CHUNK_OVERHEAD_CHARS: usize = 1_024;
 const PORTFOLIO_DUST_THRESHOLD_USD: f64 = 1.0;
 const PORTFOLIO_PROMPT_HOLDINGS: usize = 8;
 const PORTFOLIO_PROMPT_UNVALUED_NAMES: usize = 12;
+/// Log a warning at every this-many consecutive rounds with no advisor
+/// response. At the 3-minute cycle that is about once an hour.
+const NO_ADVISOR_STREAK_WARNING_INTERVAL: u64 = 20;
 
 // ---------------------------------------------------------------------------
 // Domain types
@@ -173,7 +176,54 @@ impl TradingAdvisor {
     }
 
     /// Consult all configured AI providers in parallel and aggregate their advice.
+    ///
+    /// Every round, including one that finds no provider, is counted in the
+    /// `gail_trading_*advisor*` metrics. A run of rounds with no advisor
+    /// response is the alert signal, because the execution gate then holds
+    /// every cycle without any other error.
     pub async fn consult_all(
+        &self,
+        market_snapshots: &[MarketSnapshot],
+        historical_features: &HashMap<String, MarketHistoricalFeatures>,
+        research: &ResearchContext,
+        portfolio: &OctobotPortfolio,
+        max_advisors: usize,
+    ) -> AiConsensus {
+        let consensus = self
+            .consult_round(
+                market_snapshots,
+                historical_features,
+                research,
+                portfolio,
+                max_advisors,
+            )
+            .await;
+        self.record_advisory_round(&consensus).await;
+        consensus
+    }
+
+    async fn record_advisory_round(&self, consensus: &AiConsensus) {
+        match self
+            .service
+            .metrics()
+            .record_trading_advisory_round(consensus.responders)
+            .await
+        {
+            Ok(streak) if streak > 0 && streak % NO_ADVISOR_STREAK_WARNING_INTERVAL == 0 => {
+                warn!(
+                    no_advisor_streak = streak,
+                    failures = consensus.failures,
+                    "trading: {streak} consecutive advisory rounds returned no advisor response"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                debug!(error = %error, "trading: failed to persist advisory round metrics");
+            }
+        }
+    }
+
+    async fn consult_round(
         &self,
         market_snapshots: &[MarketSnapshot],
         historical_features: &HashMap<String, MarketHistoricalFeatures>,
