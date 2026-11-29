@@ -4317,7 +4317,14 @@ fn openai_error_response(error: GailError) -> Response {
             "code": openai_error_code(&error),
         }
     });
-    (status, Json(body)).into_response()
+    let mut response = (status, Json(body)).into_response();
+    if let Some(seconds) = error.retry_after_seconds() {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from(seconds),
+        );
+    }
+    response
 }
 
 fn openai_error_status(error: &GailError) -> StatusCode {
@@ -6794,6 +6801,35 @@ mod tests {
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(payload["error"]["type"], "rate_limit_error");
         assert_eq!(payload["error"]["code"], "gail");
+    }
+
+    #[tokio::test]
+    async fn openai_adaptive_backoff_error_sends_retry_after_header() {
+        let error = GailError::upstream(
+            "gail",
+            Some(StatusCode::SERVICE_UNAVAILABLE),
+            "all suitable providers are currently in adaptive backoff; retry after the recorded mitigation window",
+        )
+        .with_retry_after_seconds(23);
+        let response = openai_error_response(error);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("23")
+        );
+        let (status, payload) = read_response_json(response).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(payload["error"]["code"], "gail");
+
+        let plain = openai_error_response(GailError::upstream("gail", None, "bad gateway"));
+        assert!(
+            plain
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .is_none()
+        );
     }
 
     #[test]

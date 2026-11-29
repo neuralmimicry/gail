@@ -4,7 +4,7 @@ use axum::{
     Json,
     response::{IntoResponse, Response},
 };
-use http::StatusCode;
+use http::{HeaderValue, StatusCode, header::RETRY_AFTER};
 use serde::Serialize;
 
 #[derive(Debug, thiserror::Error)]
@@ -26,6 +26,10 @@ pub enum GailError {
         status: Option<StatusCode>,
         quota: bool,
         timeout: bool,
+        /// Seconds the client should wait before retrying. When set, the
+        /// response carries a `Retry-After` header and a
+        /// `retry_after_seconds` body field.
+        retry_after_seconds: Option<u64>,
     },
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -46,6 +50,8 @@ struct ErrorBody<'a> {
     provider: Option<&'a str>,
     quota: bool,
     timeout: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_seconds: Option<u64>,
 }
 
 impl GailError {
@@ -81,6 +87,30 @@ impl GailError {
             status,
             quota,
             timeout,
+            retry_after_seconds: None,
+        }
+    }
+
+    /// Attach a retry hint to an upstream error. Other variants are
+    /// returned unchanged.
+    pub fn with_retry_after_seconds(mut self, seconds: u64) -> Self {
+        if let Self::Upstream {
+            retry_after_seconds,
+            ..
+        } = &mut self
+        {
+            *retry_after_seconds = Some(seconds);
+        }
+        self
+    }
+
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        match self {
+            Self::Upstream {
+                retry_after_seconds,
+                ..
+            } => *retry_after_seconds,
+            _ => None,
         }
     }
 
@@ -139,12 +169,14 @@ impl IntoResponse for GailError {
                 provider: None,
                 quota: false,
                 timeout: false,
+                retry_after_seconds: None,
             },
             Self::Upstream {
                 provider,
                 message,
                 quota,
                 timeout,
+                retry_after_seconds,
                 ..
             } => ErrorBody {
                 error: "upstream_error",
@@ -152,6 +184,7 @@ impl IntoResponse for GailError {
                 provider: Some(provider.as_str()),
                 quota: *quota,
                 timeout: *timeout,
+                retry_after_seconds: *retry_after_seconds,
             },
             Self::BadRequest(message) | Self::NotFound(message) | Self::InvalidConfig(message) => {
                 ErrorBody {
@@ -160,6 +193,7 @@ impl IntoResponse for GailError {
                     provider: None,
                     quota: false,
                     timeout: false,
+                    retry_after_seconds: None,
                 }
             }
             Self::Multipart(message) => ErrorBody {
@@ -168,6 +202,7 @@ impl IntoResponse for GailError {
                 provider: None,
                 quota: false,
                 timeout: false,
+                retry_after_seconds: None,
             },
             _ => ErrorBody {
                 error: "internal_error",
@@ -175,9 +210,17 @@ impl IntoResponse for GailError {
                 provider: None,
                 quota: false,
                 timeout: false,
+                retry_after_seconds: None,
             },
         };
-        (status, Json(body)).into_response()
+        let retry_after = self.retry_after_seconds();
+        let mut response = (status, Json(body)).into_response();
+        if let Some(seconds) = retry_after {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(seconds));
+        }
+        response
     }
 }
 
@@ -196,5 +239,39 @@ mod tests {
         assert!(message_indicates_quota(r#"{"status": 429}"#));
         assert!(message_indicates_quota("HTTP 429 from upstream"));
         assert!(message_indicates_quota("rate_limit_exceeded"));
+    }
+
+    #[tokio::test]
+    async fn upstream_retry_hint_sets_retry_after_header_and_body_field() {
+        let response = GailError::upstream(
+            "gail",
+            Some(StatusCode::SERVICE_UNAVAILABLE),
+            "all suitable providers are currently in adaptive backoff",
+        )
+        .with_retry_after_seconds(17)
+        .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("17")
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["retry_after_seconds"], 17);
+        assert_eq!(body["error"], "upstream_error");
+
+        // Errors without a hint keep the previous response shape.
+        let response = GailError::upstream("gail", None, "bad gateway").into_response();
+        assert!(response.headers().get(RETRY_AFTER).is_none());
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert!(body.get("retry_after_seconds").is_none());
     }
 }

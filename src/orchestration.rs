@@ -2651,39 +2651,26 @@ impl GailService {
                 .cloned()
                 .collect::<Vec<_>>();
             // Do not spend a request's entire timeout budget on a candidate
-            // whose queue-adjusted useful ETA is already beyond that budget.
-            // Keep the old fallback behaviour when every candidate is over
-            // budget, since a degraded response is preferable to rejecting a
-            // request with no available provider.  This is especially
-            // important for solver JSON requests: a single saturated native
-            // llama.cpp host must not block all subsequent fallback waves.
-            let budgeted_unattempted = timeout_cap
-                .map(|seconds| {
-                    let budget_ms = seconds.saturating_mul(1_000) as f64;
-                    unattempted
-                        .iter()
-                        .filter(|item| {
-                            dispatch_estimates
-                                .get(&item.candidate.candidate_id())
-                                .map(|estimate| {
-                                    estimate.estimated_useful_completion_ms <= budget_ms
-                                })
-                                .unwrap_or(true)
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_else(|| unattempted.clone());
-            let all_candidates_over_budget =
-                timeout_cap.is_some() && !unattempted.is_empty() && budgeted_unattempted.is_empty();
-            let selection_pool = if all_candidates_over_budget {
-                // Learned latency can be stale or contaminated by a transient
-                // host failure. Once every remaining estimate exceeds the
-                // request budget, do not let the ETA ordering select a
-                // pathological outlier as the next blocking fallback. Use the
-                // normal health/throughput ranking for one bounded probe; the
-                // invocation timeout still protects the request if the pool
-                // is genuinely degraded.
+            // whose queue-adjusted useful ETA is already beyond that budget,
+            // while a healthy candidate inside the budget can take it. The
+            // ETA alone never rejects a request: when no healthy candidate
+            // is inside the budget, the wave sends one ranked, bounded
+            // request to the best healthy candidate over it (see the
+            // fallback below). Learned latency can be stale or contaminated
+            // by a transient host failure, so that fallback uses the
+            // health/throughput ranking rather than the ETA ordering; the
+            // invocation timeout still protects the request if the pool is
+            // genuinely degraded. This matters for solver JSON requests: a
+            // single saturated native llama.cpp host must not block all
+            // subsequent fallback waves.
+            let WaveDispatchPool {
+                mut remaining,
+                all_over_budget,
+                skipped_over_budget,
+                over_budget_fallback,
+            } = wave_dispatch_pool(&unattempted, &dispatch_estimates, timeout_cap);
+            let mut bounded_fallback = all_over_budget;
+            if all_over_budget {
                 info!(
                     request_id = %request_id,
                     workflow = %workflow,
@@ -2691,25 +2678,16 @@ impl GailService {
                     timeout_cap_seconds = ?timeout_cap,
                     "all remaining candidates exceed the useful dispatch budget; using a ranked bounded fallback"
                 );
-                unattempted.clone()
-            } else {
-                if budgeted_unattempted.len() < unattempted.len() {
-                    info!(
-                        request_id = %request_id,
-                        workflow = %workflow,
-                        role = %role,
-                        timeout_cap_seconds = ?timeout_cap,
-                        skipped_candidates = unattempted.len() - budgeted_unattempted.len(),
-                        "excluding candidates whose useful dispatch ETA exceeds the request timeout"
-                    );
-                }
-                budgeted_unattempted
-            };
-            let remaining = selection_pool
-                .iter()
-                .filter(|item| !ranked_candidate_is_in_provider_backoff(item))
-                .cloned()
-                .collect::<Vec<_>>();
+            } else if skipped_over_budget > 0 {
+                info!(
+                    request_id = %request_id,
+                    workflow = %workflow,
+                    role = %role,
+                    timeout_cap_seconds = ?timeout_cap,
+                    skipped_candidates = skipped_over_budget,
+                    "excluding candidates whose useful dispatch ETA exceeds the request timeout"
+                );
+            }
             let mut forced_selected: Option<Vec<ProviderCandidate>> = None;
             if remaining.is_empty() && !unattempted.is_empty() {
                 if results.is_empty()
@@ -2749,12 +2727,33 @@ impl GailService {
                         ));
                     }
                 }
-                if results.is_empty() {
-                    let no_forced_probe =
-                        forced_selected.as_ref().map(|items| items.is_empty()) != Some(false);
-                    if remaining.is_empty() && no_forced_probe {
-                        let message = "all suitable providers are currently in adaptive backoff; retry after the recorded mitigation window".to_string();
-                        api_issues::observe_orchestration_failure(
+                let no_forced_probe =
+                    forced_selected.as_ref().map(|items| items.is_empty()) != Some(false);
+                if no_forced_probe && !over_budget_fallback.is_empty() {
+                    // Every candidate inside the budget is in backoff and no
+                    // transient probe runs, but healthy candidates were left
+                    // out only by the ETA estimate. Send one bounded request
+                    // to the best of them rather than answering 503.
+                    info!(
+                        request_id = %request_id,
+                        workflow = %workflow,
+                        role = %role,
+                        timeout_cap_seconds = ?timeout_cap,
+                        fallback_candidates = %preview_labels(
+                            over_budget_fallback
+                                .iter()
+                                .map(|item| item.candidate.candidate_id())
+                                .collect::<Vec<_>>(),
+                            6
+                        ),
+                        "every candidate within the useful dispatch budget is in adaptive backoff; using a ranked bounded fallback over healthy candidates"
+                    );
+                    remaining = over_budget_fallback;
+                    bounded_fallback = true;
+                } else if results.is_empty() && no_forced_probe {
+                    let message = "all suitable providers are currently in adaptive backoff; retry after the recorded mitigation window".to_string();
+                    let retry_after_seconds = self.adaptive_backoff_retry_after(&unattempted).await;
+                    api_issues::observe_orchestration_failure(
                             &workflow,
                             &role,
                             &message,
@@ -2765,63 +2764,68 @@ impl GailService {
                                     .iter()
                                     .map(|item| item.candidate.candidate_id())
                                     .collect::<Vec<_>>(),
+                                "backoff_modes": unattempted
+                                    .iter()
+                                    .map(|item| item.health_mode.clone())
+                                    .collect::<Vec<_>>(),
+                                "retry_after_seconds": retry_after_seconds,
                             }),
                         )
                         .await;
-                        if should_return_degraded_fallback(
-                            &request,
-                            include_configured,
+                    if should_return_degraded_fallback(
+                        &request,
+                        include_configured,
+                        &workflow,
+                        &role,
+                        expected_json,
+                        &task_tags,
+                        &prompt_text,
+                    ) {
+                        info!(
+                            workflow = %workflow,
+                            role = %role,
+                            "returning Gail degraded safety fallback because every provider is in adaptive backoff"
+                        );
+                        let degraded = self.degraded_completion_response(
+                            request_id,
                             &workflow,
                             &role,
-                            expected_json,
                             &task_tags,
+                            &selection_mode,
+                            returned_early,
+                            early_success_enabled,
+                            early_success_settle_seconds,
+                            expected_json,
                             &prompt_text,
-                        ) {
-                            info!(
-                                workflow = %workflow,
-                                role = %role,
-                                "returning Gail degraded safety fallback because every provider is in adaptive backoff"
-                            );
-                            let degraded = self.degraded_completion_response(
-                                request_id,
-                                &workflow,
-                                &role,
-                                &task_tags,
-                                &selection_mode,
-                                returned_early,
-                                early_success_enabled,
-                                early_success_settle_seconds,
-                                expected_json,
-                                &prompt_text,
-                                vec![message],
-                                ranked_candidate_summaries(&unattempted),
-                                specialist_meta.as_ref(),
-                                attempted_candidate_ids.len(),
-                                sorted_strings(throttled_provider_types.clone()),
-                            );
-                            self.record_completion_interaction(
-                                &request,
-                                &provider_request,
-                                mirrored_prompt_text.as_str(),
-                                workflow.as_str(),
-                                role.as_str(),
-                                &degraded,
-                                "degraded",
-                            )
-                            .await;
-                            return Ok(degraded);
-                        }
-                        return Err(GailError::upstream(
-                            "gail",
-                            Some(StatusCode::SERVICE_UNAVAILABLE),
-                            message,
-                        ));
+                            vec![message],
+                            ranked_candidate_summaries(&unattempted),
+                            specialist_meta.as_ref(),
+                            attempted_candidate_ids.len(),
+                            sorted_strings(throttled_provider_types.clone()),
+                        );
+                        self.record_completion_interaction(
+                            &request,
+                            &provider_request,
+                            mirrored_prompt_text.as_str(),
+                            workflow.as_str(),
+                            role.as_str(),
+                            &degraded,
+                            "degraded",
+                        )
+                        .await;
+                        return Ok(degraded);
                     }
+                    let error =
+                        GailError::upstream("gail", Some(StatusCode::SERVICE_UNAVAILABLE), message);
+                    return Err(match retry_after_seconds {
+                        Some(seconds) => error.with_retry_after_seconds(seconds),
+                        None => error,
+                    });
                 }
             }
             let selected = if let Some(forced) = forced_selected {
                 forced
-            } else if all_candidates_over_budget {
+            } else if bounded_fallback {
                 select_ranked_candidates(remaining, wave_size.min(1), deduplicate_wave_models)
             } else if selection_mode == SelectionMode::RoundRobin {
                 self.select_round_robin_candidates(
@@ -3625,10 +3629,23 @@ impl GailService {
         let mut join_set = JoinSet::new();
         for (index, profile) in profiles.into_iter().enumerate() {
             let client = self.inner.client.clone();
+            // As in `probe_health`: do not queue a completion probe behind
+            // Gail's own work on a local llama.cpp host, and do not record
+            // the timeout that it would produce.
+            let busy_health = if probe_health {
+                self.busy_local_llamacpp_health_if_in_flight(&ProviderCandidate::from_profile(
+                    profile.clone(),
+                ))
+                .await
+            } else {
+                None
+            };
             join_set.spawn(async move {
                 let provider_type = normalize_provider_type(profile.provider_type.as_str());
                 let mut probed_health = None;
-                let health = if probe_health {
+                let health = if let Some(busy) = busy_health {
+                    json!(busy)
+                } else if probe_health {
                     match build_adapter(client, &profile) {
                         Ok(adapter) => {
                             match adapter
@@ -4768,6 +4785,18 @@ impl GailService {
     }
 
     async fn probe_health(&self, candidate: &ProviderCandidate) -> ProviderHealth {
+        self.probe_health_within(
+            candidate,
+            Duration::from_secs(provider_health_timeout_seconds()),
+        )
+        .await
+    }
+
+    async fn probe_health_within(
+        &self,
+        candidate: &ProviderCandidate,
+        probe_timeout: Duration,
+    ) -> ProviderHealth {
         let cached = self
             .inner
             .metrics
@@ -4794,9 +4823,24 @@ impl GailService {
             };
         }
 
+        // The local llama.cpp readiness probe is a real completion. On a
+        // host serving one generation at a time it queues behind Gail's own
+        // in-flight request and times out, which says nothing about the
+        // host's health. While Gail has work in flight there, keep the last
+        // recorded health: the in-flight request records fresh health when
+        // it finishes.
+        if let Some(busy) = self
+            .busy_local_llamacpp_health_if_in_flight(candidate)
+            .await
+        {
+            return busy;
+        }
+
+        let local_llamacpp = is_local_llamacpp_candidate(candidate);
+        let probe_started = Instant::now();
         let health = match build_adapter(self.inner.client.clone(), &candidate.profile) {
             Ok(adapter) => adapter
-                .health(Some(provider_health_timeout_seconds()))
+                .health(Some(probe_timeout.as_secs()))
                 .await
                 .unwrap_or_else(|error| ProviderHealth {
                     ok: false,
@@ -4813,6 +4857,18 @@ impl GailService {
                 mode: Some("unconfigured".to_string()),
             },
         };
+        if local_llamacpp {
+            // Gail may have dispatched to the host while the probe waited.
+            let in_flight = self.load_snapshot(candidate).await.candidate_in_flight;
+            if health_probe_failure_is_busy(
+                &health,
+                probe_started.elapsed(),
+                probe_timeout,
+                in_flight,
+            ) {
+                return busy_local_llamacpp_health(cached, in_flight);
+            }
+        }
         let summary = candidate.summary(None);
         let _ = self
             .inner
@@ -4829,6 +4885,54 @@ impl GailService {
             )
             .await;
         health
+    }
+
+    /// Health for a local llama.cpp candidate while Gail has requests in
+    /// flight to it, or `None` when its readiness probe should run.
+    async fn busy_local_llamacpp_health_if_in_flight(
+        &self,
+        candidate: &ProviderCandidate,
+    ) -> Option<ProviderHealth> {
+        if !is_local_llamacpp_candidate(candidate) {
+            return None;
+        }
+        let in_flight = self.load_snapshot(candidate).await.candidate_in_flight;
+        if in_flight == 0 {
+            return None;
+        }
+        let cached = self
+            .inner
+            .metrics
+            .health_snapshot(candidate.candidate_id().as_str())
+            .await;
+        Some(busy_local_llamacpp_health(cached, in_flight))
+    }
+
+    /// `Retry-After` seconds for an adaptive-backoff 503 over `candidates`:
+    /// how long until Gail evaluates the first of them again.
+    async fn adaptive_backoff_retry_after(&self, candidates: &[RankedCandidate]) -> Option<u64> {
+        let now = current_ts();
+        let mut windows = Vec::with_capacity(candidates.len());
+        for item in candidates {
+            let snapshot = self
+                .inner
+                .metrics
+                .health_snapshot(item.candidate.candidate_id().as_str())
+                .await;
+            let ttl_seconds = cached_health_ttl_seconds(
+                is_ollama_candidate(&item.candidate),
+                is_local_llamacpp_candidate(&item.candidate),
+                snapshot.mode.as_deref(),
+                self.health_ttl_seconds(),
+            );
+            windows.push(backoff_candidate_window_seconds(
+                item.health_mode.as_deref(),
+                snapshot.checked_at,
+                ttl_seconds,
+                now,
+            ));
+        }
+        adaptive_backoff_retry_after_seconds(windows)
     }
 
     async fn nmc_signal_for_candidate(
@@ -6770,6 +6874,7 @@ fn ranked_candidate_is_in_provider_backoff(item: &RankedCandidate) -> bool {
                     "provider_backoff",
                     "unconfigured",
                     "missing_endpoint",
+                    BUSY_HEALTH_MODE,
                 ]
                 .iter()
                 .any(|item| mode.eq_ignore_ascii_case(item))
@@ -6786,10 +6891,164 @@ fn ranked_candidate_is_transient_backoff(item: &RankedCandidate) -> bool {
                 "resource_saturated",
                 "provider_backoff",
                 "nmc_constrained",
+                BUSY_HEALTH_MODE,
             ]
             .iter()
             .any(|item| mode.eq_ignore_ascii_case(item))
         })
+}
+
+/// Health mode for a local llama.cpp endpoint whose readiness probe was
+/// skipped or discarded because Gail had requests in flight there. It is
+/// transient backoff: the endpoint is occupied, not failing.
+const BUSY_HEALTH_MODE: &str = "busy";
+
+/// Health to report for a local llama.cpp endpoint that is serving Gail's
+/// own requests, in place of a readiness probe that would only measure
+/// Gail's queue.
+///
+/// Good recorded health stands. A generic probe failure (no mode, or
+/// `error`) is what a probe queued on a busy single-slot host produces, so
+/// it becomes `busy`. A specific failure recorded by a real request (quota,
+/// timeout, missing endpoint and so on) is kept.
+fn busy_local_llamacpp_health(cached: HealthBucket, in_flight: usize) -> ProviderHealth {
+    let generic_failure = cached.mode.as_deref().is_none_or(|mode| {
+        mode.eq_ignore_ascii_case("error") || mode.eq_ignore_ascii_case(BUSY_HEALTH_MODE)
+    });
+    if cached.ok == Some(true) || !generic_failure {
+        return ProviderHealth {
+            ok: cached.ok.unwrap_or(false),
+            status_code: None,
+            latency_ms: cached.latency_ms,
+            message: cached.message,
+            mode: cached.mode,
+        };
+    }
+    ProviderHealth {
+        ok: false,
+        status_code: None,
+        latency_ms: cached.latency_ms,
+        message: Some(format!(
+            "local llama.cpp endpoint is serving {in_flight} Gail request(s); readiness probe deferred until they finish"
+        )),
+        mode: Some(BUSY_HEALTH_MODE.to_string()),
+    }
+}
+
+/// Whether a failed readiness probe only measured Gail's own queue: it got
+/// no HTTP response, ran for its whole timeout, and Gail has requests in
+/// flight to the same endpoint. A fast failure, such as a refused
+/// connection or a bad response, is still a real failure.
+fn health_probe_failure_is_busy(
+    health: &ProviderHealth,
+    probe_elapsed: Duration,
+    probe_timeout: Duration,
+    in_flight: usize,
+) -> bool {
+    !health.ok && health.status_code.is_none() && in_flight > 0 && probe_elapsed >= probe_timeout
+}
+
+/// Bounds for the `Retry-After` hint on an adaptive-backoff 503.
+const ADAPTIVE_BACKOFF_RETRY_AFTER_MIN_SECONDS: u64 = 5;
+const ADAPTIVE_BACKOFF_RETRY_AFTER_MAX_SECONDS: u64 = 300;
+
+/// `Retry-After` for an adaptive-backoff 503: the seconds until the first
+/// candidate in backoff is due to be evaluated again, from each candidate's
+/// remaining health window. `None` when no window is known.
+fn adaptive_backoff_retry_after_seconds(windows: impl IntoIterator<Item = f64>) -> Option<u64> {
+    let earliest = windows
+        .into_iter()
+        .filter(|seconds| seconds.is_finite())
+        .reduce(f64::min)?;
+    Some((earliest.max(0.0).ceil() as u64).clamp(
+        ADAPTIVE_BACKOFF_RETRY_AFTER_MIN_SECONDS,
+        ADAPTIVE_BACKOFF_RETRY_AFTER_MAX_SECONDS,
+    ))
+}
+
+/// Seconds until Gail evaluates a backoff candidate again. Recorded health
+/// expires after its cache TTL. Backoff derived from current load (`busy`,
+/// `resource_saturated`, `nmc_constrained`) lasts until a slot frees, which
+/// Gail cannot predict, so it is given one full TTL.
+fn backoff_candidate_window_seconds(
+    mode: Option<&str>,
+    checked_at: Option<f64>,
+    ttl_seconds: f64,
+    now: f64,
+) -> f64 {
+    let load_derived = mode.is_some_and(|mode| {
+        [BUSY_HEALTH_MODE, "resource_saturated", "nmc_constrained"]
+            .iter()
+            .any(|item| mode.eq_ignore_ascii_case(item))
+    });
+    match checked_at {
+        Some(checked_at) if !load_derived => checked_at + ttl_seconds - now,
+        _ => ttl_seconds,
+    }
+}
+
+/// The candidates a fallback wave may dispatch to.
+#[derive(Debug, Default)]
+struct WaveDispatchPool {
+    /// Healthy candidates (not in provider backoff) inside the useful
+    /// dispatch budget or, when every candidate is over the budget, the
+    /// healthy candidates over it.
+    remaining: Vec<RankedCandidate>,
+    /// Every candidate is over the useful dispatch budget, so the wave sends
+    /// one ranked, bounded request instead of racing.
+    all_over_budget: bool,
+    /// Candidates left out because their useful ETA exceeds the budget.
+    skipped_over_budget: usize,
+    /// Healthy candidates left out only by the ETA. When every candidate
+    /// inside the budget is in provider backoff and no transient-backoff
+    /// probe runs, the wave falls back to these instead of answering 503.
+    over_budget_fallback: Vec<RankedCandidate>,
+}
+
+/// Split the unattempted candidates by the useful dispatch budget.
+///
+/// Candidates whose queue-adjusted useful ETA exceeds the request budget
+/// are left out while a candidate inside the budget can take the request.
+/// The ETA is an estimate, so it never rejects a request on its own: the
+/// healthy candidates it leaves out stay available as a bounded fallback.
+fn wave_dispatch_pool(
+    unattempted: &[RankedCandidate],
+    estimates: &HashMap<String, CandidateDispatchEstimate>,
+    timeout_cap_seconds: Option<u64>,
+) -> WaveDispatchPool {
+    let healthy = |candidates: &[&RankedCandidate]| {
+        candidates
+            .iter()
+            .filter(|item| !ranked_candidate_is_in_provider_backoff(item))
+            .map(|item| (*item).clone())
+            .collect::<Vec<_>>()
+    };
+    let Some(budget_ms) = timeout_cap_seconds.map(|seconds| seconds.saturating_mul(1_000) as f64)
+    else {
+        return WaveDispatchPool {
+            remaining: healthy(&unattempted.iter().collect::<Vec<_>>()),
+            ..WaveDispatchPool::default()
+        };
+    };
+    let (within_budget, over_budget): (Vec<&RankedCandidate>, Vec<&RankedCandidate>) =
+        unattempted.iter().partition(|item| {
+            estimates
+                .get(&item.candidate.candidate_id())
+                .is_none_or(|estimate| estimate.estimated_useful_completion_ms <= budget_ms)
+        });
+    if within_budget.is_empty() {
+        return WaveDispatchPool {
+            remaining: healthy(&over_budget),
+            all_over_budget: !over_budget.is_empty(),
+            ..WaveDispatchPool::default()
+        };
+    }
+    WaveDispatchPool {
+        remaining: healthy(&within_budget),
+        all_over_budget: false,
+        skipped_over_budget: over_budget.len(),
+        over_budget_fallback: healthy(&over_budget),
+    }
 }
 
 fn should_probe_transient_backoff_candidates(
@@ -10048,5 +10307,676 @@ Return only a JSON data instance that satisfies this schema:
     #[test]
     fn transient_backoff_probe_target_never_exceeds_remaining_candidates() {
         assert_eq!(transient_backoff_probe_target_with_config(4, 3, 8), 3,);
+    }
+
+    // --- Busy local llama.cpp hosts, ETA fallback and Retry-After ---------
+
+    fn local_llamacpp_profile(name: &str, base_url: &str) -> ProviderProfile {
+        ProviderProfile {
+            name: name.to_string(),
+            provider_type: "openai".to_string(),
+            model: Some("qwen3.5:9b".to_string()),
+            api_key: Some("llamacpp-local".to_string()),
+            base_url: Some(base_url.to_string()),
+            source: Some("ansible_llamacpp".to_string()),
+            max_concurrent_requests: Some(1),
+            ..ProviderProfile::default()
+        }
+    }
+
+    fn isolated_test_config(temp: &std::path::Path, providers: Vec<ProviderProfile>) -> GailConfig {
+        let mut config = GailConfig::default();
+        config.storage.metrics_path = temp.join("metrics.json").display().to_string();
+        config.storage.adaptive_schema_path = temp.join("adaptive.json").display().to_string();
+        config.storage.api_issues_path = temp.join("api_issues.json").display().to_string();
+        config.storage.llm_ledger_path = temp.join("llm_ledger.jsonl").display().to_string();
+        config.storage.trainer_output_path = temp.join("training").display().to_string();
+        config.storage.postgres_dsn = None;
+        config.providers = providers;
+        config
+    }
+
+    fn chat_completion_body(content: &str) -> Value {
+        json!({
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "model": "qwen3.5:9b",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}
+        })
+    }
+
+    async fn mount_llamacpp_models(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/models"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"id": "qwen3.5:9b"}]})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// Set how many of Gail's requests the load tracker shows in flight to
+    /// `candidate`, as dispatch would.
+    async fn set_gail_in_flight(
+        service: &GailService,
+        candidate: &ProviderCandidate,
+        count: usize,
+    ) {
+        let mut tracker = service.inner.load_tracker.lock().await;
+        if count == 0 {
+            tracker
+                .candidate_in_flight
+                .remove(&candidate.candidate_id());
+        } else {
+            tracker
+                .candidate_in_flight
+                .insert(candidate.candidate_id(), count);
+        }
+    }
+
+    async fn completion_posts(server: &wiremock::MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.url.path().ends_with("/chat/completions"))
+            .count()
+    }
+
+    fn ranked_with_mode(base_url: &str, health_ok: bool, mode: Option<&str>) -> RankedCandidate {
+        RankedCandidate {
+            score: 1.0,
+            health_ok,
+            health_mode: mode.map(str::to_string),
+            generation_tokens_per_second: None,
+            candidate: ProviderCandidate::from_profile(local_llamacpp_profile("host", base_url)),
+        }
+    }
+
+    fn eta(useful_ms: f64) -> CandidateDispatchEstimate {
+        CandidateDispatchEstimate {
+            estimated_completion_ms: useful_ms,
+            estimated_useful_completion_ms: useful_ms,
+            ..CandidateDispatchEstimate::default()
+        }
+    }
+
+    fn interactive_request(text: &str) -> CompletionRequest {
+        serde_json::from_value(json!({
+            "workflow": "general",
+            "role": "assistant",
+            "include_configured": true,
+            "messages": [{"role": "user", "content": text}],
+        }))
+        .expect("completion request")
+    }
+
+    #[test]
+    fn busy_health_mode_is_transient_provider_backoff() {
+        let busy = ranked_with_mode("http://192.168.1.68:18080/v1", false, Some("busy"));
+        assert!(ranked_candidate_is_in_provider_backoff(&busy));
+        assert!(
+            ranked_candidate_is_transient_backoff(&busy),
+            "a host busy with Gail's own work must be eligible for the transient probe"
+        );
+        let error = ranked_with_mode("http://192.168.1.68:18080/v1", false, Some("error"));
+        assert!(!ranked_candidate_is_transient_backoff(&error));
+    }
+
+    #[test]
+    fn busy_local_llamacpp_health_keeps_recorded_health_and_turns_generic_failures_busy() {
+        let healthy = busy_local_llamacpp_health(
+            HealthBucket {
+                ok: Some(true),
+                mode: Some("runtime_completion".to_string()),
+                checked_at: Some(1.0),
+                latency_ms: Some(900),
+                message: Some("ok".to_string()),
+            },
+            1,
+        );
+        assert!(healthy.ok);
+        assert_eq!(healthy.mode.as_deref(), Some("runtime_completion"));
+
+        for generic in [None, Some("error"), Some("busy")] {
+            let health = busy_local_llamacpp_health(
+                HealthBucket {
+                    ok: Some(false),
+                    mode: generic.map(str::to_string),
+                    checked_at: Some(1.0),
+                    latency_ms: None,
+                    message: Some("error sending request".to_string()),
+                },
+                2,
+            );
+            assert!(!health.ok);
+            assert_eq!(health.mode.as_deref(), Some("busy"), "mode {generic:?}");
+        }
+
+        // A never-probed host is busy, not failed.
+        let unknown = busy_local_llamacpp_health(HealthBucket::default(), 1);
+        assert_eq!(unknown.mode.as_deref(), Some("busy"));
+
+        // A specific failure recorded by a real request is kept.
+        let missing = busy_local_llamacpp_health(
+            HealthBucket {
+                ok: Some(false),
+                mode: Some("missing_endpoint".to_string()),
+                checked_at: Some(1.0),
+                latency_ms: None,
+                message: Some("HTTP 404".to_string()),
+            },
+            1,
+        );
+        assert_eq!(missing.mode.as_deref(), Some("missing_endpoint"));
+    }
+
+    #[test]
+    fn health_probe_failure_is_busy_requires_a_full_timeout_with_gail_work_in_flight() {
+        let timeout = Duration::from_secs(30);
+        let transport_failure = ProviderHealth {
+            ok: false,
+            status_code: None,
+            latency_ms: None,
+            message: Some("openai upstream error: error sending request".to_string()),
+            mode: Some("error".to_string()),
+        };
+        assert!(health_probe_failure_is_busy(
+            &transport_failure,
+            Duration::from_secs(61),
+            timeout,
+            1
+        ));
+        // Nothing of Gail's is in flight: the timeout is a real failure.
+        assert!(!health_probe_failure_is_busy(
+            &transport_failure,
+            Duration::from_secs(61),
+            timeout,
+            0
+        ));
+        // A fast failure (refused connection) is real even while busy.
+        assert!(!health_probe_failure_is_busy(
+            &transport_failure,
+            Duration::from_millis(600),
+            timeout,
+            1
+        ));
+        // An HTTP answer, such as a missing READY marker, is real.
+        let http_failure = ProviderHealth {
+            status_code: Some(200),
+            mode: Some("http".to_string()),
+            ..transport_failure.clone()
+        };
+        assert!(!health_probe_failure_is_busy(
+            &http_failure,
+            Duration::from_secs(61),
+            timeout,
+            1
+        ));
+    }
+
+    #[tokio::test]
+    async fn probe_health_does_not_queue_a_completion_probe_behind_gail_work() {
+        let server = wiremock::MockServer::start().await;
+        mount_llamacpp_models(&server).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(chat_completion_body("READY")),
+            )
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = isolated_test_config(
+            temp.path(),
+            vec![local_llamacpp_profile("LlamaCppSM01", &server.uri())],
+        );
+        let service = GailService::new(config).await.expect("service");
+        let candidate = ProviderCandidate::from_profile(service.config().providers[0].clone());
+
+        set_gail_in_flight(&service, &candidate, 1).await;
+        let busy = service.probe_health(&candidate).await;
+        assert!(!busy.ok);
+        assert_eq!(busy.mode.as_deref(), Some("busy"));
+        assert_eq!(
+            completion_posts(&server).await,
+            0,
+            "the readiness completion must not queue behind Gail's own request"
+        );
+        assert!(
+            service
+                .inner
+                .metrics
+                .health_snapshot(candidate.candidate_id().as_str())
+                .await
+                .checked_at
+                .is_none(),
+            "a deferred probe must not record health"
+        );
+        let summaries = service.provider_summaries(true).await;
+        assert_eq!(summaries[0]["health"]["mode"], "busy");
+        assert_eq!(completion_posts(&server).await, 0);
+
+        set_gail_in_flight(&service, &candidate, 0).await;
+        let probed = service.probe_health(&candidate).await;
+        assert!(probed.ok, "an idle host is probed as before: {probed:?}");
+        assert_eq!(completion_posts(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn probe_timeout_while_gail_dispatches_is_busy_not_error() {
+        let server = wiremock::MockServer::start().await;
+        mount_llamacpp_models(&server).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(5))
+                    .set_body_json(chat_completion_body("READY")),
+            )
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = isolated_test_config(
+            temp.path(),
+            vec![local_llamacpp_profile("LlamaCppSM01", &server.uri())],
+        );
+        let service = GailService::new(config).await.expect("service");
+        let candidate = ProviderCandidate::from_profile(service.config().providers[0].clone());
+
+        // Gail dispatches to the host while the probe is queued there.
+        let probing = {
+            let service = service.clone();
+            let candidate = candidate.clone();
+            tokio::spawn(async move {
+                service
+                    .probe_health_within(&candidate, Duration::from_secs(1))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        set_gail_in_flight(&service, &candidate, 1).await;
+        let health = probing.await.expect("probe task");
+        assert!(!health.ok);
+        assert_eq!(health.mode.as_deref(), Some("busy"));
+        let snapshot = service
+            .inner
+            .metrics
+            .health_snapshot(candidate.candidate_id().as_str())
+            .await;
+        assert!(
+            snapshot.checked_at.is_none(),
+            "a probe that only measured Gail's queue must not be recorded: {snapshot:?}"
+        );
+
+        // The same timeout with nothing of Gail's in flight is still a failure.
+        set_gail_in_flight(&service, &candidate, 0).await;
+        let health = service
+            .probe_health_within(&candidate, Duration::from_secs(1))
+            .await;
+        assert!(!health.ok);
+        assert_eq!(health.mode.as_deref(), Some("error"));
+    }
+
+    fn ids(candidates: &[RankedCandidate]) -> Vec<String> {
+        candidates
+            .iter()
+            .map(|item| item.candidate.candidate_id())
+            .collect()
+    }
+
+    #[test]
+    fn wave_dispatch_pool_keeps_healthy_over_budget_candidates_as_fallback() {
+        // Production shape: sm01 is inside the budget but its health check
+        // failed; sm00 is healthy but its pessimistic ETA is just over the
+        // 900 s cap because one request is in flight.
+        let sm01 = ranked_with_mode("http://192.168.1.68:18080/v1", false, Some("error"));
+        let sm00 = ranked_with_mode("http://192.168.1.66:18080/v1", true, Some("http"));
+        let estimates = HashMap::from([
+            (sm01.candidate.candidate_id(), eta(283_519.0)),
+            (sm00.candidate.candidate_id(), eta(909_250.0)),
+        ]);
+        let pool = wave_dispatch_pool(&[sm01, sm00.clone()], &estimates, Some(900));
+        assert!(pool.remaining.is_empty());
+        assert!(!pool.all_over_budget);
+        assert_eq!(pool.skipped_over_budget, 1);
+        assert_eq!(
+            ids(&pool.over_budget_fallback),
+            vec![sm00.candidate.candidate_id()],
+            "the ETA estimate alone must not discard a healthy candidate"
+        );
+    }
+
+    #[test]
+    fn wave_dispatch_pool_prefers_healthy_candidates_inside_the_budget() {
+        let fast = ranked_with_mode("http://192.168.1.68:18080/v1", true, Some("http"));
+        let slow = ranked_with_mode("http://192.168.1.60:18080/v1", true, Some("http"));
+        let estimates = HashMap::from([
+            (fast.candidate.candidate_id(), eta(20_000.0)),
+            (slow.candidate.candidate_id(), eta(2_000_000.0)),
+        ]);
+        let pool = wave_dispatch_pool(&[fast.clone(), slow.clone()], &estimates, Some(900));
+        assert!(!pool.all_over_budget);
+        assert_eq!(pool.skipped_over_budget, 1);
+        assert_eq!(ids(&pool.remaining), vec![fast.candidate.candidate_id()]);
+        assert_eq!(
+            ids(&pool.over_budget_fallback),
+            vec![slow.candidate.candidate_id()]
+        );
+    }
+
+    #[test]
+    fn wave_dispatch_pool_keeps_ranked_fallback_when_every_candidate_is_over_budget() {
+        let a = ranked_with_mode("http://192.168.1.66:18080/v1", true, Some("http"));
+        let b = ranked_with_mode("http://192.168.1.60:18080/v1", false, Some("error"));
+        let estimates = HashMap::from([
+            (a.candidate.candidate_id(), eta(1_000_000.0)),
+            (b.candidate.candidate_id(), eta(1_000_000.0)),
+        ]);
+        let pool = wave_dispatch_pool(&[a.clone(), b], &estimates, Some(900));
+        assert!(pool.all_over_budget);
+        assert_eq!(ids(&pool.remaining), vec![a.candidate.candidate_id()]);
+        assert!(pool.over_budget_fallback.is_empty());
+    }
+
+    #[test]
+    fn wave_dispatch_pool_has_nothing_to_offer_only_when_every_candidate_backs_off() {
+        let a = ranked_with_mode("http://192.168.1.66:18080/v1", false, Some("error"));
+        let b = ranked_with_mode("http://192.168.1.68:18080/v1", false, Some("busy"));
+        let estimates = HashMap::from([
+            (a.candidate.candidate_id(), eta(10_000.0)),
+            (b.candidate.candidate_id(), eta(2_000_000.0)),
+        ]);
+        let pool = wave_dispatch_pool(&[a, b], &estimates, Some(900));
+        assert!(pool.remaining.is_empty());
+        assert!(pool.over_budget_fallback.is_empty());
+        assert!(!pool.all_over_budget);
+
+        // Without a timeout cap the ETA never filters.
+        let healthy = ranked_with_mode("http://192.168.1.60:18080/v1", true, Some("http"));
+        let pool = wave_dispatch_pool(
+            &[healthy],
+            &HashMap::from([(String::new(), eta(f64::MAX))]),
+            None,
+        );
+        assert_eq!(pool.remaining.len(), 1);
+        assert_eq!(pool.skipped_over_budget, 0);
+        assert!(!pool.all_over_budget);
+    }
+
+    #[test]
+    fn adaptive_backoff_retry_after_uses_the_earliest_window_within_bounds() {
+        assert_eq!(adaptive_backoff_retry_after_seconds([29.2, 12.1]), Some(13));
+        assert_eq!(
+            adaptive_backoff_retry_after_seconds([-4.0]),
+            Some(ADAPTIVE_BACKOFF_RETRY_AFTER_MIN_SECONDS)
+        );
+        assert_eq!(
+            adaptive_backoff_retry_after_seconds([1_800.0]),
+            Some(ADAPTIVE_BACKOFF_RETRY_AFTER_MAX_SECONDS)
+        );
+        assert_eq!(adaptive_backoff_retry_after_seconds([f64::NAN]), None);
+        assert_eq!(adaptive_backoff_retry_after_seconds(Vec::new()), None);
+
+        // Recorded health expires after its TTL; load-derived backoff waits
+        // one full TTL because Gail cannot predict when a slot frees.
+        assert_eq!(
+            backoff_candidate_window_seconds(Some("error"), Some(100.0), 30.0, 110.0),
+            20.0
+        );
+        assert_eq!(
+            backoff_candidate_window_seconds(Some("busy"), Some(100.0), 30.0, 200.0),
+            30.0
+        );
+        assert_eq!(
+            backoff_candidate_window_seconds(Some("timeout"), None, 30.0, 200.0),
+            30.0
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_falls_back_to_healthy_over_budget_candidate_instead_of_503() {
+        // sm01 failed its health check (non-transient `error` backoff) and is
+        // the only candidate inside the ETA budget; sm00 is healthy but its
+        // learned latency puts it over the budget. Gail used to answer 503
+        // "all suitable providers are currently in adaptive backoff" without
+        // attempting either host.
+        let sm01 = wiremock::MockServer::start().await;
+        mount_llamacpp_models(&sm01).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .mount(&sm01)
+            .await;
+        let sm00 = wiremock::MockServer::start().await;
+        mount_llamacpp_models(&sm00).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(chat_completion_body("Hello from sm00.")),
+            )
+            .mount(&sm00)
+            .await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = isolated_test_config(
+            temp.path(),
+            vec![
+                local_llamacpp_profile("LlamaCppSM01", &sm01.uri()),
+                local_llamacpp_profile("LlamaCppSM00", &sm00.uri()),
+            ],
+        );
+        let service = GailService::new(config).await.expect("service");
+        let sm01_candidate = ProviderCandidate::from_profile(service.config().providers[0].clone());
+        let sm00_candidate = ProviderCandidate::from_profile(service.config().providers[1].clone());
+        let metrics = service.metrics();
+        metrics
+            .record_health(
+                &sm01_candidate.summary(None),
+                HealthBucket {
+                    ok: Some(false),
+                    mode: Some("error".to_string()),
+                    checked_at: None,
+                    latency_ms: None,
+                    message: Some("openai upstream error: error sending request".to_string()),
+                },
+            )
+            .await
+            .expect("record sm01 health");
+        metrics
+            .record_health(
+                &sm00_candidate.summary(None),
+                HealthBucket {
+                    ok: Some(true),
+                    mode: Some("runtime_completion".to_string()),
+                    checked_at: None,
+                    latency_ms: Some(120_000),
+                    message: Some("ok".to_string()),
+                },
+            )
+            .await
+            .expect("record sm00 health");
+        // 120 s of learned service time is over the 45 s interactive budget.
+        metrics
+            .record_result_with_context(
+                &sm00_candidate.summary(None),
+                "unknown",
+                "unclassified",
+                "general",
+                "assistant",
+                None,
+                true,
+                Some(120_000),
+                None,
+                0.9,
+                None,
+            )
+            .await
+            .expect("record sm00 latency");
+
+        let response = service
+            .complete(interactive_request("Say hello."))
+            .await
+            .expect("Gail must dispatch to the healthy host instead of returning 503");
+        assert!(
+            response.text.contains("Hello from sm00"),
+            "unexpected response: {response:?}"
+        );
+        assert_eq!(completion_posts(&sm01).await, 0);
+        assert_eq!(completion_posts(&sm00).await, 1);
+    }
+
+    #[tokio::test]
+    async fn automation_keeps_probing_transient_backoff_before_over_budget_fallback() {
+        // The over-budget fallback only replaces a 503. When a candidate
+        // inside the budget is in transient backoff, automation requests
+        // still probe it first, as before.
+        let sm01 = wiremock::MockServer::start().await;
+        mount_llamacpp_models(&sm01).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(chat_completion_body(r#"{"verdict": "approve"}"#)),
+            )
+            .mount(&sm01)
+            .await;
+        let qc00 = wiremock::MockServer::start().await;
+        mount_llamacpp_models(&qc00).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(chat_completion_body(r#"{"verdict": "slow"}"#)),
+            )
+            .mount(&qc00)
+            .await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = isolated_test_config(
+            temp.path(),
+            vec![
+                local_llamacpp_profile("LlamaCppSM01", &sm01.uri()),
+                local_llamacpp_profile("LlamaCppQC00", &qc00.uri()),
+            ],
+        );
+        let service = GailService::new(config).await.expect("service");
+        let sm01_candidate = ProviderCandidate::from_profile(service.config().providers[0].clone());
+        let qc00_candidate = ProviderCandidate::from_profile(service.config().providers[1].clone());
+        let metrics = service.metrics();
+        metrics
+            .record_health(
+                &sm01_candidate.summary(None),
+                HealthBucket {
+                    ok: Some(false),
+                    mode: Some("timeout".to_string()),
+                    checked_at: None,
+                    latency_ms: None,
+                    message: Some("request timed out".to_string()),
+                },
+            )
+            .await
+            .expect("record sm01 health");
+        metrics
+            .record_health(
+                &qc00_candidate.summary(None),
+                HealthBucket {
+                    ok: Some(true),
+                    mode: Some("runtime_completion".to_string()),
+                    checked_at: None,
+                    latency_ms: Some(600_000),
+                    message: Some("ok".to_string()),
+                },
+            )
+            .await
+            .expect("record qc00 health");
+        metrics
+            .record_result_with_context(
+                &qc00_candidate.summary(None),
+                "unknown",
+                "unclassified",
+                "project_solver",
+                "reviewer",
+                None,
+                true,
+                Some(600_000),
+                None,
+                0.9,
+                None,
+            )
+            .await
+            .expect("record qc00 latency");
+
+        let request: CompletionRequest = serde_json::from_value(json!({
+            "workflow": "project_solver",
+            "role": "reviewer",
+            "include_configured": true,
+            "messages": [{
+                "role": "user",
+                "content": "Return only valid JSON with keys: verdict"
+            }],
+        }))
+        .expect("completion request");
+        let response = service
+            .complete(request)
+            .await
+            .expect("the transient probe answers");
+        assert!(
+            response.text.contains("approve"),
+            "unexpected response: {response:?}"
+        );
+        assert_eq!(completion_posts(&sm01).await, 1);
+        assert_eq!(completion_posts(&qc00).await, 0);
+    }
+
+    #[tokio::test]
+    async fn complete_adaptive_backoff_503_carries_retry_after() {
+        let sm01 = wiremock::MockServer::start().await;
+        mount_llamacpp_models(&sm01).await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = isolated_test_config(
+            temp.path(),
+            vec![local_llamacpp_profile("LlamaCppSM01", &sm01.uri())],
+        );
+        let service = GailService::new(config).await.expect("service");
+        let candidate = ProviderCandidate::from_profile(service.config().providers[0].clone());
+        service
+            .metrics()
+            .record_health(
+                &candidate.summary(None),
+                HealthBucket {
+                    ok: Some(false),
+                    mode: Some("error".to_string()),
+                    checked_at: None,
+                    latency_ms: None,
+                    message: Some("openai upstream error: error sending request".to_string()),
+                },
+            )
+            .await
+            .expect("record health");
+
+        let error = service
+            .complete(interactive_request("Say hello."))
+            .await
+            .expect_err("every candidate is in non-transient backoff");
+        assert!(
+            error.to_string().contains("adaptive backoff"),
+            "unexpected error: {error}"
+        );
+        let retry_after = error
+            .retry_after_seconds()
+            .expect("the 503 must carry a retry hint");
+        let local_ttl = local_llamacpp_health_ttl_seconds().ceil() as u64;
+        assert!(
+            (ADAPTIVE_BACKOFF_RETRY_AFTER_MIN_SECONDS..=local_ttl.max(5)).contains(&retry_after),
+            "retry hint {retry_after}s should be the remaining local health window"
+        );
+        assert_eq!(completion_posts(&sm01).await, 0);
     }
 }
