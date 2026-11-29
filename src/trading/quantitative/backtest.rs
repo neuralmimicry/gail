@@ -6,7 +6,10 @@
 //! asynchronous entry point uses `spawn_blocking`, ensuring CPU-heavy research
 //! cannot obstruct Tokio's I/O workers.
 
-use std::{cmp::Ordering, collections::HashMap};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -14,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::super::{
     datalake::{MarketHistoricalFeatures, market_feature_key},
     octobot::{MarketSnapshot, OctobotPortfolio},
-    quant::{QuantParameters, evaluate_universe_for_parameters},
+    quant::{QuantParameterKind, QuantParameters, evaluate_universe_for_parameters},
     quantitative::portfolio::CrossSectionalConfig,
 };
 
@@ -283,7 +286,13 @@ impl NativeQuantBacktester {
             .par_iter()
             .map(|parameters| self.replay_candidate(&ordered_frames, parameters))
             .collect::<Vec<_>>();
-        let walk_forward_folds = self.walk_forward(&ordered_frames, &candidates);
+        let cash_parameter_ids = parameter_sets
+            .iter()
+            .filter(|parameters| parameters.kind == QuantParameterKind::Cash)
+            .map(|parameters| parameters.id.as_str())
+            .collect::<HashSet<_>>();
+        let walk_forward_folds =
+            self.walk_forward(&ordered_frames, &candidates, &cash_parameter_ids);
         let selected_parameter_id = walk_forward_folds
             .last()
             .map(|fold| fold.selected_parameter_id.clone());
@@ -471,6 +480,7 @@ impl NativeQuantBacktester {
         &self,
         frames: &[QuantBacktestFrame],
         candidates: &[CandidateBacktestReport],
+        cash_parameter_ids: &HashSet<&str>,
     ) -> Vec<WalkForwardFoldReport> {
         let training = self.config.minimum_training_frames;
         let validation = self.config.validation_frames;
@@ -502,10 +512,17 @@ impl NativeQuantBacktester {
                     training_end,
                     self.config.confidence_z_score,
                 );
+                // Equal training evidence, including no training trades at
+                // all, must keep the explicit no-trade arm. Only then fall
+                // back to the lowest identifier for a stable choice.
+                let is_cash = |candidate: &CandidateBacktestReport| {
+                    cash_parameter_ids.contains(candidate.parameter_id.as_str())
+                };
                 left_stats
                     .score()
                     .partial_cmp(&right_stats.score())
                     .unwrap_or(Ordering::Equal)
+                    .then_with(|| is_cash(left).cmp(&is_cash(right)))
                     .then_with(|| right.parameter_id.cmp(&left.parameter_id))
             });
             if let Some(selected) = selected {
@@ -715,6 +732,44 @@ mod tests {
                 (trade.net_return_bps - (trade.gross_return_bps - 4.0)).abs() < 1e-9
             })
         );
+    }
+
+    #[test]
+    fn walk_forward_tie_without_training_trades_keeps_the_cash_arm() {
+        let config = NativeBacktestConfig {
+            holding_horizon_seconds: 60,
+            minimum_training_frames: 20,
+            validation_frames: 10,
+            embargo_frames: 1,
+            ..NativeBacktestConfig::default()
+        };
+        // Neither trading arm can clear its entry threshold, so every arm
+        // has identical (empty) training evidence in every fold.
+        let parameter_sets = [
+            parameters("balanced-v1", 5.0),
+            QuantParameters {
+                id: "cash-v1".to_string(),
+                kind: QuantParameterKind::Cash,
+                ..QuantParameters::default()
+            },
+            parameters("volume-confirmed-v1", 5.0),
+        ];
+        let report = NativeQuantBacktester::new(config).run(&frames(80, 0.0), &parameter_sets);
+        assert!(
+            report
+                .candidates
+                .iter()
+                .all(|candidate| candidate.trades == 0)
+        );
+        assert!(!report.walk_forward_folds.is_empty());
+        assert!(
+            report
+                .walk_forward_folds
+                .iter()
+                .all(|fold| fold.selected_parameter_id == "cash-v1")
+        );
+        assert_eq!(report.selected_parameter_id.as_deref(), Some("cash-v1"));
+        assert!(!report.promotion_qualified);
     }
 
     #[tokio::test]

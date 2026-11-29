@@ -31,7 +31,10 @@ use super::{
 };
 
 const POSTGRES_PRUNE_INTERVAL_SECONDS: f64 = 3_600.0;
-const MARKET_DATALAKE_SCHEMA_VERSION: u32 = 3;
+// v4: every `*_24h` field is a trailing-day aggregate. v3 live rows summed the
+// dashboard's whole candle series (weeks of candles) and v3 bootstrap rows held
+// one candle's volume and range, so neither may feed v4 features or replay.
+const MARKET_DATALAKE_SCHEMA_VERSION: u32 = 4;
 // Postgres is an optional mirror for the append-only file lake. Database
 // startup, reads and writes all run outside evaluation and decision tasks.
 const MARKET_DATALAKE_POSTGRES_OPERATION_TIMEOUT_SECONDS: u64 = 30;
@@ -50,9 +53,11 @@ fn now_ts() -> f64 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MarketSample {
-    /// Version of the observation-time contract. Pre-v3 history could stamp a
-    /// candle close at its open or fabricate a missing time. Retain those rows
-    /// for audit, but never reload them into decisions or native validation.
+    /// Version of the observation contract. Pre-v3 history could stamp a
+    /// candle close at its open or fabricate a missing time. Pre-v4 rows
+    /// labelled whole-series or single-candle aggregates as 24h statistics.
+    /// Retain those rows for audit, but never reload them into decisions or
+    /// native validation.
     pub observation_time_contract: i32,
     pub exchange: String,
     pub symbol: String,

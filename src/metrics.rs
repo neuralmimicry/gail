@@ -62,7 +62,25 @@ pub struct MetricsData {
     pub request_flow: RequestFlowMetrics,
     #[serde(default)]
     pub trading_semantic: TradingSemanticMetrics,
+    #[serde(default)]
+    pub trading_advisory: TradingAdvisoryRoundMetrics,
     pub updated_at: f64,
+}
+
+/// Outcome of each trading advisory round (one `consult_all` call: an
+/// evaluation cycle, a discovery review or a pruning review).
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TradingAdvisoryRoundMetrics {
+    /// Rounds that finished, with or without an advisor response.
+    pub rounds: u64,
+    /// Rounds in which no advisor responded, so execution was gated with
+    /// "No advisor responses available".
+    pub no_advisor_rounds: u64,
+    /// Consecutive no-advisor rounds, reset by the next responding round.
+    pub no_advisor_streak: u64,
+    pub last_round_at: Option<f64>,
+    pub last_response_at: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -1571,6 +1589,29 @@ impl MetricsStore {
         self.save(&snapshot).await
     }
 
+    /// Record one finished trading advisory round and return the consecutive
+    /// no-advisor streak after it. The counters are updated in memory, and so
+    /// exported, even if persisting them fails.
+    pub async fn record_trading_advisory_round(&self, responders: usize) -> Result<u64> {
+        let mut data = self.inner.lock().await;
+        let now = now_ts();
+        let rounds = &mut data.trading_advisory;
+        rounds.rounds = rounds.rounds.saturating_add(1);
+        rounds.last_round_at = Some(now);
+        if responders == 0 {
+            rounds.no_advisor_rounds = rounds.no_advisor_rounds.saturating_add(1);
+            rounds.no_advisor_streak = rounds.no_advisor_streak.saturating_add(1);
+        } else {
+            rounds.no_advisor_streak = 0;
+            rounds.last_response_at = Some(now);
+        }
+        let streak = rounds.no_advisor_streak;
+        data.updated_at = now;
+        let snapshot = data.clone();
+        drop(data);
+        self.save(&snapshot).await.map(|()| streak)
+    }
+
     pub async fn record_orchestration_event(
         &self,
         event: &str,
@@ -2619,6 +2660,48 @@ fn routing_profile_key(
     )
 }
 
+/// Alert on a run of rounds with no advisor response, for example
+/// `gail_trading_no_advisor_cycle_streak >= 20`. From 13 to 28 Nov 2026 every
+/// round failed this way for 14.5 days, and no alert fired.
+fn render_trading_advisory_round_metrics(out: &mut String, rounds: &TradingAdvisoryRoundMetrics) {
+    for (name, kind, help, value) in [
+        (
+            "gail_trading_advisory_cycles_total",
+            "counter",
+            "Trading advisory rounds completed, including rounds with no advisor response.",
+            rounds.rounds as f64,
+        ),
+        (
+            "gail_trading_no_advisor_cycles_total",
+            "counter",
+            "Trading advisory rounds that ended with no advisor response.",
+            rounds.no_advisor_rounds as f64,
+        ),
+        (
+            "gail_trading_no_advisor_cycle_streak",
+            "gauge",
+            "Consecutive trading advisory rounds with no advisor response; 0 after a round with a response.",
+            rounds.no_advisor_streak as f64,
+        ),
+        (
+            "gail_trading_last_advisory_cycle_timestamp_seconds",
+            "gauge",
+            "Unix time of the last completed trading advisory round; 0 if none recorded.",
+            valid_unix_timestamp(rounds.last_round_at).unwrap_or(0.0),
+        ),
+        (
+            "gail_trading_last_advisor_response_timestamp_seconds",
+            "gauge",
+            "Unix time of the last trading advisory round with an advisor response; 0 if none recorded.",
+            valid_unix_timestamp(rounds.last_response_at).unwrap_or(0.0),
+        ),
+    ] {
+        out.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
+        ));
+    }
+}
+
 fn render_prometheus_metrics(data: &MetricsData) -> String {
     let mut out = String::new();
     out.push_str(
@@ -2724,6 +2807,7 @@ fn render_prometheus_metrics(data: &MetricsData) -> String {
             "gail_trading_responses_total{{outcome=\"{name}\"}} {value}\n"
         ));
     }
+    render_trading_advisory_round_metrics(&mut out, &data.trading_advisory);
     out.push_str("# HELP gail_provider_candidate_successes_total Gail provider candidate successful completions.\n");
     out.push_str("# TYPE gail_provider_candidate_successes_total counter\n");
     out.push_str("# HELP gail_provider_candidate_failures_total Gail provider candidate failed completions.\n");
@@ -3313,6 +3397,48 @@ mod tests {
             !store
                 .candidate_in_health_backoff(&second.candidate_id, &["ollama_saturated"], 1800.0)
                 .await
+        );
+    }
+
+    #[tokio::test]
+    async fn trading_no_advisor_rounds_are_counted_as_a_resettable_streak() {
+        let path = tempfile::NamedTempFile::new()
+            .expect("temp file")
+            .into_temp_path();
+        let store = MetricsStore::new(path.to_path_buf()).await.expect("store");
+        let rendered = store.prometheus_metrics().await;
+        assert!(rendered.contains("gail_trading_no_advisor_cycle_streak 0\n"));
+        assert!(rendered.contains("gail_trading_last_advisor_response_timestamp_seconds 0\n"));
+
+        assert_eq!(store.record_trading_advisory_round(2).await.unwrap(), 0);
+        for expected in 1..=3 {
+            assert_eq!(
+                store.record_trading_advisory_round(0).await.unwrap(),
+                expected
+            );
+        }
+        let rendered = store.prometheus_metrics().await;
+        assert!(rendered.contains("# TYPE gail_trading_no_advisor_cycles_total counter\n"));
+        assert!(rendered.contains("gail_trading_advisory_cycles_total 4\n"));
+        assert!(rendered.contains("gail_trading_no_advisor_cycles_total 3\n"));
+        assert!(rendered.contains("# TYPE gail_trading_no_advisor_cycle_streak gauge\n"));
+        assert!(rendered.contains("gail_trading_no_advisor_cycle_streak 3\n"));
+        assert!(!rendered.contains("gail_trading_last_advisor_response_timestamp_seconds 0\n"));
+
+        // A responding round ends the streak; the counter keeps the history.
+        assert_eq!(store.record_trading_advisory_round(1).await.unwrap(), 0);
+        let rendered = store.prometheus_metrics().await;
+        assert!(rendered.contains("gail_trading_no_advisor_cycle_streak 0\n"));
+        assert!(rendered.contains("gail_trading_no_advisor_cycles_total 3\n"));
+
+        // The streak survives a restart, so a crash loop cannot hide it.
+        store.record_trading_advisory_round(0).await.unwrap();
+        let reloaded = MetricsStore::new(path.to_path_buf()).await.expect("reload");
+        assert!(
+            reloaded
+                .prometheus_metrics()
+                .await
+                .contains("gail_trading_no_advisor_cycle_streak 1\n")
         );
     }
 
