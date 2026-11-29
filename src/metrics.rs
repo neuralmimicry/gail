@@ -98,6 +98,97 @@ pub struct RequestFlowMetrics {
     pub replied: u64,
     pub failed: u64,
     pub timed_out: u64,
+    /// Requests whose future was dropped before a reply or error was
+    /// recorded: an aborted advisor straggler or best-of-N loser, a caller
+    /// timeout, or an HTTP client disconnect.
+    pub cancelled: u64,
+}
+
+impl RequestFlowMetrics {
+    fn record_received(&mut self) {
+        self.received = self.received.saturating_add(1);
+        self.queued = self.queued.saturating_add(1);
+        self.in_progress = self.in_progress.saturating_add(1);
+    }
+
+    fn record_terminal(&mut self, success: bool, timed_out: bool) {
+        if success {
+            self.replied = self.replied.saturating_add(1);
+        } else {
+            self.failed = self.failed.saturating_add(1);
+            if timed_out {
+                self.timed_out = self.timed_out.saturating_add(1);
+            }
+        }
+        self.leave_in_progress();
+    }
+
+    fn record_cancelled(&mut self) {
+        self.cancelled = self.cancelled.saturating_add(1);
+        self.leave_in_progress();
+    }
+
+    fn leave_in_progress(&mut self) {
+        self.queued = self.queued.saturating_sub(1);
+        self.in_progress = self.in_progress.saturating_sub(1);
+    }
+}
+
+/// Accounts for one received LLM request until it reaches a terminal
+/// outcome.
+///
+/// `MetricsStore::begin_request` counts the request as received and
+/// in progress. `finish` records a reply or failure; if the owning future is
+/// dropped first (including while `finish` waits for the metrics lock),
+/// `Drop` records it as cancelled. Without this, every abandoned request
+/// stayed in `gail_requests_in_progress` and `gail_requests_unaccounted_total`
+/// for the life of the process.
+#[must_use = "dropping the guard records the request as cancelled"]
+pub struct RequestFlowGuard {
+    store: MetricsStore,
+    pending: bool,
+}
+
+impl RequestFlowGuard {
+    pub async fn finish(mut self, success: bool, timed_out: bool) -> Result<()> {
+        let snapshot = {
+            let mut data = self.store.inner.lock().await;
+            self.pending = false;
+            data.request_flow.record_terminal(success, timed_out);
+            data.updated_at = now_ts();
+            data.clone()
+        };
+        self.store.save(&snapshot).await
+    }
+}
+
+impl Drop for RequestFlowGuard {
+    fn drop(&mut self) {
+        if !std::mem::take(&mut self.pending) {
+            return;
+        }
+        // Count the cancellation synchronously when the metrics lock is free;
+        // otherwise hand it to the runtime. The next metrics write persists
+        // it either way.
+        if let Ok(mut data) = self.store.inner.try_lock() {
+            data.request_flow.record_cancelled();
+            data.updated_at = now_ts();
+            return;
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let store = self.store.clone();
+                handle.spawn(async move {
+                    let mut data = store.inner.lock().await;
+                    data.request_flow.record_cancelled();
+                    data.updated_at = now_ts();
+                });
+            }
+            Err(_) => tracing::warn!(
+                "request accounting guard dropped outside a Tokio runtime; cancellation not recorded"
+            ),
+        }
+    }
 }
 
 /// One completed or failed training run.  Training is written by a separate
@@ -1411,11 +1502,36 @@ impl MetricsStore {
         self.save(&snapshot).await
     }
 
+    /// Hold the metrics lock so a test can park a request inside a metrics
+    /// await point (for example the `queue_wait` event recorded right after a
+    /// capacity reservation) and cancel it there deterministically.
+    #[cfg(test)]
+    pub(crate) async fn lock_for_test(&self) -> tokio::sync::MutexGuard<'_, MetricsData> {
+        self.inner.lock().await
+    }
+
+    /// Count a request as received and in progress, returning the guard
+    /// that records its terminal outcome. The guard exists before the first
+    /// await after the counters move, so a caller cancelled while the
+    /// snapshot is persisted is still accounted for.
+    pub async fn begin_request(&self) -> RequestFlowGuard {
+        let (guard, snapshot) = {
+            let mut data = self.inner.lock().await;
+            data.request_flow.record_received();
+            data.updated_at = now_ts();
+            let guard = RequestFlowGuard {
+                store: self.clone(),
+                pending: true,
+            };
+            (guard, data.clone())
+        };
+        let _ = self.save(&snapshot).await;
+        guard
+    }
+
     pub async fn record_request_received(&self) -> Result<()> {
         let mut data = self.inner.lock().await;
-        data.request_flow.received = data.request_flow.received.saturating_add(1);
-        data.request_flow.queued = data.request_flow.queued.saturating_add(1);
-        data.request_flow.in_progress = data.request_flow.in_progress.saturating_add(1);
+        data.request_flow.record_received();
         data.updated_at = now_ts();
         let snapshot = data.clone();
         drop(data);
@@ -1424,16 +1540,7 @@ impl MetricsStore {
 
     pub async fn record_request_terminal(&self, success: bool, timed_out: bool) -> Result<()> {
         let mut data = self.inner.lock().await;
-        data.request_flow.queued = data.request_flow.queued.saturating_sub(1);
-        if success {
-            data.request_flow.replied = data.request_flow.replied.saturating_add(1);
-        } else {
-            data.request_flow.failed = data.request_flow.failed.saturating_add(1);
-            if timed_out {
-                data.request_flow.timed_out = data.request_flow.timed_out.saturating_add(1);
-            }
-        }
-        data.request_flow.in_progress = data.request_flow.in_progress.saturating_sub(1);
+        data.request_flow.record_terminal(success, timed_out);
         data.updated_at = now_ts();
         let snapshot = data.clone();
         drop(data);
@@ -2581,10 +2688,16 @@ fn render_prometheus_metrics(data: &MetricsData) -> String {
         "gail_requests_failed_total {}\n",
         data.request_flow.failed
     ));
+    out.push_str("# HELP gail_requests_cancelled_total Gail LLM requests abandoned by their caller before a terminal outcome.\n# TYPE gail_requests_cancelled_total counter\n");
+    out.push_str(&format!(
+        "gail_requests_cancelled_total {}\n",
+        data.request_flow.cancelled
+    ));
     let terminal = data
         .request_flow
         .replied
-        .saturating_add(data.request_flow.failed);
+        .saturating_add(data.request_flow.failed)
+        .saturating_add(data.request_flow.cancelled);
     let unaccounted = data.request_flow.received.saturating_sub(terminal);
     out.push_str("# HELP gail_requests_terminal_total Gail requests with a recorded terminal outcome.\n# TYPE gail_requests_terminal_total counter\n");
     out.push_str(&format!("gail_requests_terminal_total {terminal}\n"));

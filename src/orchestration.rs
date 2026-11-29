@@ -320,6 +320,58 @@ struct LoadTracker {
     host_usage: HashMap<String, HostLoad>,
 }
 
+impl LoadTracker {
+    fn release_reservation(&mut self, reservation: &LoadReservation) {
+        if let Some(current) = self
+            .candidate_in_flight
+            .get(reservation.candidate_id.as_str())
+            .copied()
+        {
+            if current <= 1 {
+                self.candidate_in_flight
+                    .remove(reservation.candidate_id.as_str());
+            } else {
+                self.candidate_in_flight
+                    .insert(reservation.candidate_id.clone(), current - 1);
+            }
+        }
+        if let Some(host_group) = reservation.host_group.as_ref() {
+            let mut should_remove = false;
+            if let Some(current) = self.host_usage.get_mut(host_group) {
+                current.requests = current.requests.saturating_sub(1);
+                current.cpu = (current.cpu - reservation.resource_cost_cpu).max(0.0);
+                current.ram_mb = current
+                    .ram_mb
+                    .saturating_sub(reservation.resource_cost_ram_mb);
+                current.vram_mb = current
+                    .vram_mb
+                    .saturating_sub(reservation.resource_cost_vram_mb);
+                should_remove = current.requests == 0;
+            }
+            if should_remove {
+                self.host_usage.remove(host_group);
+            }
+        }
+    }
+
+    fn release_waiting(&mut self, candidate_id: &str) {
+        if let Some(current) = self.candidate_waiting.get(candidate_id).copied() {
+            if current <= 1 {
+                self.candidate_waiting.remove(candidate_id);
+            } else {
+                self.candidate_waiting
+                    .insert(candidate_id.to_string(), current - 1);
+            }
+        }
+    }
+}
+
+/// Counts one request queued for a candidate slot.
+///
+/// Every exit releases the count, including cancellation: the id stays in
+/// the guard until `release()` holds the tracker lock, so a caller dropped
+/// while `release()` waits for that lock still releases through `Drop`.
+#[must_use = "dropping the guard releases the queued count immediately"]
 struct CandidateWaitingGuard {
     service: GailService,
     candidate_id: Option<String>,
@@ -334,9 +386,13 @@ impl CandidateWaitingGuard {
     }
 
     async fn release(mut self) {
+        let service = self.service.clone();
+        let mut tracker = service.inner.load_tracker.lock().await;
         if let Some(candidate_id) = self.candidate_id.take() {
-            self.service.release_candidate_waiting(candidate_id).await;
+            tracker.release_waiting(&candidate_id);
         }
+        drop(tracker);
+        service.inner.load_released.notify_waiters();
     }
 }
 
@@ -345,11 +401,26 @@ impl Drop for CandidateWaitingGuard {
         let Some(candidate_id) = self.candidate_id.take() else {
             return;
         };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let service = self.service.clone();
-            handle.spawn(async move {
-                service.release_candidate_waiting(candidate_id).await;
-            });
+        // Release synchronously when the tracker is free so a cancelled
+        // waiter never leaves a stale queue depth behind it; otherwise hand
+        // the release to the runtime.
+        if let Ok(mut tracker) = self.service.inner.load_tracker.try_lock() {
+            tracker.release_waiting(&candidate_id);
+            drop(tracker);
+            self.service.inner.load_released.notify_waiters();
+            return;
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let service = self.service.clone();
+                handle.spawn(async move {
+                    service.release_candidate_waiting(candidate_id).await;
+                });
+            }
+            Err(_) => warn!(
+                candidate_id = %candidate_id,
+                "candidate queue count dropped outside a Tokio runtime and was not released"
+            ),
         }
     }
 }
@@ -392,6 +463,16 @@ struct LoadReservation {
     resource_cost_vram_mb: u64,
 }
 
+/// Owns one candidate/host capacity reservation.
+///
+/// `reserve_candidate_load` creates the guard while it still holds the
+/// tracker lock, so there is no await point at which a reservation exists
+/// without an owner. Every exit releases it, including cancellation: the
+/// reservation stays in the guard until `release()` holds the tracker lock,
+/// so a caller dropped while `release()` waits for that lock still releases
+/// through `Drop`. A leaked reservation keeps a candidate "full" for the
+/// life of the process while its backend sits idle.
+#[must_use = "dropping the guard releases the reservation immediately"]
 struct LoadReservationGuard {
     service: GailService,
     reservation: Option<LoadReservation>,
@@ -406,9 +487,13 @@ impl LoadReservationGuard {
     }
 
     async fn release(mut self) {
+        let service = self.service.clone();
+        let mut tracker = service.inner.load_tracker.lock().await;
         if let Some(reservation) = self.reservation.take() {
-            self.service.release_candidate_load(reservation).await;
+            tracker.release_reservation(&reservation);
         }
+        drop(tracker);
+        service.inner.load_released.notify_waiters();
     }
 }
 
@@ -417,11 +502,26 @@ impl Drop for LoadReservationGuard {
         let Some(reservation) = self.reservation.take() else {
             return;
         };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let service = self.service.clone();
-            handle.spawn(async move {
-                service.release_candidate_load(reservation).await;
-            });
+        // Release synchronously when the tracker is free, so capacity is
+        // back before the cancelled task finishes unwinding; otherwise hand
+        // the release to the runtime.
+        if let Ok(mut tracker) = self.service.inner.load_tracker.try_lock() {
+            tracker.release_reservation(&reservation);
+            drop(tracker);
+            self.service.inner.load_released.notify_waiters();
+            return;
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let service = self.service.clone();
+                handle.spawn(async move {
+                    service.release_candidate_load(reservation).await;
+                });
+            }
+            Err(_) => warn!(
+                candidate_id = %reservation.candidate_id,
+                "candidate load reservation dropped outside a Tokio runtime and was not released"
+            ),
         }
     }
 }
@@ -1864,7 +1964,10 @@ impl GailService {
         &self,
         request: ProviderCompletionRequest,
     ) -> Result<CompletionResponse> {
-        let _ = self.inner.metrics.record_request_received().await;
+        // Owns the received/in-progress accounting: a caller that drops this
+        // future (advisor straggler abort, client disconnect) is recorded as
+        // cancelled instead of staying "in progress" forever.
+        let request_flow = self.inner.metrics.begin_request().await;
         let api_source = request
             .source
             .clone()
@@ -1881,11 +1984,7 @@ impl GailService {
             .err()
             .map(|error| error.to_string().to_ascii_lowercase().contains("timeout"))
             .unwrap_or(false);
-        let _ = self
-            .inner
-            .metrics
-            .record_request_terminal(terminal_ok, timed_out)
-            .await;
+        let _ = request_flow.finish(terminal_ok, timed_out).await;
         let source = result
             .as_ref()
             .map(completion_metric_source)
@@ -1991,7 +2090,7 @@ impl GailService {
                 ));
             }
         };
-        let Some(load_reservation) = self
+        let Some(load_reservation_guard) = self
             .reserve_candidate_load_with_backpressure(&candidate)
             .await
         else {
@@ -2005,7 +2104,6 @@ impl GailService {
                 ),
             ));
         };
-        let load_reservation_guard = LoadReservationGuard::new(self.clone(), load_reservation);
         let mirror_input = self
             .spawn_aarnn_mirror(self.build_aarnn_exchange(
                 request_id.as_str(),
@@ -2023,7 +2121,27 @@ impl GailService {
             ))
             .await;
         let adapter = build_adapter(self.inner.client.clone(), &profile)?;
-        let response_result = adapter.complete(&effective_request).await;
+        info!(request_id = %request_id, candidate_id = %candidate.candidate_id(), lifecycle = "dispatched", "GAIL_ORCHESTRATION_LIFECYCLE");
+        // Adapters apply `timeout_seconds` per HTTP attempt and retry
+        // timeouts, so without this bound a hung backend holds the candidate
+        // slot for several timeout windows. Mirror the orchestrated path,
+        // which bounds each candidate invocation by the same window.
+        let response_result = match effective_request.timeout_seconds.map(|value| value.max(1)) {
+            Some(timeout_seconds) => match tokio::time::timeout(
+                Duration::from_secs(timeout_seconds),
+                adapter.complete(&effective_request),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(GailError::upstream(
+                    candidate.provider_type.as_str(),
+                    Some(StatusCode::GATEWAY_TIMEOUT),
+                    format!("direct provider request exceeded its {timeout_seconds}s timeout"),
+                )),
+            },
+            None => adapter.complete(&effective_request).await,
+        };
         drop(workload_permit);
         load_reservation_guard.release().await;
         let response = match response_result {
@@ -2317,7 +2435,10 @@ impl GailService {
     }
 
     async fn complete_unguarded(&self, request: CompletionRequest) -> Result<CompletionResponse> {
-        let _ = self.inner.metrics.record_request_received().await;
+        // Owns the received/in-progress accounting: a caller that drops this
+        // future (advisor straggler abort, client disconnect) is recorded as
+        // cancelled instead of staying "in progress" forever.
+        let request_flow = self.inner.metrics.begin_request().await;
         let api_source = request
             .source
             .clone()
@@ -2334,11 +2455,7 @@ impl GailService {
             .err()
             .map(|error| error.to_string().to_ascii_lowercase().contains("timeout"))
             .unwrap_or(false);
-        let _ = self
-            .inner
-            .metrics
-            .record_request_terminal(terminal_ok, timed_out)
-            .await;
+        let _ = request_flow.finish(terminal_ok, timed_out).await;
         let source = result
             .as_ref()
             .map(completion_metric_source)
@@ -4934,10 +5051,13 @@ impl GailService {
         }
     }
 
+    /// Reserve one slot for `candidate`, or return `None` when the candidate
+    /// or its host budget is full. The guard is created under the tracker
+    /// lock: callers never hold an unowned reservation across an await.
     async fn reserve_candidate_load(
         &self,
         candidate: &ProviderCandidate,
-    ) -> Option<LoadReservation> {
+    ) -> Option<LoadReservationGuard> {
         let candidate_id = candidate.candidate_id();
         let mut tracker = self.inner.load_tracker.lock().await;
         let candidate_in_flight = tracker
@@ -4977,31 +5097,39 @@ impl GailService {
             .entry(candidate_id.clone())
             .and_modify(|value| *value += 1)
             .or_insert(1);
-        Some(LoadReservation {
-            candidate_id,
-            host_group: candidate.host_group.clone(),
-            resource_cost_cpu: candidate.resource_cost_cpu.max(0.0),
-            resource_cost_ram_mb: candidate.resource_cost_ram_mb,
-            resource_cost_vram_mb: candidate.resource_cost_vram_mb,
-        })
+        Some(LoadReservationGuard::new(
+            self.clone(),
+            LoadReservation {
+                candidate_id,
+                host_group: candidate.host_group.clone(),
+                resource_cost_cpu: candidate.resource_cost_cpu.max(0.0),
+                resource_cost_ram_mb: candidate.resource_cost_ram_mb,
+                resource_cost_vram_mb: candidate.resource_cost_vram_mb,
+            },
+        ))
     }
 
     /// Wait for a candidate/host reservation without polling or blocking a
     /// Tokio worker. Capacity releases wake queued requests through `Notify`.
+    ///
+    /// Cancellation-safe at every await: the queued count and the reservation
+    /// are both owned by guards, so a caller that abandons this future (an
+    /// aborted best-of-N loser, an advisor straggler after quorum, a client
+    /// disconnect) releases whatever it held.
     async fn reserve_candidate_load_with_backpressure(
         &self,
         candidate: &ProviderCandidate,
-    ) -> Option<LoadReservation> {
+    ) -> Option<LoadReservationGuard> {
         let candidate_id = candidate.candidate_id();
-        {
+        let waiting_guard = {
             let mut tracker = self.inner.load_tracker.lock().await;
             tracker
                 .candidate_waiting
                 .entry(candidate_id.clone())
                 .and_modify(|value| *value += 1)
                 .or_insert(1);
-        }
-        let waiting_guard = CandidateWaitingGuard::new(self.clone(), candidate_id);
+            CandidateWaitingGuard::new(self.clone(), candidate_id)
+        };
         let started = Instant::now();
         let deadline =
             Instant::now() + Duration::from_millis(self.candidate_queue_wait_timeout_ms());
@@ -5049,55 +5177,14 @@ impl GailService {
 
     async fn release_candidate_load(&self, reservation: LoadReservation) {
         let mut tracker = self.inner.load_tracker.lock().await;
-        if let Some(current) = tracker
-            .candidate_in_flight
-            .get(reservation.candidate_id.as_str())
-            .copied()
-        {
-            if current <= 1 {
-                tracker
-                    .candidate_in_flight
-                    .remove(reservation.candidate_id.as_str());
-            } else {
-                tracker
-                    .candidate_in_flight
-                    .insert(reservation.candidate_id.clone(), current - 1);
-            }
-        }
-        if let Some(host_group) = reservation.host_group.as_ref() {
-            let mut should_remove = false;
-            if let Some(current) = tracker.host_usage.get_mut(host_group) {
-                current.requests = current.requests.saturating_sub(1);
-                current.cpu = (current.cpu - reservation.resource_cost_cpu).max(0.0);
-                current.ram_mb = current
-                    .ram_mb
-                    .saturating_sub(reservation.resource_cost_ram_mb);
-                current.vram_mb = current
-                    .vram_mb
-                    .saturating_sub(reservation.resource_cost_vram_mb);
-                should_remove = current.requests == 0;
-            }
-            if should_remove {
-                tracker.host_usage.remove(host_group);
-            }
-        }
+        tracker.release_reservation(&reservation);
         drop(tracker);
         self.inner.load_released.notify_waiters();
     }
 
     async fn release_candidate_waiting(&self, candidate_id: String) {
         let mut tracker = self.inner.load_tracker.lock().await;
-        if let Some(current) = tracker
-            .candidate_waiting
-            .get(candidate_id.as_str())
-            .copied()
-        {
-            if current <= 1 {
-                tracker.candidate_waiting.remove(candidate_id.as_str());
-            } else {
-                tracker.candidate_waiting.insert(candidate_id, current - 1);
-            }
-        }
+        tracker.release_waiting(&candidate_id);
         drop(tracker);
         self.inner.load_released.notify_waiters();
     }
@@ -5303,7 +5390,7 @@ impl GailService {
             // fallback wave can immediately try the next model tier.
             self.reserve_candidate_load(&candidate).await
         };
-        let Some(load_reservation) = load_reservation else {
+        let Some(load_reservation_guard) = load_reservation else {
             let event = if wait_for_capacity {
                 "queue_wait_timeout"
             } else {
@@ -5335,7 +5422,6 @@ impl GailService {
             };
         };
         let queue_wait_ms = queue_wait_started.elapsed().as_millis() as u64;
-        let load_reservation_guard = LoadReservationGuard::new(self.clone(), load_reservation);
         let quota_retries = env_int_any(&["LLM_RATE_LIMIT_RETRIES"], 2) as usize;
         let timeout_retries = env_int_any(&["LLM_TIMEOUT_RETRIES"], 0) as usize;
         let quota_backoff_base = env_float_any(&["LLM_RATE_LIMIT_BACKOFF_BASE"], 1.0).max(0.1);
@@ -9443,6 +9529,307 @@ Return only a JSON data instance that satisfies this schema:
         assert!(!contents.contains("private-source") && !contents.contains("private-context"));
     }
 
+    fn single_slot_test_config(temp: &tempfile::TempDir, base_url: String) -> GailConfig {
+        let mut config = GailConfig::default();
+        config.storage.metrics_path = temp.path().join("metrics.json").display().to_string();
+        config.storage.adaptive_schema_path =
+            temp.path().join("adaptive.json").display().to_string();
+        config.storage.api_issues_path = temp.path().join("api_issues.json").display().to_string();
+        config.storage.llm_ledger_path = temp.path().join("llm_ledger.jsonl").display().to_string();
+        config.storage.trainer_output_path = temp.path().join("training").display().to_string();
+        config.providers = vec![ProviderProfile {
+            name: "LlamaCppSingleSlot".to_string(),
+            provider_type: "openai".to_string(),
+            model: Some("qwen3-32b-centriq2400".to_string()),
+            api_key: Some("token".to_string()),
+            base_url: Some(base_url),
+            max_concurrent_requests: Some(1),
+            ..ProviderProfile::default()
+        }];
+        config
+    }
+
+    /// Poll the load tracker until a candidate reaches the expected
+    /// in-flight/waiting counts, failing with the observed counts otherwise.
+    async fn wait_for_candidate_load(
+        service: &GailService,
+        candidate_id: &str,
+        in_flight: usize,
+        waiting: usize,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (current_in_flight, current_waiting) = {
+                let tracker = service.inner.load_tracker.lock().await;
+                (
+                    tracker
+                        .candidate_in_flight
+                        .get(candidate_id)
+                        .copied()
+                        .unwrap_or(0),
+                    tracker
+                        .candidate_waiting
+                        .get(candidate_id)
+                        .copied()
+                        .unwrap_or(0),
+                )
+            };
+            if current_in_flight == in_flight && current_waiting == waiting {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "candidate load never reached in_flight={in_flight} waiting={waiting}; \
+                 observed in_flight={current_in_flight} waiting={current_waiting}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn single_slot_direct_request(
+        base_url: String,
+        timeout_seconds: u64,
+    ) -> ProviderCompletionRequest {
+        ProviderCompletionRequest {
+            provider: "openai".to_string(),
+            model: Some("qwen3-32b-centriq2400".to_string()),
+            api_key: Some("token".to_string()),
+            access_token: None,
+            base_url: Some(base_url),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: MessageContent::Text("Return a trading advisory.".to_string()),
+            }],
+            system: None,
+            max_tokens: Some(64),
+            temperature: Some(0.2),
+            timeout_seconds: Some(timeout_seconds),
+            reasoning_effort: None,
+            request_category: Some("trading_advisory".to_string()),
+            workflow: Some("trading".to_string()),
+            role: Some("assistant".to_string()),
+            min_model_size_b: None,
+            strict_no_downgrade: None,
+            source: Some("gail_trading".to_string()),
+            request_profile: Some("trading".to_string()),
+        }
+    }
+
+    async fn mount_slow_chat_backend(delay: Duration) -> wiremock::MockServer {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": "qwen3-32b-centriq2400"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(delay)
+                    .set_body_json(json!({
+                        "id": "chatcmpl-slow",
+                        "object": "chat.completion",
+                        "model": "qwen3-32b-centriq2400",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "{\"action\":\"hold\"}"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+                    })),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Regression for the 28-29 Nov advisor starvation. The trading advisor
+    /// (`advisor_early_quorum: 1`) and best-of-N fan-out abort straggler
+    /// tasks. A straggler that had just won a freed candidate slot was parked
+    /// in the `queue_wait` metrics write while holding a bare
+    /// `LoadReservation`; aborting it there leaked the slot for the life of
+    /// the process, so a `max_concurrent_requests: 1` candidate stayed full
+    /// while its backend sat idle.
+    #[tokio::test]
+    async fn cancelled_queue_waiter_releases_the_slot_it_just_reserved() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let service = GailService::new(single_slot_test_config(
+            &temp,
+            "http://127.0.0.1:9/v1".to_string(),
+        ))
+        .await
+        .expect("service");
+        let candidate = ProviderCandidate::from_profile(service.config().providers[0].clone());
+        let candidate_id = candidate.candidate_id();
+
+        let active = service
+            .reserve_candidate_load(&candidate)
+            .await
+            .expect("first reservation");
+        let waiter = {
+            let service = service.clone();
+            let candidate = candidate.clone();
+            tokio::spawn(async move {
+                service
+                    .reserve_candidate_load_with_backpressure(&candidate)
+                    .await
+                    .is_some()
+            })
+        };
+        wait_for_candidate_load(&service, &candidate_id, 1, 1).await;
+
+        // Park the waiter in the metrics write that follows a successful
+        // reservation, then free the active slot so the waiter claims it.
+        let metrics_lock = service.inner.metrics.lock_for_test().await;
+        active.release().await;
+        wait_for_candidate_load(&service, &candidate_id, 1, 0).await;
+        assert!(
+            !waiter.is_finished(),
+            "waiter should be parked in its post-reservation metrics write"
+        );
+
+        // The caller gives up on the straggler (quorum reached, round deadline
+        // or client disconnect) exactly while it owns the slot.
+        waiter.abort();
+        assert!(waiter.await.expect_err("aborted").is_cancelled());
+        drop(metrics_lock);
+
+        wait_for_candidate_load(&service, &candidate_id, 0, 0).await;
+        assert!(
+            service.reserve_candidate_load(&candidate).await.is_some(),
+            "the slot owned by the cancelled waiter must be reservable again"
+        );
+    }
+
+    /// Cancelling `LoadReservationGuard::release()` while it waits for the
+    /// tracker lock must still return the slot. The guard used to take its
+    /// reservation before awaiting the lock, so Drop had nothing to release.
+    #[tokio::test]
+    async fn cancelled_guard_release_still_returns_the_slot() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let service = GailService::new(single_slot_test_config(
+            &temp,
+            "http://127.0.0.1:9/v1".to_string(),
+        ))
+        .await
+        .expect("service");
+        let candidate = ProviderCandidate::from_profile(service.config().providers[0].clone());
+        let candidate_id = candidate.candidate_id();
+        let guard = service
+            .reserve_candidate_load(&candidate)
+            .await
+            .expect("reservation");
+
+        let tracker = service.inner.load_tracker.lock().await;
+        let release = tokio::spawn(async move { guard.release().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !release.is_finished(),
+            "release should wait for the tracker"
+        );
+        release.abort();
+        assert!(release.await.expect_err("aborted").is_cancelled());
+        drop(tracker);
+
+        wait_for_candidate_load(&service, &candidate_id, 0, 0).await;
+    }
+
+    /// Regression for `gail_requests_in_progress` /
+    /// `gail_requests_unaccounted_total` climbing to 1850-2665: a
+    /// `direct_complete` future dropped mid-flight (advisor straggler abort,
+    /// HTTP client disconnect) never recorded a terminal outcome.
+    #[tokio::test]
+    async fn cancelled_direct_completion_is_accounted_and_releases_capacity() {
+        let backend = mount_slow_chat_backend(Duration::from_secs(30)).await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let service = GailService::new(single_slot_test_config(&temp, backend.uri()))
+            .await
+            .expect("service");
+        let request = single_slot_direct_request(backend.uri(), 60);
+        let candidate = ProviderCandidate::from_profile(service.direct_provider_profile(&request));
+        let candidate_id = candidate.candidate_id();
+
+        let in_flight = {
+            let service = service.clone();
+            tokio::spawn(async move { service.direct_complete(request).await })
+        };
+        wait_for_candidate_load(&service, &candidate_id, 1, 0).await;
+        let during = service.metrics().prometheus_metrics().await;
+        assert!(during.contains("gail_requests_in_progress 1"), "{during}");
+
+        in_flight.abort();
+        assert!(in_flight.await.expect_err("aborted").is_cancelled());
+
+        wait_for_candidate_load(&service, &candidate_id, 0, 0).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let after = service.metrics().prometheus_metrics().await;
+            if after.contains("gail_requests_in_progress 0\n") {
+                assert!(
+                    after.contains("gail_requests_received_total 1\n"),
+                    "{after}"
+                );
+                assert!(
+                    after.contains("gail_requests_unaccounted_total 0\n"),
+                    "{after}"
+                );
+                assert!(after.contains("gail_requests_queued 0\n"), "{after}");
+                assert!(
+                    after.contains("gail_requests_cancelled_total 1\n"),
+                    "{after}"
+                );
+                assert!(after.contains("gail_requests_failed_total 0\n"), "{after}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cancelled request was never accounted:\n{after}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A direct provider call must honour the request's timeout end to end.
+    /// The adapter applies the timeout per HTTP attempt and retries timeouts,
+    /// so a hung backend previously held the candidate slot for roughly
+    /// `(retries + 1) * timeout_seconds` plus backoff.
+    #[tokio::test]
+    async fn direct_completion_timeout_bounds_adapter_retries() {
+        let backend = mount_slow_chat_backend(Duration::from_secs(30)).await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let service = GailService::new(single_slot_test_config(&temp, backend.uri()))
+            .await
+            .expect("service");
+        let request = single_slot_direct_request(backend.uri(), 1);
+        let candidate = ProviderCandidate::from_profile(service.direct_provider_profile(&request));
+
+        let started = Instant::now();
+        let error = service
+            .direct_complete(request)
+            .await
+            .expect_err("hung backend must time out");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(2_500),
+            "direct completion ignored its 1s timeout and took {elapsed:?}: {error}"
+        );
+        assert!(error.is_timeout(), "{error}");
+        wait_for_candidate_load(&service, &candidate.candidate_id(), 0, 0).await;
+        let after = service.metrics().prometheus_metrics().await;
+        assert!(after.contains("gail_requests_in_progress 0\n"), "{after}");
+        assert!(
+            after.contains("gail_requests_timed_out_total 1\n"),
+            "{after}"
+        );
+    }
+
     #[tokio::test]
     async fn load_reservation_guard_drop_releases_candidate_slot() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -9465,13 +9852,11 @@ Return only a JSON data instance that satisfies this schema:
         let service = GailService::new(config).await.expect("service");
         let candidate = ProviderCandidate::from_profile(service.config().providers[0].clone());
 
-        let reservation = service
+        let guard = service
             .reserve_candidate_load(&candidate)
             .await
             .expect("reserve load");
-        let guard = LoadReservationGuard::new(service.clone(), reservation);
         drop(guard);
-        tokio::time::sleep(Duration::from_millis(20)).await;
 
         let second = service
             .reserve_candidate_load(&candidate)
@@ -9503,13 +9888,13 @@ Return only a JSON data instance that satisfies this schema:
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished(), "waiter should queue at the limit");
 
-        service.release_candidate_load(second).await;
+        second.release().await;
         let queued_reservation = tokio::time::timeout(Duration::from_secs(1), waiter)
             .await
             .expect("capacity release should wake the waiter")
             .expect("waiter task should complete")
             .expect("waiter should acquire released capacity");
-        service.release_candidate_load(queued_reservation).await;
+        queued_reservation.release().await;
         let tracker = service.inner.load_tracker.lock().await;
         assert_eq!(
             tracker.candidate_waiting.get(&candidate.candidate_id()),
