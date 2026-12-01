@@ -151,7 +151,9 @@ mutating OctoBot request.
 
 The runtime claim rejects an equivalent in-flight request and an equivalent fill
 within `min_trade_interval_seconds`. Explicit operator overrides may repeat a
-recent fill, but never collide with an in-flight order.
+recent fill, but never collide with an in-flight order. Each override is
+attempted once and then cleared, so a failed or unacknowledged override order is
+not re-submitted when its intent lease expires.
 
 ### Durable state
 

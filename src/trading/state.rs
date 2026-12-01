@@ -165,6 +165,11 @@ pub struct ExecutionIntentClaim {
 // Override request
 // ---------------------------------------------------------------------------
 
+/// One operator trade request from `POST /v1/trading/override`.
+///
+/// While pending it replaces the decision pipeline for the next evaluation.
+/// It is attempted once and then cleared whatever the outcome; see
+/// `attempt_operator_override` in `trading/mod.rs`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TradeOverride {
     pub action: TradeAction,
@@ -174,6 +179,20 @@ pub struct TradeOverride {
     pub reason: Option<String>,
     pub issued_at: f64,
     pub issued_by: String,
+}
+
+impl TradeOverride {
+    /// Whether `other` is the same operator request (bitwise on floats, so a
+    /// request always matches itself).
+    pub fn is_same_request(&self, other: &Self) -> bool {
+        self.action == other.action
+            && self.exchange == other.exchange
+            && self.symbol == other.symbol
+            && self.amount_usd.map(f64::to_bits) == other.amount_usd.map(f64::to_bits)
+            && self.reason == other.reason
+            && self.issued_at.to_bits() == other.issued_at.to_bits()
+            && self.issued_by == other.issued_by
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -569,6 +588,20 @@ impl TradingState {
     /// Take any pending override and clear it from the state.
     pub fn take_override(&mut self) -> Option<TradeOverride> {
         self.pending_override.take()
+    }
+
+    /// Clear `pending_override` if it is still `attempted`. Returns `false`
+    /// when the operator replaced it while the attempt was running; the newer
+    /// override then stays pending for the next evaluation.
+    pub fn clear_attempted_override(&mut self, attempted: &TradeOverride) -> bool {
+        let still_pending = self
+            .pending_override
+            .as_ref()
+            .is_some_and(|pending| pending.is_same_request(attempted));
+        if still_pending {
+            self.pending_override = None;
+        }
+        still_pending
     }
 
     pub fn remember_external_log(&mut self, fingerprint: String) -> bool {
