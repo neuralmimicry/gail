@@ -165,6 +165,12 @@ Trading state is persisted:
 Persistence writes a unique temporary sibling file and atomically renames it
 over the target. A process failure therefore leaves either the previous complete
 snapshot or the new complete snapshot, not a partially written JSON document.
+
+Restore fails safe. A missing file is a fresh start; a file that exists but
+cannot be read or parsed is moved to `<data_path>.corrupt-<unix ms>` and the
+bridge starts paused, with the failure in `/v1/trading/status`
+(`state_restore_failure`) and `/v1/status/api-issues`, until an operator
+resumes trading. See `docs/OPERATIONS.md`.
 In-flight claims are intentionally runtime-only; filled trades are the durable
 cross-restart deduplication record.
 
