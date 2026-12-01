@@ -73,8 +73,8 @@ use quantitative::sleeves::{evaluate_sleeves_async, market_key as sleeve_market_
 use quantitative::telemetry::reprice_net_edge;
 use refiner::RefinerClient;
 use state::{
-    ExecutedTrade, ExecutionIntentClaim, SharedTradingState, TradeAction, TradeRecordSource,
-    TradingState,
+    ExecutedTrade, ExecutionIntentClaim, SharedTradingState, TradeAction, TradeOverride,
+    TradeRecordSource, TradingState,
 };
 
 fn now_ts() -> f64 {
@@ -1328,10 +1328,6 @@ async fn run_single_evaluation(
             .await;
     }
 
-    let pending_override = {
-        let s = state.0.lock().await;
-        s.pending_override.is_some()
-    };
     let effective_trade_floor = effective_micro_trade_floor_usd(state, config).await;
     let target_selection = if quant_primary {
         select_quant_primary_market(
@@ -1373,6 +1369,9 @@ async fn run_single_evaluation(
     // symbols and amplified one recommendation into many correlated orders.
     let evaluation_targets = vec![target_selection.snapshot.as_ref()];
     let mut evaluated_decisions = Vec::new();
+    // The operator override `decide()` acted on, with its decision. It is
+    // attempted once below and then cleared, whatever the outcome.
+    let mut attempted_override: Option<(TradeOverride, TradeDecision)> = None;
 
     for snapshot in evaluation_targets {
         let snapshot_history = snapshot.and_then(|target| {
@@ -1391,9 +1390,15 @@ async fn run_single_evaluation(
         );
         let fuzzy_out = fuzzy_engine.evaluate(&fuzzy_inputs);
 
-        let mut decision = {
+        let (mut decision, applied_override) = {
             let s = state.0.lock().await;
-            decision_engine.decide(&fuzzy_out, &consensus, snapshot, &s, config)
+            let decision = decision_engine.decide(&fuzzy_out, &consensus, snapshot, &s, config);
+            let applied_override = if decision.override_applied {
+                s.pending_override.clone()
+            } else {
+                None
+            };
+            (decision, applied_override)
         };
 
         if !decision.override_applied
@@ -1466,6 +1471,10 @@ async fn run_single_evaluation(
             decision.confidence
         );
 
+        let is_override = applied_override.is_some();
+        if let Some(operator_override) = applied_override {
+            attempted_override = Some((operator_override, decision.clone()));
+        }
         evaluated_decisions.push(DecisionCandidate {
             decision,
             market_history: snapshot_history,
@@ -1475,7 +1484,7 @@ async fn run_single_evaluation(
         });
 
         // Operator overrides should only be evaluated and executed once.
-        if pending_override {
+        if is_override {
             break;
         }
     }
@@ -1587,19 +1596,34 @@ async fn run_single_evaluation(
         .await;
 
     // --- 6. Execute ranked actionable decisions ---
-    for candidate in deduped_actionables
-        .iter()
-        .take(MAX_EXECUTIONS_PER_EVALUATION)
-    {
+    if let Some((operator_override, decision)) = attempted_override.as_ref() {
+        // An override replaces this cycle's decisions; it is attempted once
+        // (including Hold and Cancel) and then cleared.
         let elm_fingerprint = advisor.qualification_fingerprint();
-        execute_if_warranted(
+        attempt_operator_override(
             octobot,
-            &candidate.decision,
+            decision,
+            operator_override,
             state,
             config,
             elm_fingerprint.as_deref(),
         )
         .await;
+    } else {
+        for candidate in deduped_actionables
+            .iter()
+            .take(MAX_EXECUTIONS_PER_EVALUATION)
+        {
+            let elm_fingerprint = advisor.qualification_fingerprint();
+            execute_if_warranted(
+                octobot,
+                &candidate.decision,
+                state,
+                config,
+                elm_fingerprint.as_deref(),
+            )
+            .await;
+        }
     }
 
     // Increment evaluation counter.
@@ -3933,10 +3957,9 @@ async fn execute_if_warranted(
             return;
         }
         TradeAction::Cancel => {
-            // Cancel pending override order if any.
+            // Nothing to submit. A Cancel override is cleared by
+            // `attempt_operator_override`, like every other override.
             debug!("trading: cancel action — no new order to place");
-            let mut s = state.0.lock().await;
-            s.pending_override = None;
             return;
         }
         _ => {}
@@ -4648,7 +4671,6 @@ async fn execute_if_warranted(
                         config.markout_ledger_size,
                     );
                 }
-                s.pending_override = None; // Clear override once executed.
             }
             state
                 .log(
@@ -4689,6 +4711,119 @@ async fn execute_if_warranted(
                 .await;
         }
     }
+}
+
+/// Result of one operator-override attempt, logged when it is cleared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverrideOutcome {
+    /// A Hold override: no order this cycle.
+    Hold,
+    /// A Cancel override: nothing to submit; it withdraws any earlier one.
+    Cancelled,
+    /// The order was placed and recorded.
+    Filled,
+    /// No order was recorded: an execution gate skipped it, paper mode was
+    /// in force, or the order failed or was not acknowledged (the intent
+    /// lease is then retained as usual).
+    NotFilled,
+}
+
+impl OverrideOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Hold => "hold",
+            Self::Cancelled => "cancelled",
+            Self::Filled => "filled",
+            Self::NotFilled => "not_filled",
+        }
+    }
+}
+
+/// Attempt an operator override once, then clear it whatever the outcome
+/// (GAIL-G03).
+///
+/// `DecisionEngine::decide` returns a pending override before any other
+/// logic. Previously the override was cleared only after a fill, so a Hold
+/// or Cancel override, an override in paper mode, or one whose order was
+/// skipped or failed stayed pending: every later cycle bypassed the
+/// decision pipeline (no paper evidence, maintenance plans discarded), and a
+/// failed Buy/Sell was re-submitted as soon as its intent lease expired.
+///
+/// The override is cleared only if it is still the one attempted, so an
+/// override the operator queues meanwhile stays pending. The cleared state
+/// is persisted and the outcome logged in the `override` category; the log
+/// entry is an error when the attempt logged an execution error.
+async fn attempt_operator_override(
+    octobot: &OctobotClient,
+    decision: &TradeDecision,
+    attempted: &TradeOverride,
+    state: &SharedTradingState,
+    config: &TradingConfig,
+    elm_model_fingerprint: Option<&str>,
+) -> OverrideOutcome {
+    let started_at = now_ts();
+    let trades_before = state.0.lock().await.trade_count;
+    let mut outcome = match decision.action {
+        TradeAction::Hold => OverrideOutcome::Hold,
+        TradeAction::Cancel => OverrideOutcome::Cancelled,
+        _ => OverrideOutcome::NotFilled,
+    };
+    if decision_is_actionable(&decision.action) {
+        execute_if_warranted(octobot, decision, state, config, elm_model_fingerprint).await;
+        if state.0.lock().await.trade_count > trades_before {
+            outcome = OverrideOutcome::Filled;
+        }
+    }
+
+    {
+        let mut current = state.0.lock().await;
+        let cleared = current.clear_attempted_override(attempted);
+        // The execution step's own log says why nothing was filled.
+        let execution_entry = current
+            .activity_log
+            .iter()
+            .rev()
+            .take_while(|entry| entry.ts >= started_at)
+            .find(|entry| matches!(entry.category.as_str(), "execute" | "paper"))
+            .map(|entry| (entry.level.clone(), entry.message.clone()));
+        let level = match &execution_entry {
+            Some((level, _)) if level == "error" => "error",
+            _ if outcome == OverrideOutcome::Filled => "info",
+            _ if outcome == OverrideOutcome::NotFilled => "warn",
+            _ => "info",
+        };
+        let message = format!(
+            "Operator override {} by {} attempted: {}; {}",
+            attempted.action,
+            attempted.issued_by,
+            outcome.as_str(),
+            if cleared {
+                "override cleared"
+            } else {
+                "a newer override stays pending"
+            }
+        );
+        info!("trading: {message}");
+        current.log(
+            level,
+            "override",
+            message,
+            json!({
+                "outcome": outcome.as_str(),
+                "action": attempted.action,
+                "exchange": decision.exchange,
+                "symbol": decision.symbol,
+                "amount_usd": decision.amount_usd,
+                "issued_by": attempted.issued_by,
+                "issued_at": attempted.issued_at,
+                "reason": attempted.reason,
+                "execution_detail": execution_entry.map(|(_, message)| message),
+                "cleared": cleared,
+            }),
+        );
+    }
+    state.persist(&PathBuf::from(&config.data_path)).await;
+    outcome
 }
 
 async fn claim_execution_intent(

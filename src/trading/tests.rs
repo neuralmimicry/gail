@@ -3907,6 +3907,377 @@ mod tests {
         server.verify().await;
     }
 
+    // -----------------------------------------------------------------------
+    // Operator overrides are attempted once and then cleared (GAIL-G03).
+    // -----------------------------------------------------------------------
+
+    fn buy_override(issued_at: f64) -> TradeOverride {
+        TradeOverride {
+            action: TradeAction::Buy,
+            exchange: Some("binance".to_string()),
+            symbol: Some("BTC/USDT".to_string()),
+            amount_usd: Some(10.0),
+            reason: Some("operator test".to_string()),
+            issued_at,
+            issued_by: "operator".to_string(),
+        }
+    }
+
+    /// Queue `operator_override` and return the decision `decide()` makes
+    /// from it, as the evaluation cycle does.
+    async fn override_decision(
+        state: &SharedTradingState,
+        operator_override: &TradeOverride,
+        config: &TradingConfig,
+    ) -> TradeDecision {
+        let mut current = state.0.lock().await;
+        current.pending_override = Some(operator_override.clone());
+        let mut market = make_snapshot("binance", "BTC/USDT", 50_000.0, 5.0, 2_000_000.0);
+        market.fetched_at = super::super::now_ts();
+        let decision = DecisionEngine::new(0.4).decide(
+            &FuzzyEngine::new().evaluate(&bullish_inputs()),
+            &make_strong_bullish_consensus(),
+            Some(&market),
+            &current,
+            config,
+        );
+        assert!(decision.override_applied);
+        assert_eq!(decision.action, operator_override.action);
+        decision
+    }
+
+    /// After an attempt the override is gone from memory and from disk, the
+    /// outcome is logged, and the next decision uses the normal pipeline.
+    async fn assert_override_cleared(state: &SharedTradingState, config: &TradingConfig) {
+        let current = state.0.lock().await;
+        assert!(
+            current.pending_override.is_none(),
+            "an attempted override must be cleared whatever the outcome"
+        );
+        assert!(
+            current
+                .activity_log
+                .iter()
+                .any(|entry| entry.category == "override" && entry.message.contains("cleared")),
+            "the outcome must be logged"
+        );
+        let mut market = make_snapshot("binance", "BTC/USDT", 50_000.0, 5.0, 2_000_000.0);
+        market.fetched_at = super::super::now_ts();
+        let next = DecisionEngine::new(0.4).decide(
+            &FuzzyEngine::new().evaluate(&bullish_inputs()),
+            &make_strong_bullish_consensus(),
+            Some(&market),
+            &current,
+            config,
+        );
+        assert!(
+            !next.override_applied,
+            "later cycles must use the decision pipeline again"
+        );
+        drop(current);
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config.data_path).unwrap()).unwrap();
+        assert!(
+            persisted["pending_override"].is_null(),
+            "the cleared override must be persisted"
+        );
+    }
+
+    /// OctoBot routes used by a buy, with `order` answering order creation.
+    async fn mount_buy_fixture(
+        server: &MockServer,
+        order: ResponseTemplate,
+        expected_orders: impl Into<wiremock::Times>,
+    ) {
+        Mock::given(method("POST"))
+            .and(path("/api/refresh_portfolio"))
+            .respond_with(ResponseTemplate::new(200).set_body_json("Portfolio(s) refreshed"))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/portfolio"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "USDT":{"free":1000,"total":1000,"value_usd":1000,
+                    "exchanges":{"binance":{"free":1000,"total":1000,"value_usd":1000}}},
+                "total_value_usd":1000
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/first_exchange_details"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"exchange_name":"binance","exchange_id":"binance-id"})),
+            )
+            .mount(server)
+            .await;
+        Mock::given(method("GET")).and(path("/api/exchanges"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"name":"binance","exchange_id":"binance-id","enabled":true,"symbols":["BTC/USDT"]}])))
+            .mount(server).await;
+        Mock::given(method("GET"))
+            .and(path("/api/market/ticker"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"last":50000,"timestamp":super::super::now_ts()})),
+            )
+            .mount(server)
+            .await;
+        Mock::given(method("GET")).and(path("/trading"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"<a href="/symbol_market_status?exchange_id=binance-id&amp;symbol=BTC%2FUSDT">Binance</a>"#))
+            .mount(server).await;
+        for route in ["/api/orders", "/api/trades"] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+                .mount(server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/api/orders"))
+            .and(query_param("action", "create_order"))
+            .respond_with(order)
+            .expect(expected_orders)
+            .mount(server)
+            .await;
+    }
+
+    /// Make the local fixture state eligible for live execution: paper
+    /// qualified for this build and a viable backtest. Never production data.
+    async fn qualify_fixture_for_live(state: &SharedTradingState, config: &TradingConfig) {
+        use crate::trading::qualification::PaperQualificationPolicy;
+        let revision =
+            super::super::paper_decision_fingerprint(crate::build_info::revision(), None, config);
+        let policy = PaperQualificationPolicy {
+            min_evaluations: config.paper_qualification_min_evaluations,
+            min_validated_intents: config.paper_qualification_min_validated_intents,
+            validity_seconds: config.paper_qualification_validity_seconds as f64,
+            intent_lease_seconds: config.execution_lease_seconds,
+        };
+        let mut current = state.0.lock().await;
+        for index in 0..config.paper_qualification_min_validated_intents {
+            current.paper_qualification.observe_intent(
+                &revision,
+                &format!("fixture:{index}"),
+                (index + 1) * (config.paper_qualification_min_evaluations + 1),
+                super::super::now_ts(),
+                policy,
+            );
+        }
+        current.last_backtest = Some(BacktestSummary {
+            assessment: ApproachAssessment::Viable,
+            profitability_pct: Some(config.backtest_profitability_threshold + 1.0),
+            total_trades: 20,
+            ..BacktestSummary::incomplete("isolated fixture, never production evidence")
+        });
+    }
+
+    fn override_test_config(server: &MockServer, storage: &tempfile::TempDir) -> TradingConfig {
+        TradingConfig {
+            octobot_base_url: server.uri(),
+            data_path: storage.path().join("state.json").display().to_string(),
+            ..default_config()
+        }
+    }
+
+    #[tokio::test]
+    async fn hold_override_is_cleared_after_one_attempt() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = override_test_config(&server, &storage);
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        let hold = TradeOverride {
+            action: TradeAction::Hold,
+            ..buy_override(1_000.0)
+        };
+        let decision = override_decision(&state, &hold, &config).await;
+
+        let outcome = super::super::attempt_operator_override(
+            &client, &decision, &hold, &state, &config, None,
+        )
+        .await;
+
+        assert_eq!(outcome, super::super::OverrideOutcome::Hold);
+        assert_override_cleared(&state, &config).await;
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "a hold override never calls OctoBot"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_override_is_cleared_after_one_attempt() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = override_test_config(&server, &storage);
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        let cancel = TradeOverride {
+            action: TradeAction::Cancel,
+            ..buy_override(1_000.0)
+        };
+        let decision = override_decision(&state, &cancel, &config).await;
+
+        let outcome = super::super::attempt_operator_override(
+            &client, &decision, &cancel, &state, &config, None,
+        )
+        .await;
+
+        assert_eq!(outcome, super::super::OverrideOutcome::Cancelled);
+        assert_override_cleared(&state, &config).await;
+    }
+
+    #[tokio::test]
+    async fn paper_mode_override_is_cleared_without_ordering_or_counting_as_evidence() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = override_test_config(&server, &storage);
+        assert!(!config.live_execution_enabled);
+        mount_buy_fixture(&server, ResponseTemplate::new(500), 0).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        let operator_override = buy_override(1_000.0);
+        let decision = override_decision(&state, &operator_override, &config).await;
+
+        let outcome = super::super::attempt_operator_override(
+            &client,
+            &decision,
+            &operator_override,
+            &state,
+            &config,
+            None,
+        )
+        .await;
+
+        assert_eq!(outcome, super::super::OverrideOutcome::NotFilled);
+        assert_override_cleared(&state, &config).await;
+        let current = state.0.lock().await;
+        assert_eq!(current.trade_count, 0);
+        assert_eq!(
+            current.paper_qualification.validated_intents, 0,
+            "overrides are not paper evidence"
+        );
+        drop(current);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn failed_override_order_is_cleared_and_not_resubmitted() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = TradingConfig {
+            live_execution_enabled: true,
+            backtesting_enabled: true,
+            ..override_test_config(&server, &storage)
+        };
+        mount_buy_fixture(
+            &server,
+            ResponseTemplate::new(500).set_body_string("exchange unavailable"),
+            1..,
+        )
+        .await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        qualify_fixture_for_live(&state, &config).await;
+        let operator_override = buy_override(1_000.0);
+        let decision = override_decision(&state, &operator_override, &config).await;
+
+        let outcome = super::super::attempt_operator_override(
+            &client,
+            &decision,
+            &operator_override,
+            &state,
+            &config,
+            None,
+        )
+        .await;
+
+        assert_eq!(outcome, super::super::OverrideOutcome::NotFilled);
+        assert_override_cleared(&state, &config).await;
+        let current = state.0.lock().await;
+        assert_eq!(current.trade_count, 0);
+        assert!(
+            current
+                .activity_log
+                .iter()
+                .any(|entry| entry.category == "override" && entry.level == "error"),
+            "a failed order attempt is logged as an error"
+        );
+        drop(current);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn filled_override_is_cleared() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = TradingConfig {
+            live_execution_enabled: true,
+            backtesting_enabled: true,
+            ..override_test_config(&server, &storage)
+        };
+        mount_buy_fixture(
+            &server,
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "override-fill",
+                "symbol": "BTC/USDT",
+                "side": "buy",
+                "price": 50000,
+                "status": "submitted"
+            })),
+            1,
+        )
+        .await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        qualify_fixture_for_live(&state, &config).await;
+        let operator_override = buy_override(1_000.0);
+        let decision = override_decision(&state, &operator_override, &config).await;
+
+        let outcome = super::super::attempt_operator_override(
+            &client,
+            &decision,
+            &operator_override,
+            &state,
+            &config,
+            None,
+        )
+        .await;
+
+        assert_eq!(outcome, super::super::OverrideOutcome::Filled);
+        assert_override_cleared(&state, &config).await;
+        assert_eq!(state.0.lock().await.trade_count, 1);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn override_queued_during_an_attempt_stays_pending() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = override_test_config(&server, &storage);
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        let first = TradeOverride {
+            action: TradeAction::Hold,
+            ..buy_override(1_000.0)
+        };
+        let decision = override_decision(&state, &first, &config).await;
+        // The operator replaces the override after the cycle decided on the
+        // first one but before the attempt finished.
+        let second = buy_override(2_000.0);
+        state.0.lock().await.pending_override = Some(second.clone());
+
+        super::super::attempt_operator_override(&client, &decision, &first, &state, &config, None)
+            .await;
+
+        let pending = state.0.lock().await.pending_override.clone();
+        assert_eq!(
+            pending.map(|pending| pending.issued_at),
+            Some(second.issued_at),
+            "only the attempted override is cleared"
+        );
+    }
+
     #[tokio::test]
     async fn octobot_direct_ack_skips_repeat_baseline_but_ambiguous_reply_stops_submission() {
         use std::sync::{
