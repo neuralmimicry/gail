@@ -42,6 +42,14 @@ const MARKET_DATALAKE_POSTGRES_MIRROR_QUEUE_CAPACITY: usize = 32;
 const MARKET_DATALAKE_POSTGRES_MIRROR_BATCH_SIZE: usize = 500;
 const MARKET_DATALAKE_POSTGRES_MIRROR_RETRIES: usize = 2;
 const MARKET_DATALAKE_POSTGRES_MIRROR_RETRY_DELAY_SECONDS: u64 = 1;
+/// A span-labelled feature (a window's momentum, the drawdown from the window
+/// peak) is reported only when the samples inside the window reach back over
+/// at least this share of it. Without the check a symbol with 21 hours of
+/// history reported a "60-day" momentum and drawdown, while a bootstrapped
+/// symbol reported the real 60-day values, so scorecards compared different
+/// horizons under one label. The slack admits sparse sampling at the window
+/// edge, such as one daily or hourly candle.
+const HISTORY_WINDOW_MIN_COVERAGE: f64 = 0.9;
 
 fn now_ts() -> f64 {
     SystemTime::now()
@@ -98,6 +106,9 @@ pub struct MarketHistoricalFeatures {
     pub samples: usize,
     pub first_ts: Option<f64>,
     pub last_ts: Option<f64>,
+    /// Seconds between the oldest and newest sample in the long window. A
+    /// windowed feature is `None` when this does not cover that window.
+    pub span_seconds: Option<f64>,
     pub freshness_seconds: Option<f64>,
     pub momentum_short_pct: Option<f64>,
     pub momentum_mid_pct: Option<f64>,
@@ -862,10 +873,16 @@ fn build_native_backtest_frames(
 ) -> Vec<QuantBacktestFrame> {
     let mut ranked_symbols = samples_by_symbol.into_iter().collect::<Vec<_>>();
     ranked_symbols.sort_by(|left, right| {
+        // Quote-currency volume: base volume is not comparable across symbols.
         let liquidity = |samples: &[MarketSample]| {
             samples
                 .last()
-                .and_then(|sample| sample.volume_24h.map(|volume| volume * sample.price))
+                .and_then(|sample| {
+                    sample
+                        .microstructure
+                        .quote_volume_24h
+                        .or_else(|| sample.volume_24h.map(|volume| volume * sample.price))
+                })
                 .filter(|value| value.is_finite())
                 .unwrap_or(0.0)
         };
@@ -983,12 +1000,20 @@ fn compute_features(
     if long_window.len() < config.min_samples {
         return None;
     }
+    let covers = |window: &[MarketSample], window_seconds: u64| {
+        window_covers(window, anchor_ts, window_seconds as f64)
+    };
+    let short_covered = covers(short_window, config.short_window_seconds);
+    let mid_covered = covers(mid_window, config.mid_window_seconds);
+    let long_covered = covers(long_window, config.long_window_seconds);
 
-    let short_momentum = window_change_pct(short_window);
-    let mid_momentum = window_change_pct(mid_window);
-    let long_momentum = window_change_pct(long_window);
+    let short_momentum = window_change_pct(short_window).filter(|_| short_covered);
+    let mid_momentum = window_change_pct(mid_window).filter(|_| mid_covered);
+    let long_momentum = window_change_pct(long_window).filter(|_| long_covered);
+    // Return dispersion between consecutive samples does not depend on how
+    // far back the series reaches, so it is reported for any long window.
     let volatility_pct = realized_volatility_pct(long_window);
-    let drawdown_pct = drawdown_from_peak_pct(long_window);
+    let drawdown_pct = drawdown_from_peak_pct(long_window).filter(|_| long_covered);
     let short_volume_avg = average_volume(short_window);
     let long_volume_avg = average_volume(long_window);
     let volume_ratio_short_long = match (short_volume_avg, long_volume_avg) {
@@ -1000,6 +1025,9 @@ fn compute_features(
         samples: long_window.len(),
         first_ts: long_window.first().map(|sample| sample.captured_ts),
         last_ts: Some(latest.captured_ts),
+        span_seconds: long_window
+            .first()
+            .map(|sample| (anchor_ts - sample.captured_ts).max(0.0)),
         freshness_seconds: Some((now - latest.captured_ts).max(0.0)),
         momentum_short_pct: short_momentum,
         momentum_mid_pct: mid_momentum,
@@ -1019,6 +1047,14 @@ fn window_slice(samples: &[MarketSample], since_ts: f64) -> &[MarketSample] {
         .position(|sample| sample.captured_ts + f64::EPSILON >= since_ts)
         .unwrap_or(samples.len().saturating_sub(1));
     &samples[idx..]
+}
+
+/// Whether `window` (samples newest-last, ending at `anchor_ts`) reaches back
+/// over [`HISTORY_WINDOW_MIN_COVERAGE`] of `window_seconds`.
+fn window_covers(window: &[MarketSample], anchor_ts: f64, window_seconds: f64) -> bool {
+    window.first().is_some_and(|first| {
+        anchor_ts - first.captured_ts >= window_seconds * HISTORY_WINDOW_MIN_COVERAGE
+    })
 }
 
 fn window_change_pct(samples: &[MarketSample]) -> Option<f64> {
@@ -1882,7 +1918,9 @@ mod tests {
 
         let base_ts = 1_717_430_000.0;
         let mut snapshots = Vec::new();
-        for idx in 0..12 {
+        // 2h25m of 5-minute samples: the 30-minute and 2-hour windows are
+        // covered, the 2-day window is not.
+        for idx in 0..30 {
             let price = 600.0 + idx as f64 * 2.0;
             snapshots.push(MarketSnapshot {
                 exchange: "binance".to_string(),
@@ -1899,7 +1937,7 @@ mod tests {
             });
         }
         let summary = lake.ingest_snapshots(&snapshots).await;
-        assert_eq!(summary.persisted, 12);
+        assert_eq!(summary.persisted, 30);
 
         let features = lake.features_for_symbol("binance", "BNB/USDT").await;
         let features = features.expect("features");
@@ -1907,6 +1945,67 @@ mod tests {
         assert!(features.momentum_short_pct.unwrap_or(0.0) > 0.0);
         assert!(features.momentum_mid_pct.unwrap_or(0.0) > 0.0);
         assert!(features.volume_ratio_short_long.unwrap_or(1.0) > 0.0);
+        assert_eq!(features.span_seconds, Some(29.0 * 300.0));
+        assert_eq!(
+            features.momentum_long_pct, None,
+            "2h25m of history is not a 2-day momentum"
+        );
+        assert_eq!(features.drawdown_pct, None);
+        assert!(features.volatility_pct.is_some());
+    }
+
+    fn hourly_samples(symbol: &str, prices: &[f64], end_ts: f64) -> Vec<MarketSample> {
+        let count = prices.len();
+        prices
+            .iter()
+            .enumerate()
+            .map(|(index, price)| MarketSample {
+                observation_time_contract: MARKET_DATALAKE_SCHEMA_VERSION as i32,
+                exchange: "bitget".to_string(),
+                symbol: symbol.to_string(),
+                captured_ts: end_ts - (count - 1 - index) as f64 * 3_600.0,
+                price: *price,
+                ..MarketSample::default()
+            })
+            .collect()
+    }
+
+    /// Regression for the 1 Dec XRP/ADA scorecards. XRP had 300 days of
+    /// bootstrapped history and reported its real 60-day move (-35 %); ADA had
+    /// 21 hours of live samples and reported that as its "60-day" momentum. The
+    /// two values shared a label but not a horizon.
+    #[test]
+    fn windowed_features_require_history_that_covers_the_window() {
+        let config = MarketDataLakeConfig::from_trading_config(&TradingConfig::default(), None);
+        let now = 1_796_158_849.0;
+
+        // 21 hours of hourly samples: short (60 min) and nothing longer.
+        let prices = (0..22)
+            .map(|hour| 0.1463 + hour as f64 * 0.0002)
+            .collect::<Vec<_>>();
+        let short = compute_features(&hourly_samples("ADA/USDT", &prices, now), now, &config)
+            .expect("enough samples for features");
+        assert!(short.momentum_short_pct.is_some());
+        assert_eq!(short.momentum_mid_pct, None, "21h does not cover 24h");
+        assert_eq!(short.momentum_long_pct, None, "21h does not cover 60 days");
+        assert_eq!(short.drawdown_pct, None, "no 60-day peak is known");
+        assert_eq!(short.span_seconds, Some(21.0 * 3_600.0));
+
+        // 61 days of hourly samples falling from 1.47 to 0.95: every window
+        // is covered and the long momentum is the real move.
+        let hours = 61 * 24;
+        let prices = (0..=hours)
+            .map(|hour| 1.47 - (1.47 - 0.95) * hour as f64 / hours as f64)
+            .collect::<Vec<_>>();
+        let long = compute_features(&hourly_samples("XRP/USDT", &prices, now), now, &config)
+            .expect("features");
+        let momentum_long = long.momentum_long_pct.expect("60 days are covered");
+        assert!(
+            (-36.0..-33.0).contains(&momentum_long),
+            "a genuine 60-day decline is kept, got {momentum_long}"
+        );
+        assert!(long.momentum_mid_pct.is_some());
+        assert!(long.drawdown_pct.is_some_and(|drawdown| drawdown < -30.0));
     }
 
     #[tokio::test]
@@ -1965,7 +2064,9 @@ mod tests {
             .await
             .expect("file-backed history should be recovered after restart");
         assert!(features.samples >= 4);
-        assert!(features.momentum_mid_pct.unwrap_or_default() > 0.0);
+        // 55 minutes of recovered samples cover the 30-minute window only.
+        assert!(features.momentum_short_pct.unwrap_or_default() > 0.0);
+        assert_eq!(features.momentum_mid_pct, None);
     }
 
     #[tokio::test]

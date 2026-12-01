@@ -29,6 +29,7 @@ pub mod quantitative;
 pub mod refiner;
 mod review_worker;
 pub mod state;
+pub mod venue_tickers;
 
 #[cfg(test)]
 mod tests;
@@ -75,6 +76,9 @@ use refiner::RefinerClient;
 use state::{
     ExecutedTrade, ExecutionIntentClaim, SharedTradingState, TradeAction, TradeOverride,
     TradeRecordSource, TradingState,
+};
+use venue_tickers::{
+    VENUE_TICKER_MAX_AGE_SECONDS, VenueEnrichmentSummary, VenueTickerBook, VenueTickerClient,
 };
 
 fn now_ts() -> f64 {
@@ -331,6 +335,12 @@ async fn run_evaluation_loop(
     octobot
         .restore_exchange_circuit(restored_exchange_circuit)
         .await;
+    let venue_tickers = VenueTickerClient::new(
+        config.venue_tickers_enabled,
+        &config.venue_ticker_endpoints,
+        config.venue_ticker_refresh_seconds,
+        config.venue_ticker_timeout_seconds,
+    );
     let refiner = RefinerClient::new(
         &config.refiner_base_url,
         config.refiner_api_token.as_deref(),
@@ -628,6 +638,7 @@ async fn run_evaluation_loop(
                     &state,
                     EvaluationServices {
                         octobot: &octobot,
+                        venue_tickers: &venue_tickers,
                         refiner: &refiner,
                         fuzzy_engine: &fuzzy_engine,
                         advisor: &advisor,
@@ -681,6 +692,7 @@ async fn run_evaluation_loop(
                         let config = config.clone();
                         let state = state.clone();
                         let octobot = octobot.clone();
+                        let venue_tickers = venue_tickers.clone();
                         let refiner = refiner.clone();
                         let advisor = advisor.clone();
                         let lake = market_data_lake.clone();
@@ -688,32 +700,22 @@ async fn run_evaluation_loop(
                             let fuzzy = FuzzyEngine::new();
                             let engine = DecisionEngine::new(config.fuzzy_weight);
                             let fingerprint = advisor.qualification_fingerprint();
+                            let services = MaintenanceServices {
+                                octobot: &octobot,
+                                venue_tickers: &venue_tickers,
+                                refiner: &refiner,
+                                fuzzy_engine: &fuzzy,
+                                advisor: &advisor,
+                                decision_engine: &engine,
+                                market_data_lake: lake.as_ref(),
+                            };
                             let decision = match kind {
                                 MaintenanceKind::Discovery => {
-                                    plan_non_portfolio_discovery_cycle(
-                                        &config,
-                                        &state,
-                                        &octobot,
-                                        &refiner,
-                                        &fuzzy,
-                                        &advisor,
-                                        &engine,
-                                        lake.as_ref(),
-                                    )
-                                    .await
+                                    plan_non_portfolio_discovery_cycle(&config, &state, services)
+                                        .await
                                 }
                                 MaintenanceKind::Pruning => {
-                                    plan_portfolio_pruning_cycle(
-                                        &config,
-                                        &state,
-                                        &octobot,
-                                        &refiner,
-                                        &fuzzy,
-                                        &advisor,
-                                        &engine,
-                                        lake.as_ref(),
-                                    )
-                                    .await
+                                    plan_portfolio_pruning_cycle(&config, &state, services).await
                                 }
                             };
                             MaintenanceReviewResult {
@@ -867,6 +869,7 @@ fn native_backtest_summary(
 
 struct EvaluationServices<'a> {
     octobot: &'a OctobotClient,
+    venue_tickers: &'a VenueTickerClient,
     refiner: &'a RefinerClient,
     fuzzy_engine: &'a FuzzyEngine,
     advisor: &'a TradingAdvisor,
@@ -883,6 +886,7 @@ async fn run_single_evaluation(
 ) {
     let EvaluationServices {
         octobot,
+        venue_tickers,
         refiner,
         fuzzy_engine,
         advisor,
@@ -906,10 +910,14 @@ async fn run_single_evaluation(
             evaluation_snapshot_limit,
         )
         .await;
-    let market_snapshots = filter_fresh_market_snapshots(
+    let mut market_snapshots = filter_fresh_market_snapshots(
         fetched_market_snapshots.clone(),
         config.market_snapshot_ttl_seconds,
     );
+    // OctoBot has 24h statistics only for the pairs it watches; the rest of
+    // this cycle's sample had none, so their scores collapsed toward zero and
+    // the watched pairs always won the advisory and decision ranking.
+    let venue_statistics = enrich_with_venue_statistics(venue_tickers, &mut market_snapshots).await;
     if market_snapshots.len() != fetched_market_snapshots.len() {
         state
             .log_warn(
@@ -1581,6 +1589,7 @@ async fn run_single_evaluation(
                     })
                 }),
                 "execution_gate_reason": execution_gate_reason,
+                "venue_statistics": venue_statistics,
                 "target_selection": {
                     "note": target_selection.note,
                     "used_target_signal": target_selection.used_target_signal,
@@ -2086,7 +2095,13 @@ struct SymbolScorecard {
     /// trade decision.
     market_opportunity_score: f64,
     price_change_pct_24h: Option<f64>,
-    volume_24h: Option<f64>,
+    /// Quote-currency (USDT) volume, comparable across symbols.
+    quote_volume_24h: Option<f64>,
+    /// Base-asset volume, kept for audit only.
+    base_volume_24h: Option<f64>,
+    /// How far back the history behind the `history_*` fields reaches. A
+    /// window it does not cover reports `null`, not a shorter-window value.
+    history_span_hours: Option<f64>,
     history_momentum_short_pct: Option<f64>,
     history_momentum_mid_pct: Option<f64>,
     history_momentum_long_pct: Option<f64>,
@@ -2204,20 +2219,33 @@ fn sort_decision_candidates_for_execution(candidates: &mut [DecisionCandidate]) 
     });
 }
 
+/// Services a read-only discovery or pruning review needs.
+struct MaintenanceServices<'a> {
+    octobot: &'a OctobotClient,
+    venue_tickers: &'a VenueTickerClient,
+    refiner: &'a RefinerClient,
+    fuzzy_engine: &'a FuzzyEngine,
+    advisor: &'a TradingAdvisor,
+    decision_engine: &'a DecisionEngine,
+    market_data_lake: Option<&'a MarketDataLake>,
+}
+
 async fn plan_non_portfolio_discovery_cycle(
     config: &TradingConfig,
     state: &SharedTradingState,
-    octobot: &OctobotClient,
-    refiner: &RefinerClient,
-    fuzzy_engine: &FuzzyEngine,
-    advisor: &TradingAdvisor,
-    decision_engine: &DecisionEngine,
-    market_data_lake: Option<&MarketDataLake>,
+    services: MaintenanceServices<'_>,
 ) -> Option<TradeDecision> {
-    if {
-        let s = state.0.lock().await;
-        s.pending_override.is_some()
-    } {
+    let MaintenanceServices {
+        octobot,
+        venue_tickers,
+        refiner,
+        fuzzy_engine,
+        advisor,
+        decision_engine,
+        market_data_lake,
+    } = services;
+    let override_pending = state.0.lock().await.pending_override.is_some();
+    if override_pending {
         debug!("trading: discovery review skipped due to pending operator override");
         return None;
     }
@@ -2234,20 +2262,23 @@ async fn plan_non_portfolio_discovery_cycle(
     };
 
     let (target_exchanges, target_currencies) = resolve_target_market_filters(config, state).await;
-    let sampled_snapshots = octobot
-        .get_all_market_snapshots(
-            &target_exchanges,
-            &target_currencies,
-            config.token_discovery_snapshot_limit,
-        )
-        .await;
+    let (sampled_snapshots, universe_source) = fetch_discovery_snapshots(
+        config,
+        octobot,
+        venue_tickers,
+        &portfolio,
+        &target_exchanges,
+        &target_currencies,
+    )
+    .await;
     let required_portfolio_snapshots = octobot
         .get_market_snapshots_for_targets(&portfolio_snapshot_targets(
             &portfolio,
             &target_exchanges,
         ))
         .await;
-    let snapshots = merge_market_snapshots(sampled_snapshots, required_portfolio_snapshots);
+    let mut snapshots = merge_market_snapshots(sampled_snapshots, required_portfolio_snapshots);
+    let venue_statistics = enrich_with_venue_statistics(venue_tickers, &mut snapshots).await;
     resolve_trade_markouts(state, &snapshots, config).await;
     let historical_features = if let Some(lake) = market_data_lake {
         let ingest_summary = lake.ingest_snapshots(&snapshots).await;
@@ -2329,13 +2360,16 @@ async fn plan_non_portfolio_discovery_cycle(
         .iter()
         .map(|entry| entry.scorecard.clone())
         .collect::<Vec<_>>();
+    let dust_top_ups = scorecards.iter().filter(|entry| entry.in_portfolio).count();
     state
         .log(
             "info",
             "discovery",
             format!(
-                "Scored {} non-portfolio symbols; top composite={:.3}; top market opportunity={:.3}",
+                "Scored {} discovery candidates ({} not held, {} dust top-ups); top composite={:.3}; top market opportunity={:.3}",
                 scorecards.len(),
+                scorecards.len() - dust_top_ups,
+                dust_top_ups,
                 scorecards
                     .first()
                     .map(|entry| entry.composite_score)
@@ -2346,7 +2380,11 @@ async fn plan_non_portfolio_discovery_cycle(
                     .max_by(f64::total_cmp)
                     .unwrap_or(0.0)
             ),
-            json!({ "scorecards": scorecards }),
+            json!({
+                "universe_source": universe_source,
+                "venue_statistics": venue_statistics,
+                "scorecards": scorecards,
+            }),
         )
         .await;
 
@@ -2412,17 +2450,19 @@ async fn plan_non_portfolio_discovery_cycle(
 async fn plan_portfolio_pruning_cycle(
     config: &TradingConfig,
     state: &SharedTradingState,
-    octobot: &OctobotClient,
-    refiner: &RefinerClient,
-    fuzzy_engine: &FuzzyEngine,
-    advisor: &TradingAdvisor,
-    decision_engine: &DecisionEngine,
-    market_data_lake: Option<&MarketDataLake>,
+    services: MaintenanceServices<'_>,
 ) -> Option<TradeDecision> {
-    if {
-        let s = state.0.lock().await;
-        s.pending_override.is_some()
-    } {
+    let MaintenanceServices {
+        octobot,
+        venue_tickers,
+        refiner,
+        fuzzy_engine,
+        advisor,
+        decision_engine,
+        market_data_lake,
+    } = services;
+    let override_pending = state.0.lock().await.pending_override.is_some();
+    if override_pending {
         debug!("trading: pruning review skipped due to pending operator override");
         return None;
     }
@@ -2449,7 +2489,8 @@ async fn plan_portfolio_pruning_cycle(
             &target_exchanges,
         ))
         .await;
-    let snapshots = merge_market_snapshots(sampled_snapshots, required_portfolio_snapshots);
+    let mut snapshots = merge_market_snapshots(sampled_snapshots, required_portfolio_snapshots);
+    let venue_statistics = enrich_with_venue_statistics(venue_tickers, &mut snapshots).await;
     resolve_trade_markouts(state, &snapshots, config).await;
     let historical_features = if let Some(lake) = market_data_lake {
         let ingest_summary = lake.ingest_snapshots(&snapshots).await;
@@ -2535,7 +2576,10 @@ async fn plan_portfolio_pruning_cycle(
                     .map(|entry| (-entry.composite_score).max(0.0))
                     .unwrap_or(0.0)
             ),
-            json!({ "scorecards": scorecards }),
+            json!({
+                "venue_statistics": venue_statistics,
+                "scorecards": scorecards,
+            }),
         )
         .await;
 
@@ -2773,7 +2817,11 @@ async fn evaluate_symbol_candidate(
         market_score: market_score(snapshot),
         market_opportunity_score,
         price_change_pct_24h: snapshot.price_change_pct_24h,
-        volume_24h: snapshot.volume_24h,
+        quote_volume_24h: snapshot.quote_volume_24h(),
+        base_volume_24h: snapshot.volume_24h,
+        history_span_hours: historical_features
+            .and_then(|feature| feature.span_seconds)
+            .map(|seconds| seconds / 3_600.0),
         history_momentum_short_pct: historical_features
             .and_then(|feature| feature.momentum_short_pct),
         history_momentum_mid_pct: historical_features.and_then(|feature| feature.momentum_mid_pct),
@@ -2809,11 +2857,11 @@ fn quant_net_edge_features(
     let mut values = Vec::with_capacity(33);
     push_optional_feature(&mut values, snapshot.price_change_pct_1h, |value| value);
     push_optional_feature(&mut values, snapshot.price_change_pct_24h, |value| value);
-    push_optional_feature(
-        &mut values,
-        snapshot.volume_24h.filter(|value| *value >= 0.0),
-        |value| value.ln_1p(),
-    );
+    // Declared unit `log_usd`: quote volume. Base volume made BTC (4,868)
+    // look less liquid than SHIB (85 billion) in schema v1.
+    push_optional_feature(&mut values, snapshot.quote_volume_24h(), |value| {
+        value.ln_1p()
+    });
     push_optional_feature(&mut values, snapshot.volume_change_pct, |value| value);
     push_optional_feature(&mut values, snapshot.spread_bps(), |value| value);
     if let Some(features) = historical {
@@ -2880,8 +2928,11 @@ fn push_optional_feature(
 
 fn quant_net_edge_feature_schema() -> crate::elm_config::FeatureSchema {
     crate::elm_config::FeatureSchema {
-        id: "gail-quant-net-edge:v1".into(),
-        version: 1,
+        // v2: `log_volume_24h` carries quote (USD) volume as its unit always
+        // declared. v1 vectors held base-asset volume and must not be mixed
+        // with v2 vectors in training or matched to a v1 model.
+        id: "gail-quant-net-edge:v2".into(),
+        version: 2,
         names: vec![
             "price_change_1h_pct",
             "price_change_1h_missing",
@@ -3047,6 +3098,13 @@ fn historical_features_map(
     map
 }
 
+/// Choose discovery's scoring pool.
+///
+/// Markets Gail does not hold come first. A held balance below the executable
+/// buy floor (dust) stays eligible so Gail can top it up, but only for slots
+/// no unheld market fills. On 1 Dec 13 of the 20 "non-portfolio" scorecards
+/// were dust holdings: every holding is merged into the snapshot set and
+/// their stored history outranked newcomers that had no statistics.
 fn select_non_portfolio_candidates_with_evidence(
     snapshots: &[MarketSnapshot],
     portfolio: &OctobotPortfolio,
@@ -3054,10 +3112,19 @@ fn select_non_portfolio_candidates_with_evidence(
     dust_investment_threshold_usd: f64,
     historical_features: &HashMap<String, MarketHistoricalFeatures>,
 ) -> Vec<MarketSnapshot> {
+    let listed_bases = snapshots
+        .iter()
+        .filter_map(|snapshot| symbol_base_asset(&snapshot.symbol))
+        .map(str::to_ascii_uppercase)
+        .collect::<HashSet<_>>();
     let mut ranked = snapshots
         .iter()
         .filter(|snapshot| snapshot.price.is_finite() && snapshot.price > 0.0)
         .filter(|snapshot| snapshot_has_stable_quote(snapshot))
+        .filter(|snapshot| {
+            symbol_base_asset(&snapshot.symbol)
+                .is_some_and(|base| is_discoverable_base_asset(base, &listed_bases))
+        })
         .filter(|snapshot| {
             !snapshot_in_portfolio(snapshot, portfolio)
                 || sellable_value_usd_for_snapshot(portfolio, snapshot).is_some_and(|value| {
@@ -3069,19 +3136,23 @@ fn select_non_portfolio_candidates_with_evidence(
         .cloned()
         .collect::<Vec<_>>();
     ranked.sort_by(|left, right| {
-        market_evidence_score(
-            right,
-            historical_features.get(&market_feature_key(&right.exchange, &right.symbol)),
-            0.0,
-        )
-        .total_cmp(&market_evidence_score(
-            left,
-            historical_features.get(&market_feature_key(&left.exchange, &left.symbol)),
-            0.0,
-        ))
-        .then_with(|| market_score(right).total_cmp(&market_score(left)))
-        .then_with(|| right.exchange.cmp(&left.exchange))
-        .then_with(|| right.symbol.cmp(&left.symbol))
+        snapshot_in_portfolio(left, portfolio)
+            .cmp(&snapshot_in_portfolio(right, portfolio))
+            .then_with(|| {
+                market_evidence_score(
+                    right,
+                    historical_features.get(&market_feature_key(&right.exchange, &right.symbol)),
+                    0.0,
+                )
+                .total_cmp(&market_evidence_score(
+                    left,
+                    historical_features.get(&market_feature_key(&left.exchange, &left.symbol)),
+                    0.0,
+                ))
+            })
+            .then_with(|| market_score(right).total_cmp(&market_score(left)))
+            .then_with(|| right.exchange.cmp(&left.exchange))
+            .then_with(|| right.symbol.cmp(&left.symbol))
     });
 
     let mut seen_assets = HashSet::new();
@@ -3325,8 +3396,7 @@ fn composite_symbol_score(snapshot: &MarketSnapshot, decision: &TradeDecision) -
         return 0.0;
     }
     let trend_strength = snapshot.price_change_pct_24h.unwrap_or(0.0).abs().min(25.0) / 25.0;
-    let liquidity_strength =
-        ((snapshot.volume_24h.unwrap_or(0.0) + 1.0).ln() / 18.0).clamp(0.0, 1.0);
+    let liquidity_strength = normalized_snapshot_liquidity(snapshot);
     let market_quality = (trend_strength * 0.6 + liquidity_strength * 0.4).clamp(0.0, 1.0);
     direction
         * decision.confidence.clamp(0.0, 1.0)
@@ -6137,13 +6207,16 @@ fn normalized_price_trend_signal(snapshot: &MarketSnapshot) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Liquidity on a log scale of quote (USD) volume: about 0.77 at $1M and 1.0
+/// from about $66M a day. Base-asset volume made SHIB (85 billion units)
+/// score as the most liquid market and BTC (4,868 units) as illiquid.
 fn normalized_snapshot_liquidity(snapshot: &MarketSnapshot) -> f64 {
-    ((snapshot.volume_24h.unwrap_or(0.0) + 1.0).ln() / 18.0).clamp(0.0, 1.0)
+    ((snapshot.quote_volume_24h().unwrap_or(0.0) + 1.0).ln() / 18.0).clamp(0.0, 1.0)
 }
 
 fn market_score(snap: &MarketSnapshot) -> f64 {
     let change_abs = snap.price_change_pct_24h.unwrap_or(0.0).abs();
-    let vol = snap.volume_24h.unwrap_or(0.0);
+    let vol = snap.quote_volume_24h().unwrap_or(0.0);
     change_abs * (vol + 1.0).ln()
 }
 
@@ -6250,9 +6323,16 @@ fn compute_fuzzy_inputs(
         .map(|p| (p / 5.0).clamp(-1.0, 1.0))
         .unwrap_or(0.0);
 
+    // The fuzzy input is volume relative to its usual level (1.0 = normal).
+    // Absolute 24h volume divided by a constant is not that in any unit: in
+    // base units it made SHIB permanently "high volume" and BTC "no volume",
+    // and in USD every liquid market would saturate at 2.0. Use the row's
+    // relative volume when one exists; otherwise stay neutral and let the
+    // datalake's short/long volume ratio below supply the regime.
     let live_volume_ratio = best_market
-        .and_then(|m| m.volume_24h)
-        .map(|v| (v / 1_000_000.0).clamp(0.0, 2.0)) // rough normalisation
+        .and_then(|m| m.volume_change_pct)
+        .filter(|pct| pct.is_finite())
+        .map(|pct| (1.0 + pct / 100.0).clamp(0.0, 2.0))
         .unwrap_or(1.0);
 
     let ai_consensus = consensus.signal.clamp(-1.0, 1.0);
@@ -6316,6 +6396,213 @@ fn compute_fuzzy_inputs(
         research_sentiment,
         portfolio_exposure,
     }
+}
+
+/// Leveraged and inverse tokens rebalance daily and decay; discovery must not
+/// treat them as spot markets. `BTC3L`/`ETH5S`, `*BULL`/`*BEAR` and `*DOWN`
+/// are matched by suffix. `*UP` is matched only when its `*DOWN` twin is
+/// listed, because ordinary tokens such as JUP or SYRUP also end in "UP".
+fn is_leveraged_token(base: &str, listed_bases: &HashSet<String>) -> bool {
+    let base = base.trim().to_ascii_uppercase();
+    let prefix_ok = |suffix: &str| {
+        base.strip_suffix(suffix).is_some_and(|prefix| {
+            prefix.len() >= 2 && prefix.chars().any(|ch| ch.is_ascii_alphabetic())
+        })
+    };
+    let bytes = base.as_bytes();
+    let numbered = bytes.len() >= 4
+        && matches!(bytes[bytes.len() - 1], b'L' | b'S')
+        && matches!(bytes[bytes.len() - 2], b'2'..=b'9')
+        && bytes[..bytes.len() - 2]
+            .iter()
+            .any(|byte| byte.is_ascii_alphabetic());
+    numbered
+        || prefix_ok("BULL")
+        || prefix_ok("BEAR")
+        || prefix_ok("DOWN")
+        || base.strip_suffix("UP").is_some_and(|prefix| {
+            prefix.len() >= 2 && listed_bases.contains(&format!("{prefix}DOWN"))
+        })
+}
+
+/// A base asset discovery may buy: not a stablecoin (a USDT/TUSD pair has no
+/// edge to find) and not a leveraged token.
+fn is_discoverable_base_asset(base: &str, listed_bases: &HashSet<String>) -> bool {
+    !base.trim().is_empty() && !is_stablecoin(base) && !is_leveraged_token(base, listed_bases)
+}
+
+/// Rank OctoBot's listed spot universe by venue quote volume for discovery.
+///
+/// Discovery used to score whatever OctoBot's rolling scan returned: a
+/// 20-symbol window that walks each venue's listing alphabetically (the "T"
+/// symbols on 1 Dec) and is shared with the evaluation cycle. Liquid markets
+/// were reached only when the window passed them. This selects the most
+/// liquid pairs Gail does not hold, with a fresh venue ticker, a stable quote
+/// and a discoverable base, one venue per base asset, most liquid first.
+/// Returns `(exchange, symbol, quote_volume_24h)`.
+fn rank_discovery_universe(
+    exchanges: &[OctobotExchange],
+    books: &HashMap<String, Arc<VenueTickerBook>>,
+    portfolio: &OctobotPortfolio,
+    target_currencies: &[String],
+    limit: usize,
+    now: f64,
+) -> Vec<(String, String, f64)> {
+    let mut ranked = Vec::new();
+    for exchange in exchanges.iter().filter(|exchange| exchange.enabled) {
+        let Some(book) = books.get(&exchange.name.trim().to_ascii_lowercase()) else {
+            continue;
+        };
+        let listed_bases = exchange
+            .symbols
+            .iter()
+            .filter_map(|symbol| symbol_base_asset(symbol))
+            .map(str::to_ascii_uppercase)
+            .collect::<HashSet<_>>();
+        let mut seen = HashSet::new();
+        for symbol in &exchange.symbols {
+            let symbol = symbol.trim();
+            if !seen.insert(symbol.to_ascii_uppercase()) {
+                continue;
+            }
+            let (Some(base), Some(quote)) = (symbol_base_asset(symbol), symbol_quote_asset(symbol))
+            else {
+                continue;
+            };
+            if !is_stablecoin(quote)
+                || quote.contains(':')
+                || !is_discoverable_base_asset(base, &listed_bases)
+                || portfolio_holds_asset(portfolio, base)
+                || (!target_currencies.is_empty()
+                    && !target_currencies
+                        .iter()
+                        .any(|candidate| candidate.eq_ignore_ascii_case(symbol)))
+            {
+                continue;
+            }
+            let Some(ticker) = book.get(symbol) else {
+                continue;
+            };
+            let age = now - ticker.observed_at;
+            let Some(quote_volume) = ticker
+                .quote_volume_24h
+                .filter(|volume| volume.is_finite() && *volume > 0.0)
+            else {
+                continue;
+            };
+            if (-60.0..=VENUE_TICKER_MAX_AGE_SECONDS).contains(&age) {
+                ranked.push((exchange.name.clone(), symbol.to_string(), quote_volume));
+            }
+        }
+    }
+    ranked.sort_by(|left, right| {
+        right
+            .2
+            .total_cmp(&left.2)
+            .then_with(|| left.0.cmp(&right.0))
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    let mut seen_assets = HashSet::new();
+    ranked
+        .into_iter()
+        .filter(|(_, symbol, _)| {
+            symbol_base_asset(symbol)
+                .is_some_and(|base| seen_assets.insert(base.trim().to_ascii_uppercase()))
+        })
+        .take(limit.max(1))
+        .collect()
+}
+
+/// Any positive balance of `asset`, the same notion of "held" as
+/// `snapshot_in_portfolio`. Dust re-enters discovery through the portfolio
+/// snapshots and is ranked after unheld markets.
+fn portfolio_holds_asset(portfolio: &OctobotPortfolio, asset: &str) -> bool {
+    portfolio.currencies.iter().any(|(held, balance)| {
+        held.eq_ignore_ascii_case(asset)
+            && balance.free.is_finite()
+            && balance.total.is_finite()
+            && (balance.free > 0.0 || balance.total > 0.0)
+    })
+}
+
+/// Where discovery's candidates came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DiscoveryUniverseSource {
+    /// Most liquid unheld pairs by venue quote volume.
+    VenueQuoteVolume,
+    /// OctoBot's rolling universe scan, used when no venue ticker is available.
+    RollingScan,
+}
+
+/// Fetch the venue-ranked discovery universe's OctoBot snapshots, or fall back
+/// to the rolling scan when no supported venue returned tickers.
+async fn fetch_discovery_snapshots(
+    config: &TradingConfig,
+    octobot: &OctobotClient,
+    venue_tickers: &VenueTickerClient,
+    portfolio: &OctobotPortfolio,
+    target_exchanges: &[String],
+    target_currencies: &[String],
+) -> (Vec<MarketSnapshot>, DiscoveryUniverseSource) {
+    // OctoBot's documented per-fetch cap applies to explicit targets too.
+    let limit = config
+        .token_discovery_snapshot_limit
+        .clamp(1, OCTOBOT_MARKET_SNAPSHOT_HARD_LIMIT);
+    let exchanges = octobot
+        .get_exchange_info()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|exchange| {
+            target_exchanges.is_empty()
+                || target_exchanges
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(&exchange.name))
+        })
+        .collect::<Vec<_>>();
+    let mut books = HashMap::new();
+    for exchange in exchanges.iter().filter(|exchange| exchange.enabled) {
+        if let Some(book) = venue_tickers.book(&exchange.name).await {
+            books.insert(exchange.name.trim().to_ascii_lowercase(), book);
+        }
+    }
+    let targets = rank_discovery_universe(
+        &exchanges,
+        &books,
+        portfolio,
+        target_currencies,
+        limit,
+        now_ts(),
+    )
+    .into_iter()
+    .map(|(exchange, symbol, _)| (exchange, symbol))
+    .collect::<Vec<_>>();
+    if targets.is_empty() {
+        let snapshots = octobot
+            .get_all_market_snapshots(target_exchanges, target_currencies, limit)
+            .await;
+        return (snapshots, DiscoveryUniverseSource::RollingScan);
+    }
+    (
+        octobot.get_market_snapshots_for_targets(&targets).await,
+        DiscoveryUniverseSource::VenueQuoteVolume,
+    )
+}
+
+/// Fill missing 24h statistics from venue tickers and record the coverage.
+async fn enrich_with_venue_statistics(
+    venue_tickers: &VenueTickerClient,
+    snapshots: &mut [MarketSnapshot],
+) -> VenueEnrichmentSummary {
+    let summary = venue_tickers.enrich_snapshots(snapshots).await;
+    if summary.price_mismatch > 0 || summary.stale > 0 {
+        debug!(
+            ?summary,
+            "trading: some venue tickers were rejected as stale or for a mismatched price"
+        );
+    }
+    summary
 }
 
 fn is_stablecoin(sym: &str) -> bool {

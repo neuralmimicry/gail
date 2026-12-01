@@ -207,6 +207,10 @@ pub struct MarketSnapshot {
     pub price: f64,
     pub price_change_pct_1h: Option<f64>,
     pub price_change_pct_24h: Option<f64>,
+    /// Trailing-day volume in BASE-asset units (OHLCV candle volume, a venue's
+    /// `baseVolume`). It is not comparable across symbols: 4,800 BTC and 85
+    /// billion SHIB are both "volume". Rank, score and compare liquidity with
+    /// [`MarketSnapshot::quote_volume_24h`] instead.
     pub volume_24h: Option<f64>,
     pub volume_change_pct: Option<f64>,
     pub high_24h: Option<f64>,
@@ -217,6 +221,24 @@ pub struct MarketSnapshot {
 }
 
 impl MarketSnapshot {
+    /// Trailing-day traded value in the quote currency (USDT for a `/USDT`
+    /// pair), the only volume figure that is comparable across symbols.
+    ///
+    /// The venue's or candles' exact quote volume is preferred. Otherwise base
+    /// volume is converted at the current price, which approximates the day's
+    /// volume-weighted price. Missing volume stays `None`, never zero.
+    pub fn quote_volume_24h(&self) -> Option<f64> {
+        self.microstructure
+            .quote_volume_24h
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .or_else(|| {
+                let base = self
+                    .volume_24h
+                    .filter(|value| value.is_finite() && *value >= 0.0)?;
+                (self.price.is_finite() && self.price > 0.0).then_some(base * self.price)
+            })
+    }
+
     pub fn spread_bps(&self) -> Option<f64> {
         let bid = self.microstructure.best_bid?;
         let ask = self.microstructure.best_ask?;
@@ -2908,7 +2930,10 @@ struct DayCandle {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct TrailingDayStats {
     price_change_pct: Option<f64>,
+    /// Base-asset units.
     volume: Option<f64>,
+    /// Quote-currency units: each candle's base volume at its own close.
+    quote_volume: Option<f64>,
     high: Option<f64>,
     low: Option<f64>,
 }
@@ -2936,6 +2961,10 @@ impl TrailingDayStats {
         Self {
             price_change_pct: Some((latest.close - reference_close) / reference_close * 100.0),
             volume: window.iter().map(|candle| candle.volume).sum(),
+            quote_volume: window
+                .iter()
+                .map(|candle| candle.volume.map(|volume| volume * candle.close))
+                .sum(),
             high: extreme(|candle| candle.high, f64::max),
             low: extreme(|candle| candle.low, f64::min),
         }
@@ -3021,7 +3050,10 @@ fn parse_graph_snapshot(
         high_24h: stats.high,
         low_24h: stats.low,
         fetched_at: current_unix_timestamp_f64(),
-        microstructure: MarketMicrostructure::default(),
+        microstructure: MarketMicrostructure {
+            quote_volume_24h: stats.quote_volume,
+            ..MarketMicrostructure::default()
+        },
     })
 }
 
@@ -3177,7 +3209,10 @@ fn parse_graph_history_snapshots(
             high_24h: stats.high,
             low_24h: stats.low,
             fetched_at,
-            microstructure: MarketMicrostructure::default(),
+            microstructure: MarketMicrostructure {
+                quote_volume_24h: stats.quote_volume,
+                ..MarketMicrostructure::default()
+            },
         });
     }
     snapshots
@@ -5831,6 +5866,48 @@ mod trailing_day_tests {
         assert_eq!(snapshot.volume_24h, Some(48.0));
         assert_eq!(snapshot.high_24h, Some(closes[reference_index + 1] + 100.0));
         assert_eq!(snapshot.low_24h, Some(price - 100.0));
+        // Quote volume values each in-day candle at its own close.
+        let quote_volume = closes[reference_index + 1..]
+            .iter()
+            .map(|close| close * 2.0)
+            .sum::<f64>();
+        let reported = snapshot.microstructure.quote_volume_24h.unwrap();
+        assert!((reported - quote_volume).abs() < 1e-6 * quote_volume);
+        assert_eq!(snapshot.quote_volume_24h(), Some(reported));
+    }
+
+    /// Regression for the 1 Dec scorecards: `volume_24h` held 4,868 for BTC
+    /// and 85.5 billion for SHIB. Both were base-asset units; only the quote
+    /// figure ranks BTC as the more liquid market.
+    #[test]
+    fn quote_volume_is_comparable_across_symbols_and_missing_stays_missing() {
+        let base_only = |symbol: &str, price: f64, base: f64| MarketSnapshot {
+            symbol: symbol.to_string(),
+            price,
+            volume_24h: Some(base),
+            ..MarketSnapshot::default()
+        };
+        let btc = base_only("BTC/USDT", 60_280.0, 4_868.0);
+        let shib = base_only("SHIB/USDT", 0.000_003_7, 85_500_000_000.0);
+        assert!(shib.volume_24h.unwrap() > btc.volume_24h.unwrap());
+        assert!(btc.quote_volume_24h().unwrap() > shib.quote_volume_24h().unwrap());
+        assert!((btc.quote_volume_24h().unwrap() - 4_868.0 * 60_280.0).abs() < 1e-3);
+
+        let mut venue = btc.clone();
+        venue.microstructure.quote_volume_24h = Some(289_305_747.1);
+        assert_eq!(
+            venue.quote_volume_24h(),
+            Some(289_305_747.1),
+            "an exact quote volume wins over the price conversion"
+        );
+
+        let missing = MarketSnapshot {
+            price: 1.0,
+            ..MarketSnapshot::default()
+        };
+        assert_eq!(missing.quote_volume_24h(), None);
+        let unpriced = base_only("NEW/USDT", 0.0, 10.0);
+        assert_eq!(unpriced.quote_volume_24h(), None);
     }
 
     #[test]

@@ -1,8 +1,12 @@
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use serde::{Deserialize, Serialize};
 
 use super::quantitative::QuantitativeConfig;
+use super::venue_tickers::default_venue_ticker_endpoints;
 
 /// Configuration for the Gail crypto-trading bridge.
 ///
@@ -88,6 +92,25 @@ pub struct TradingConfig {
 
     /// Minimum composite score required before auto-buying a discovered symbol.
     pub token_discovery_min_composite_score: f64,
+
+    /// Read rolling 24h statistics for every pair from the venues' public
+    /// market-data APIs, one request per venue. They fill the 24h change and
+    /// volume that OctoBot does not provide for pairs it does not watch, and
+    /// let discovery rank the listed universe by quote volume. The source is
+    /// read-only and unauthenticated; when it is off or unreachable, missing
+    /// statistics stay missing and discovery falls back to OctoBot's rolling
+    /// universe scan.
+    pub venue_tickers_enabled: bool,
+
+    /// OctoBot exchange name -> public market-data API base URL. Only venues
+    /// with a parser (`binance`, `bitget`) are used; others are ignored.
+    pub venue_ticker_endpoints: HashMap<String, String>,
+
+    /// Reuse one venue ticker list for this long before refreshing it.
+    pub venue_ticker_refresh_seconds: f64,
+
+    /// HTTP timeout for one bulk venue ticker request.
+    pub venue_ticker_timeout_seconds: f64,
 
     /// Enable periodic pruning review of currently held non-stable assets.
     pub portfolio_pruning_enabled: bool,
@@ -426,6 +449,10 @@ impl Default for TradingConfig {
             token_discovery_snapshot_limit: 20,
             token_discovery_candidate_pool_size: 20,
             token_discovery_min_composite_score: 0.55,
+            venue_tickers_enabled: true,
+            venue_ticker_endpoints: default_venue_ticker_endpoints(),
+            venue_ticker_refresh_seconds: 300.0,
+            venue_ticker_timeout_seconds: 10.0,
             portfolio_pruning_enabled: true,
             portfolio_pruning_interval_seconds: 1_800,
             portfolio_pruning_min_holding_usd: 0.0,
@@ -569,6 +596,18 @@ impl TradingConfig {
             self.token_discovery_candidate_pool_size.clamp(1, 64);
         self.token_discovery_min_composite_score =
             self.token_discovery_min_composite_score.clamp(0.0, 2.0);
+        // A refresh must land well inside the ticker age limit, or every
+        // statistic would expire between refreshes.
+        self.venue_ticker_refresh_seconds = if self.venue_ticker_refresh_seconds.is_finite() {
+            self.venue_ticker_refresh_seconds.clamp(10.0, 300.0)
+        } else {
+            300.0
+        };
+        self.venue_ticker_timeout_seconds = if self.venue_ticker_timeout_seconds.is_finite() {
+            self.venue_ticker_timeout_seconds.clamp(1.0, 60.0)
+        } else {
+            10.0
+        };
         self.portfolio_pruning_interval_seconds = self.portfolio_pruning_interval_seconds.max(60);
         self.portfolio_pruning_min_holding_usd = self.portfolio_pruning_min_holding_usd.max(0.0);
         self.portfolio_pruning_candidate_pool_size =

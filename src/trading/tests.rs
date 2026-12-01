@@ -8453,4 +8453,453 @@ mod tests {
 
         server.verify().await;
     }
+
+    // =======================================================================
+    // Market coverage regressions from the 1 Dec 2026 production logs:
+    // discovery universe, venue 24h statistics and quote-currency volume.
+    // =======================================================================
+
+    use crate::trading::venue_tickers::{VenueTicker, VenueTickerBook, VenueTickerClient};
+
+    const DEC_1_NOW: f64 = 1_796_159_708.0;
+
+    fn listed_exchange(name: &str, symbols: &[&str]) -> OctobotExchange {
+        OctobotExchange {
+            name: name.to_string(),
+            enabled: true,
+            market_status_symbols: Vec::new(),
+            symbols: symbols.iter().map(|symbol| symbol.to_string()).collect(),
+        }
+    }
+
+    fn quote_volume_ticker(quote_volume: f64, observed_at: f64) -> VenueTicker {
+        VenueTicker {
+            last_price: 1.0,
+            price_change_pct_24h: Some(1.0),
+            base_volume_24h: Some(quote_volume),
+            quote_volume_24h: Some(quote_volume),
+            high_24h: Some(1.1),
+            low_24h: Some(0.9),
+            observed_at,
+        }
+    }
+
+    fn ticker_book(entries: &[(&str, f64)]) -> std::sync::Arc<VenueTickerBook> {
+        std::sync::Arc::new(VenueTickerBook::from_entries(
+            DEC_1_NOW,
+            entries.iter().map(|(symbol, volume)| {
+                (
+                    symbol.to_string(),
+                    quote_volume_ticker(*volume, DEC_1_NOW - 2.0),
+                )
+            }),
+        ))
+    }
+
+    /// Regression: discovery scored an alphabetical "T" window (TMFB, TAO,
+    /// THETA...) plus dust holdings. It must instead pick the most liquid
+    /// unheld spot pairs, behind the stablecoin, leveraged-token, derivative
+    /// and stale-listing filters.
+    #[test]
+    fn discovery_universe_ranks_unheld_listed_pairs_by_quote_volume() {
+        let exchanges = vec![
+            listed_exchange(
+                "binance",
+                &[
+                    "BTC/USDT",
+                    "LINK/USDT",
+                    "TAO/USDT",
+                    "TMFB/USDT",
+                    "TUSD/USDT",
+                    "BTC3L/USDT",
+                    "ETHUP/USDT",
+                    "ETHDOWN/USDT",
+                    "JUP/USDT",
+                    "SYRUP/USDT",
+                    "LINK/BTC",
+                    "SOL/USDT:USDT",
+                    "STALE/USDT",
+                    "WLD/USDT",
+                    "AVAX/USDT",
+                ],
+            ),
+            listed_exchange(
+                "bitget",
+                &[
+                    "LINK/USDT",
+                    "AVAX/USDT",
+                    "PEPE/USDT",
+                    "ANKR/USDT",
+                    "UNPRICED/USDT",
+                ],
+            ),
+            OctobotExchange {
+                enabled: false,
+                ..listed_exchange("kucoin", &["DOGE/USDT"])
+            },
+        ];
+        // STALE has the most volume but the venue stopped updating it a day
+        // ago, as it does for a delisted pair.
+        let binance = {
+            let mut entries = [
+                ("BTC/USDT", 1.49e9),
+                ("LINK/USDT", 9.0e7),
+                ("TAO/USDT", 3.0e7),
+                ("TMFB/USDT", 2.0e4),
+                ("TUSD/USDT", 5.0e8),
+                ("BTC3L/USDT", 1.0e8),
+                ("ETHUP/USDT", 1.0e8),
+                ("ETHDOWN/USDT", 1.0e8),
+                ("JUP/USDT", 4.0e7),
+                ("SYRUP/USDT", 3.5e7),
+                ("WLD/USDT", 6.0e7),
+                ("AVAX/USDT", 5.0e7),
+            ]
+            .into_iter()
+            .map(|(symbol, volume)| {
+                (
+                    symbol.to_string(),
+                    quote_volume_ticker(volume, DEC_1_NOW - 2.0),
+                )
+            })
+            .collect::<Vec<_>>();
+            entries.push((
+                "STALE/USDT".to_string(),
+                quote_volume_ticker(9.0e9, DEC_1_NOW - 86_400.0),
+            ));
+            std::sync::Arc::new(VenueTickerBook::from_entries(DEC_1_NOW, entries))
+        };
+        let bitget = ticker_book(&[
+            ("LINK/USDT", 2.0e7),
+            ("AVAX/USDT", 8.0e7),
+            ("PEPE/USDT", 7.0e7),
+            ("ANKR/USDT", 5.0e7),
+        ]);
+        let books = HashMap::from([
+            ("binance".to_string(), binance),
+            ("bitget".to_string(), bitget),
+        ]);
+        let portfolio = make_portfolio_with_balances(
+            &[
+                ("BTC", 0.0001, 0.0001, Some(6.0)),
+                ("ANKR", 10.0, 10.0, Some(0.1)),
+                ("USDT", 26.7, 26.7, Some(26.7)),
+            ],
+            Some(224.0),
+        );
+
+        let ranked = crate::trading::rank_discovery_universe(
+            &exchanges,
+            &books,
+            &portfolio,
+            &[],
+            6,
+            DEC_1_NOW,
+        );
+        let picked = ranked
+            .iter()
+            .map(|(exchange, symbol, _)| format!("{exchange}:{symbol}"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            picked,
+            vec![
+                "binance:LINK/USDT",
+                "bitget:AVAX/USDT",
+                "bitget:PEPE/USDT",
+                "binance:WLD/USDT",
+                "binance:JUP/USDT",
+                "binance:SYRUP/USDT",
+            ],
+            "held BTC/ANKR, TUSD, leveraged tokens, LINK/BTC, the derivative, the stale \
+             listing and the lower-volume duplicate venues are all excluded"
+        );
+
+        let restricted = crate::trading::rank_discovery_universe(
+            &exchanges,
+            &books,
+            &portfolio,
+            &["TAO/USDT".to_string()],
+            6,
+            DEC_1_NOW,
+        );
+        assert_eq!(
+            restricted.len(),
+            1,
+            "target_currencies still restricts the universe"
+        );
+        assert_eq!(restricted[0].1, "TAO/USDT");
+    }
+
+    #[test]
+    fn leveraged_token_filter_keeps_ordinary_up_tokens() {
+        let listed = [
+            "ETHUP", "ETHDOWN", "JUP", "SYRUP", "BTC3L", "ETH5S", "XRPBULL",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<std::collections::HashSet<_>>();
+        for leveraged in ["ETHUP", "ETHDOWN", "BTC3L", "ETH5S", "XRPBULL", "ADABEAR"] {
+            assert!(
+                crate::trading::is_leveraged_token(leveraged, &listed),
+                "{leveraged} is a leveraged token"
+            );
+        }
+        for spot in [
+            "JUP", "SYRUP", "SETUP", "C98", "1000SATS", "BEAR", "UP", "A8",
+        ] {
+            assert!(
+                !crate::trading::is_leveraged_token(spot, &listed),
+                "{spot} is a spot token"
+            );
+        }
+    }
+
+    /// Regression: 13 of 20 "non-portfolio" scorecards were dust holdings.
+    /// Unheld markets take the pool first; dust only fills spare slots.
+    #[test]
+    fn discovery_pool_prefers_unheld_markets_over_dust_top_ups() {
+        let portfolio = make_portfolio_with_balances(
+            &[
+                ("MEME", 1_000.0, 1_000.0, Some(0.3)),
+                ("USDT", 26.7, 26.7, Some(26.7)),
+            ],
+            Some(27.0),
+        );
+        let mut meme = make_snapshot("bitget", "MEME/USDT", 0.0003, 9.0, 1.2e10);
+        meme.microstructure.quote_volume_24h = Some(3.6e6);
+        let link = make_snapshot("binance", "LINK/USDT", 12.0, 1.0, 7.5e6);
+        let tusd = make_snapshot("binance", "TUSD/USDT", 1.0, 0.01, 5.0e8);
+        let snapshots = vec![meme, link, tusd];
+
+        let one = crate::trading::select_non_portfolio_candidates_with_evidence(
+            &snapshots,
+            &portfolio,
+            1,
+            12.0,
+            &HashMap::new(),
+        );
+        assert_eq!(
+            one.iter().map(|s| s.symbol.as_str()).collect::<Vec<_>>(),
+            vec!["LINK/USDT"],
+            "a bigger mover that is held dust must not displace an unheld market"
+        );
+        let three = crate::trading::select_non_portfolio_candidates_with_evidence(
+            &snapshots,
+            &portfolio,
+            3,
+            12.0,
+            &HashMap::new(),
+        );
+        assert_eq!(
+            three.iter().map(|s| s.symbol.as_str()).collect::<Vec<_>>(),
+            vec!["LINK/USDT", "MEME/USDT"],
+            "dust stays reviewable for a top-up; a stablecoin base never enters"
+        );
+    }
+
+    async fn mount_octobot_universe(server: &MockServer, symbols: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path("/api/first_exchange_details"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "exchange_name": "binance",
+                "exchange_id": "binance-id"
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/get_config_currency"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Bitcoin": {"enabled": true, "pairs": ["BTC/USDT"]}
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/get_all_symbols/binance"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(symbols))
+            .mount(server)
+            .await;
+        for (symbol, price) in [
+            ("BTC/USDT", 60_280.0),
+            ("LINK/USDT", 12.0),
+            ("AAVE/USDT", 150.0),
+            ("ZZZ/USDT", 0.5),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/api/market/ticker"))
+                .and(query_param("symbol", symbol))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "symbol": symbol, "last": price, "timestamp": DEC_1_NOW * 1_000.0
+                })))
+                .mount(server)
+                .await;
+        }
+    }
+
+    /// End to end against mocked OctoBot and venue APIs: the discovery sample
+    /// is the venue's most liquid unheld pairs, fetched from OctoBot as
+    /// explicit targets, not the next alphabetical window.
+    #[tokio::test]
+    async fn discovery_fetches_the_most_liquid_unheld_pairs_from_octobot() {
+        let server = MockServer::start().await;
+        mount_octobot_universe(
+            &server,
+            json!(["AAVE/USDT", "BTC/USDT", "LINK/USDT", "ZZZ/USDT"]),
+        )
+        .await;
+        let close_time = (crate::trading::now_ts() * 1_000.0) as u64;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/ticker/24hr"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"symbol": "BTCUSDT", "lastPrice": "60280", "openPrice": "58750",
+                 "quoteVolume": "1492503389", "closeTime": close_time},
+                {"symbol": "LINKUSDT", "lastPrice": "12", "openPrice": "11.5",
+                 "quoteVolume": "90000000", "closeTime": close_time},
+                {"symbol": "AAVEUSDT", "lastPrice": "150", "openPrice": "149",
+                 "quoteVolume": "70000000", "closeTime": close_time},
+                {"symbol": "ZZZUSDT", "lastPrice": "0.5", "openPrice": "0.5",
+                 "quoteVolume": "1000", "closeTime": close_time}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let octobot = OctobotClient::new(&server.uri(), None, 5.0);
+        let venue = VenueTickerClient::new(
+            true,
+            &HashMap::from([("binance".to_string(), server.uri())]),
+            120.0,
+            5.0,
+        );
+        let config = TradingConfig {
+            token_discovery_snapshot_limit: 2,
+            ..default_config()
+        };
+        let portfolio = make_portfolio(224.0); // holds BTC
+
+        let (snapshots, source) = crate::trading::fetch_discovery_snapshots(
+            &config,
+            &octobot,
+            &venue,
+            &portfolio,
+            &[],
+            &[],
+        )
+        .await;
+        let mut symbols = snapshots
+            .iter()
+            .map(|snapshot| snapshot.symbol.as_str())
+            .collect::<Vec<_>>();
+        symbols.sort();
+        assert_eq!(
+            source,
+            crate::trading::DiscoveryUniverseSource::VenueQuoteVolume
+        );
+        assert_eq!(symbols, vec!["AAVE/USDT", "LINK/USDT"]);
+
+        // The same snapshots then receive the venue's 24h statistics.
+        let mut enriched = snapshots.clone();
+        let summary = venue.enrich_snapshots(&mut enriched).await;
+        assert_eq!(summary.filled, 2);
+        let link = enriched
+            .iter()
+            .find(|snapshot| snapshot.symbol == "LINK/USDT")
+            .unwrap();
+        assert_eq!(link.quote_volume_24h(), Some(90_000_000.0));
+        assert!(link.price_change_pct_24h.is_some_and(|change| change > 4.0));
+    }
+
+    #[tokio::test]
+    async fn discovery_falls_back_to_the_rolling_scan_without_venue_tickers() {
+        let server = MockServer::start().await;
+        mount_octobot_universe(&server, json!(["AAVE/USDT", "LINK/USDT"])).await;
+        let octobot = OctobotClient::new(&server.uri(), None, 5.0);
+        let config = TradingConfig {
+            token_discovery_snapshot_limit: 10,
+            ..default_config()
+        };
+        let (snapshots, source) = crate::trading::fetch_discovery_snapshots(
+            &config,
+            &octobot,
+            &VenueTickerClient::disabled(),
+            &OctobotPortfolio::default(),
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(source, crate::trading::DiscoveryUniverseSource::RollingScan);
+        assert!(
+            !snapshots.is_empty(),
+            "the OctoBot scan still supplies markets"
+        );
+        assert!(
+            snapshots
+                .iter()
+                .all(|snapshot| snapshot.price_change_pct_24h.is_none()),
+            "without a venue ticker the 24h change stays explicitly missing"
+        );
+    }
+
+    /// Regression: liquidity scores read base units, so SHIB (85.5 billion)
+    /// outranked BTC (4,868).
+    #[test]
+    fn market_scores_compare_liquidity_in_quote_currency() {
+        let mut btc = make_snapshot("bitget", "BTC/USDT", 60_280.0, 3.7, 4_868.0);
+        btc.microstructure.quote_volume_24h = None;
+        let shib = make_snapshot("bitget", "SHIB/USDT", 0.000_003_7, 3.7, 85.5e9);
+        assert!(
+            crate::trading::normalized_snapshot_liquidity(&btc)
+                > crate::trading::normalized_snapshot_liquidity(&shib)
+        );
+        assert!(crate::trading::market_score(&btc) > crate::trading::market_score(&shib));
+        assert!(
+            crate::trading::market_evidence_score(&btc, None, 0.0)
+                > crate::trading::market_evidence_score(&shib, None, 0.0)
+        );
+    }
+
+    #[test]
+    fn elm_net_edge_volume_feature_is_quote_volume_under_a_new_schema() {
+        let schema = crate::trading::quant_net_edge_feature_schema();
+        assert_eq!(schema.id, "gail-quant-net-edge:v2");
+        assert_eq!(schema.version, 2);
+        let index = schema
+            .names
+            .iter()
+            .position(|name| name == "log_volume_24h")
+            .unwrap();
+        assert_eq!(schema.units[index], "log_usd");
+        let btc = make_snapshot("bitget", "BTC/USDT", 60_280.0, 3.7, 4_868.0);
+        let (features, _) = crate::trading::quant_net_edge_features(&btc, None);
+        assert!((features[index] - (4_868.0_f64 * 60_280.0).ln_1p()).abs() < 1e-9);
+        assert_eq!(features[index + 1], 0.0, "volume is present");
+    }
+
+    /// The fuzzy volume input means relative volume (1.0 = usual). Absolute
+    /// volume over a constant made SHIB always "high" and BTC always "none".
+    #[test]
+    fn fuzzy_volume_input_is_relative_volume_not_absolute_volume() {
+        let consensus = AiConsensus::uncertain();
+        let research = crate::trading::refiner::ResearchContext::empty("crypto");
+        let portfolio = make_portfolio(224.0);
+        let config = default_config();
+        let inputs = |snapshot: &MarketSnapshot| {
+            crate::trading::compute_fuzzy_inputs(
+                Some(snapshot),
+                None,
+                &consensus,
+                &research,
+                &portfolio,
+                None,
+                &config,
+            )
+        };
+        let btc = make_snapshot("bitget", "BTC/USDT", 60_280.0, 3.7, 4_868.0);
+        let shib = make_snapshot("bitget", "SHIB/USDT", 0.000_003_7, 1.6, 85.5e9);
+        assert_eq!(inputs(&btc).volume_ratio, 1.0);
+        assert_eq!(inputs(&shib).volume_ratio, 1.0);
+        let surging = MarketSnapshot {
+            volume_change_pct: Some(50.0),
+            ..btc.clone()
+        };
+        assert!((inputs(&surging).volume_ratio - 1.5).abs() < 1e-9);
+    }
 }
