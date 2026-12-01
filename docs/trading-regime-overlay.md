@@ -150,10 +150,11 @@ Buy-and-hold ended at **$223.48**. The rule made 18 switches in that period.
      signal-pruning review so neither can starve the other.
    - **Pricing.** Orders are sized and priced from fresh OctoBot snapshots.
    - **Retries.** If an order makes no progress, that coin waits 30 minutes
-     before its next overlay order. No progress means an execution gate
-     skipped it, or a live-mode order was held back as a paper intent because
-     a global live gate was closed. A closed gate therefore costs one log line
-     per coin every half hour, not one per tick.
+     before its next overlay order. No progress means the order could not be
+     priced from a fresh snapshot, an execution gate skipped it, or a
+     live-mode order was held back as a paper intent because a global live
+     gate was closed. A closed gate therefore costs one log line per coin
+     every half hour, not one per tick.
    - **Advisory round.** Signal pruning skips coins the overlay is exiting.
 3. **Buys of `off` coins are blocked everywhere.**
    - `execute_if_warranted` refuses the buy. This covers primary evaluation,

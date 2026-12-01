@@ -464,12 +464,14 @@ pub(super) async fn plan_decisions(
         return Vec::new();
     }
     let mut skipped = Vec::new();
+    let mut skipped_assets = Vec::new();
     let targets = draft
         .iter()
         .filter(|action| {
             let routable = !action.exchange.trim().is_empty();
             if !routable {
                 skipped.push(format!("{}: no exchange holds or traded it", action.asset));
+                skipped_assets.push(action.asset.clone());
             }
             routable
         })
@@ -553,9 +555,19 @@ pub(super) async fn plan_decisions(
                 "{}: no fresh {} market snapshot on {}",
                 action.asset, action.symbol, action.exchange
             ));
+            skipped_assets.push(action.asset.clone());
             continue;
         };
         decisions.push(overlay_decision(action, &snapshot, intent));
+    }
+    if !skipped_assets.is_empty() {
+        // An unplannable order counts as no progress, so the asset waits for
+        // its retry delay instead of being re-planned every tick.
+        let mut current = state.0.lock().await;
+        let now = now_ts();
+        for asset in &skipped_assets {
+            current.regime_overlay.record_attempt(asset, false, now);
+        }
     }
     state
         .log(
@@ -1574,6 +1586,43 @@ mod tests {
             OverlayActionKind::Reentry
         );
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn an_unpriceable_overlay_order_waits_for_its_retry_delay() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = overlay_config(&server, &storage, RegimeOverlayMode::Live);
+        // The fixture venue lists BTC/USDT only, so ETH/USDT has no snapshot.
+        mount_octobot(&server, 0).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        let mut portfolio = btc_portfolio();
+        let balance = portfolio.currencies.remove("BTC").unwrap();
+        portfolio.currencies.insert("ETH".into(), balance.clone());
+        portfolio.exchange_currencies =
+            HashMap::from([("binance".into(), HashMap::from([("ETH".into(), balance)]))]);
+        state.0.lock().await.current_portfolio = Some(portfolio.clone());
+        set_signal(&state, "ETH", RegimeSignal::Off).await;
+        assert!(actions_pending(&config, &state).await);
+
+        assert!(
+            plan_decisions(&config, &state, &client, &portfolio)
+                .await
+                .is_empty()
+        );
+        assert!(
+            !actions_pending(&config, &state).await,
+            "the unpriceable exit waits instead of re-planning every tick"
+        );
+        let current = state.0.lock().await;
+        assert!(current.regime_overlay.retry_after("ETH").is_some());
+        assert!(current.activity_log.iter().any(|entry| {
+            entry.category == "regime_overlay"
+                && entry.context["skipped"]
+                    .to_string()
+                    .contains("no fresh ETH/USDT market snapshot")
+        }));
     }
 
     /// `rows` daily Bitget candles ending with today's (in-progress) bar.
