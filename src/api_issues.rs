@@ -477,6 +477,62 @@ pub async fn observe_api_recovery(api: &str, method: &str, path: &str, label: &s
     .await;
 }
 
+/// Record that a local state file existed but could not be read or parsed at
+/// startup, so `component` started fail-safe instead of from that state.
+///
+/// The issue is critical and has no retry TTL: it stays active until
+/// [`observe_state_restore_resolved`] is called for the same file, which the
+/// trading bridge does when an operator explicitly resumes trading.
+pub async fn observe_state_restore_failure(
+    component: &str,
+    state_path: &str,
+    summary: &str,
+    error: &str,
+    context: Value,
+) {
+    observe_failure(state_restore_observation(
+        component, state_path, summary, error, context,
+    ))
+    .await;
+}
+
+/// Resolve the issue raised by [`observe_state_restore_failure`].
+pub async fn observe_state_restore_resolved(component: &str, state_path: &str, summary: &str) {
+    observe_recovery(
+        "gail",
+        None,
+        &state_restore_endpoint(component, state_path),
+        summary,
+    )
+    .await;
+}
+
+fn state_restore_observation(
+    component: &str,
+    state_path: &str,
+    summary: &str,
+    error: &str,
+    context: Value,
+) -> IssueObservation {
+    IssueObservation {
+        api: "gail".to_string(),
+        provider: None,
+        endpoint: state_restore_endpoint(component, state_path),
+        category: "state_restore_failed".to_string(),
+        severity: "critical".to_string(),
+        summary: summary.to_string(),
+        error: error.to_string(),
+        workflow: Some(normalize(component)),
+        role: Some("state_restore".to_string()),
+        retry_ttl_seconds: None,
+        context,
+    }
+}
+
+fn state_restore_endpoint(component: &str, state_path: &str) -> String {
+    format!("{} state {}", normalize(component), state_path.trim())
+}
+
 async fn observe_failure(observation: IssueObservation) {
     let save = {
         let mut store = GLOBAL_STORE.lock().await;
@@ -884,6 +940,9 @@ fn mitigation_for(category: &str, retry_ttl_seconds: Option<f64>) -> String {
         "orchestration_exhausted" => {
             "All candidates failed or were in backoff; add/repair a working provider or wait for backoff to expire.".to_string()
         }
+        "state_restore_failed" => {
+            "The unreadable state file was moved aside (never deleted) and the component started fail-safe; review the quarantined file, then resume explicitly.".to_string()
+        }
         _ => "Issue recorded for operator visibility; Gail will keep using successful alternatives.".to_string(),
     }
 }
@@ -1017,6 +1076,46 @@ mod tests {
         );
         assert_eq!(registry.summary.active, 0);
         assert_eq!(registry.summary.resolved, 1);
+    }
+
+    #[test]
+    fn state_restore_failure_is_critical_until_resolved_for_the_same_file() {
+        let mut registry = ApiIssueRegistry::default();
+        registry.observe_failure(state_restore_observation(
+            "trading",
+            "/data/trading_state.json",
+            "moved to /data/trading_state.json.corrupt-1; started paused",
+            "expected value at line 1 column 1",
+            json!({"quarantined_path": "/data/trading_state.json.corrupt-1"}),
+        ));
+        let issue = registry.issues.values().next().expect("issue recorded");
+        assert_eq!(issue.category, "state_restore_failed");
+        assert_eq!(issue.severity, "critical");
+        assert!(issue.active);
+        assert!(
+            issue.next_retry_at.is_none(),
+            "a quarantined state file is not retried"
+        );
+        assert!(issue.mitigation.as_deref().unwrap().contains("moved aside"));
+        assert_eq!(
+            issue.context["quarantined_path"],
+            "/data/trading_state.json.corrupt-1"
+        );
+
+        // Another file's resolution must not resolve this one.
+        assert!(!registry.observe_recovery(
+            "gail",
+            None,
+            &state_restore_endpoint("trading", "/other/state.json"),
+            "resumed",
+        ));
+        assert!(registry.observe_recovery(
+            "gail",
+            None,
+            &state_restore_endpoint("trading", "/data/trading_state.json"),
+            "resumed",
+        ));
+        assert_eq!(registry.summary.active, 0);
     }
 
     #[test]

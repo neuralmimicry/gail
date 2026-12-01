@@ -24,8 +24,8 @@ mod tests {
     };
     use crate::trading::outcomes::TradeMarkout;
     use crate::trading::state::{
-        ExecutedTrade, ExecutionIntentClaim, SharedTradingState, TradeAction, TradeOverride,
-        TradeRecordSource,
+        ExecutedTrade, ExecutionIntentClaim, SharedTradingState, StateRestoreOutcome, TradeAction,
+        TradeOverride, TradeRecordSource,
     };
 
     // -----------------------------------------------------------------------
@@ -1216,13 +1216,251 @@ mod tests {
 
     #[tokio::test]
     async fn shared_state_restore_missing_file_is_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trading_state.json");
         let state = SharedTradingState::new(100, 50);
-        // Should not panic.
-        state
-            .restore(&PathBuf::from("/tmp/gail_nonexistent_state_abc.json"))
-            .await;
+        assert_eq!(state.restore(&path).await, StateRestoreOutcome::Fresh);
         let s = state.0.lock().await;
         assert_eq!(s.evaluation_count, 0);
+        assert!(!s.paused, "a missing state file is a fresh, unpaused start");
+        assert!(s.state_restore_failure.is_none());
+        assert!(quarantined_siblings(&path).is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Fail-safe restore (GAIL-G06): a state file that exists but cannot be
+    // read or parsed must never be treated as "no state".
+    // -----------------------------------------------------------------------
+
+    /// Files next to `path` named `<file name>.corrupt-*`.
+    fn quarantined_siblings(path: &std::path::Path) -> Vec<PathBuf> {
+        let prefix = format!("{}.corrupt-", path.file_name().unwrap().to_str().unwrap());
+        let mut found = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|candidate| {
+                candidate
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(&prefix))
+            })
+            .collect::<Vec<_>>();
+        found.sort();
+        found
+    }
+
+    /// A persisted snapshot carrying the state G06 says must not be lost.
+    async fn operator_state_snapshot_bytes() -> Vec<u8> {
+        let state = SharedTradingState::new(100, 50);
+        {
+            let mut s = state.0.lock().await;
+            s.paused = false;
+            s.evaluation_count = 1234;
+            s.in_flight_order_intents.insert(
+                "BUY|BTC/USDT".to_string(),
+                ExecutionIntentClaim {
+                    authority: "gail".to_string(),
+                    claimed_at: 1_000.0,
+                    expires_at: 1_180.0,
+                },
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.json");
+        state.persist_checked(&path).await.unwrap();
+        std::fs::read(&path).unwrap()
+    }
+
+    /// Restore `bytes` from a fresh state directory and check the fail-safe
+    /// contract: trading starts paused, the damaged bytes survive in a
+    /// quarantined sibling, and the next persist does not destroy them.
+    async fn assert_damaged_state_fails_safe(bytes: &[u8]) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trading_state.json");
+        std::fs::write(&path, bytes).unwrap();
+
+        let state = SharedTradingState::new(100, 50);
+        let outcome = state.restore(&path).await;
+        assert!(
+            state.0.lock().await.paused,
+            "an unparseable state file must start trading paused"
+        );
+        let StateRestoreOutcome::FailedSafe(failure) = outcome else {
+            panic!("expected a fail-safe restore, got {outcome:?}");
+        };
+        assert_eq!(failure.kind, "parse");
+        assert_eq!(failure.state_path, path.display().to_string());
+        assert!(failure.quarantine_error.is_none());
+        {
+            let s = state.0.lock().await;
+            let status = s.status_snapshot(true);
+            assert!(status.paused);
+            assert_eq!(status.state_restore_failure.as_ref(), Some(&failure));
+            let last_error = status.last_error.expect("restore failure is reported");
+            assert!(
+                last_error.contains(failure.quarantined_path.as_deref().unwrap()),
+                "the error must say where the file went: {last_error}"
+            );
+        }
+
+        state
+            .persist_checked(&path)
+            .await
+            .expect("persisting after quarantine must work");
+        let quarantined = quarantined_siblings(&path);
+        assert_eq!(quarantined.len(), 1, "damaged file must be moved aside");
+        assert_eq!(
+            failure.quarantined_path.as_deref(),
+            Some(quarantined[0].display().to_string().as_str())
+        );
+        assert_eq!(
+            std::fs::read(&quarantined[0]).unwrap(),
+            bytes,
+            "the damaged file must be preserved byte for byte"
+        );
+        let rewritten: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(rewritten["paused"], json!(true), "pause must be durable");
+
+        // A further restart keeps both the pause and the explanation until an
+        // operator resumes trading.
+        let restarted = SharedTradingState::new(100, 50);
+        assert_eq!(
+            restarted.restore(&path).await,
+            StateRestoreOutcome::Restored
+        );
+        let mut s = restarted.0.lock().await;
+        assert!(s.paused);
+        assert_eq!(s.state_restore_failure.as_ref(), Some(&failure));
+        assert_eq!(s.acknowledge_state_restore_failure(), Some(failure));
+        assert!(s.status_snapshot(true).state_restore_failure.is_none());
+    }
+
+    #[tokio::test]
+    async fn restore_corrupt_json_starts_paused_and_preserves_file() {
+        assert_damaged_state_fails_safe(b"{ this is not json ]").await;
+    }
+
+    #[tokio::test]
+    async fn restore_truncated_state_starts_paused_and_preserves_file() {
+        let full = operator_state_snapshot_bytes().await;
+        assert_damaged_state_fails_safe(&full[..full.len() / 2]).await;
+    }
+
+    #[tokio::test]
+    async fn restore_wrong_shape_state_starts_paused_and_preserves_file() {
+        // Valid JSON, but not a TradingState (e.g. an operator copied the
+        // wrong file into place).
+        assert_damaged_state_fails_safe(br#"{"paused": "yes", "trade_count": -1}"#).await;
+    }
+
+    #[tokio::test]
+    async fn restore_unreadable_path_starts_paused_and_moves_it_aside() {
+        // A directory at the state path cannot be read even as root, so this
+        // exercises the I/O error branch on every CI runner.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trading_state.json");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("marker"), b"operator data").unwrap();
+
+        let state = SharedTradingState::new(100, 50);
+        let outcome = state.restore(&path).await;
+        assert!(
+            state.0.lock().await.paused,
+            "an unreadable state path must start trading paused"
+        );
+        assert!(
+            matches!(&outcome, StateRestoreOutcome::FailedSafe(failure) if failure.kind == "read"),
+            "{outcome:?}"
+        );
+        state
+            .persist_checked(&path)
+            .await
+            .expect("persisting after quarantine must work");
+        let quarantined = quarantined_siblings(&path);
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(
+            std::fs::read(quarantined[0].join("marker")).unwrap(),
+            b"operator data"
+        );
+        assert!(path.is_file(), "a fresh snapshot replaces the moved path");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_permission_denied_starts_paused_and_preserves_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trading_state.json");
+        let original = operator_state_snapshot_bytes().await;
+        std::fs::write(&path, &original).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            // Running as root: permissions are not enforced, nothing to test.
+            return;
+        }
+
+        let state = SharedTradingState::new(100, 50);
+        state.restore(&path).await;
+        assert!(state.0.lock().await.paused);
+        assert_eq!(state.0.lock().await.evaluation_count, 0);
+        state.persist_checked(&path).await.unwrap();
+        let quarantined = quarantined_siblings(&path);
+        assert_eq!(quarantined.len(), 1);
+        std::fs::set_permissions(&quarantined[0], std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&quarantined[0]).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_refuses_to_overwrite_a_state_file_it_cannot_move_aside() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir(&state_dir).unwrap();
+        let path = state_dir.join("trading_state.json");
+        let original = operator_state_snapshot_bytes().await;
+        std::fs::write(&path, &original).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return; // Running as root.
+        }
+
+        let state = SharedTradingState::new(100, 50);
+        let outcome = state.restore(&path).await;
+        assert!(state.0.lock().await.paused);
+        let StateRestoreOutcome::FailedSafe(failure) = outcome else {
+            panic!("expected a fail-safe restore, got {outcome:?}");
+        };
+        assert_eq!(failure.kind, "read");
+        assert!(failure.quarantined_path.is_none());
+        assert!(failure.quarantine_error.is_some());
+        assert!(
+            state.persist_checked(&path).await.is_err(),
+            "persisting must fail while the unreadable file is still in place"
+        );
+        assert!(path.exists(), "the unreadable file stays where it was");
+
+        // Once the directory is writable again the next persist moves the
+        // file aside first and only then writes the fresh snapshot.
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        state.persist_checked(&path).await.unwrap();
+        let quarantined = quarantined_siblings(&path);
+        assert_eq!(quarantined.len(), 1);
+        std::fs::set_permissions(&quarantined[0], std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&quarantined[0]).unwrap(), original);
+        let s = state.0.lock().await;
+        let recorded = s.state_restore_failure.as_ref().unwrap();
+        assert_eq!(
+            recorded.quarantined_path.as_deref(),
+            Some(quarantined[0].display().to_string().as_str())
+        );
+        assert!(recorded.quarantine_error.is_none());
     }
 
     // -----------------------------------------------------------------------
