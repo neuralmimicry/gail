@@ -452,8 +452,17 @@ Gail evaluates decisions and has live execution enabled by default. Before any o
 - `pending_override` — operator-injected trade override
 - `config_overrides` — runtime-mutable subset of config
 - `last_error` — most recent error string
+- `state_restore_failure` — set when startup could not restore the state file (see below); cleared when an operator resumes trading
 
 State is persisted to `data_path` (default `./data/trading_state.json`) after each evaluation, immediately after fills, before order submission when a lease is claimed, and on shutdown. It is restored at startup.
+
+**Fail-safe restore.** Only a missing state file means a fresh, unpaused start. If the file exists but cannot be read (after three attempts, to ride out brief shared-storage errors) or is not a valid trading state (corrupt, truncated, wrong shape), Gail does not start from empty state, because the next persist would overwrite the operator's pause, in-flight execution leases, paper/quant evidence and trade history. Instead it:
+
+1. moves the file aside to `<data_path>.corrupt-<unix ms>` (it is never deleted);
+2. starts with trading **paused**, so no orders are placed until an operator resumes;
+3. logs an error and sets `last_error` naming the quarantined file, raises a critical `state_restore_failed` issue in `GET /v1/status/api-issues`, and reports the details as `state_restore_failure` in `GET /v1/trading/status`.
+
+If the file cannot be moved aside either (for example a read-only directory), Gail stays paused and refuses to persist over it; each later persist retries the move first. The pause and `state_restore_failure` survive restarts. Review the quarantined file (restore it manually with Gail stopped if it is recoverable), then `POST /v1/trading/resume`, which also clears `state_restore_failure` and resolves the API issue. See `docs/OPERATIONS.md`.
 
 Incremental market history is persisted separately in `market_datalake_file_path` (default `./data/market_datalake.jsonl`) and, when `storage.postgres_dsn` is configured, mirrored into `gail_market_snapshots` with retention pruning. Bootstrap metadata is persisted in a sidecar metadata file and optional Postgres metadata row so new-build/schema bootstrap runs only when needed. Set `GAIL_BUILD_ID` in deployment if you need deterministic build-change detection across identical package versions.
 
