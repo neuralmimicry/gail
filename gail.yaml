@@ -17,6 +17,13 @@ alexa:
 security:
   allow_unauthenticated_health: true
   allow_unauthenticated_metrics: true
+  # Extra provider endpoints that API callers may name in a request
+  # `base_url` (see README "Request base_url policy"). Configured
+  # `providers[].base_url` values are always allowed. Gail never sends its
+  # own provider keys to an endpoint listed here; only the caller's key.
+  # Each entry is an http(s) prefix: scheme, host and port must match, and
+  # the path must match on a `/` boundary.
+  allowed_request_endpoints: []
   api_tokens:
     - client_id: "refiner"
       token: "${GAIL_REFINER_API_TOKEN}"

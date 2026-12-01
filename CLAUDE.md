@@ -86,6 +86,7 @@ An optional background tokio task (enabled via `trading.enabled` in config). Per
 |---|---|
 | `server` | `bind_addr`, `public_base_url` |
 | `security.api_tokens` | Client IDs, bearer tokens, and scopes (`llm`, `neuromorphic`, `aer`, `status`, `health`, `trading`, `trading_admin`) |
+| `security.allowed_request_endpoints` | Extra endpoints a request `base_url` may name (default empty; configured `providers[].base_url` always allowed; see `src/request_endpoints.rs`) |
 | `orchestration` | Selection mode (`best`/`fastest`/`random`), pool sizes, timeout caps, quality thresholds |
 | `providers` | List of `ProviderProfile`; supports `openai`, `gemini`, `nvidia`, `ollama` |
 | `specialists` | AARNN/SNN specialist engine endpoints |
