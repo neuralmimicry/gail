@@ -1478,14 +1478,17 @@ pub(crate) async fn trading_resume(
     match service.trading_bridge() {
         None => trading_unavailable(),
         Some(bridge) => {
-            {
+            // Resuming is also the operator's acknowledgement of a fail-safe
+            // start after an unreadable state file (GAIL-G06).
+            let acknowledged_restore_failure = {
                 let mut state = bridge.state.0.lock().await;
                 state.paused = false;
                 state.log_info(
                     "control",
                     format!("Trading bridge RESUMED via API{operator}"),
                 );
-            }
+                state.acknowledge_state_restore_failure()
+            };
             if let Err(error) = bridge
                 .state
                 .persist_checked(&std::path::PathBuf::from(&bridge.config.data_path))
@@ -1497,7 +1500,20 @@ pub(crate) async fn trading_resume(
                 )
                     .into_response();
             }
-            Json(json!({ "ok": true, "paused": false })).into_response()
+            if let Some(failure) = acknowledged_restore_failure.as_ref() {
+                api_issues::observe_state_restore_resolved(
+                    "trading",
+                    &failure.state_path,
+                    &format!("Operator resumed trading{operator} after a fail-safe state restore"),
+                )
+                .await;
+            }
+            Json(json!({
+                "ok": true,
+                "paused": false,
+                "acknowledged_state_restore_failure": acknowledged_restore_failure,
+            }))
+            .into_response()
         }
     }
 }
@@ -4607,6 +4623,96 @@ mod tests {
             .expect("response");
         let payload = read_json(response).await;
         assert!(payload.get("api_issues").is_some());
+    }
+
+    #[tokio::test]
+    async fn corrupt_trading_state_starts_paused_until_an_operator_resumes() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/orders"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&upstream)
+            .await;
+        let directory = tempfile::tempdir().unwrap();
+        let state_path = directory.path().join("trading_state.json");
+        std::fs::write(&state_path, br#"{"paused": true, "evaluation_count": 9"#).unwrap();
+        let mut config = GailConfig::default();
+        config.trading.enabled = true;
+        config.trading.admin_client_ids = vec!["test".into()];
+        config.trading.octobot_base_url = upstream.uri();
+        config.trading.refiner_base_url = upstream.uri();
+        config.trading.data_path = state_path.display().to_string();
+        config.trading.market_datalake_enabled = false;
+        config.trading.backtest_data_collection_enabled = false;
+        let app = build_router(test_service_with_config(config).await);
+
+        let status = read_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v1/trading/status")
+                        .header("authorization", "Bearer secret")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status["paused"], true, "a corrupt state file fails safe");
+        let failure = &status["state_restore_failure"];
+        assert_eq!(failure["kind"], "parse");
+        let moved = failure["quarantined_path"].as_str().unwrap().to_string();
+        assert!(moved.starts_with(&format!("{}.corrupt-", state_path.display())));
+        assert_eq!(
+            std::fs::read(&moved).unwrap(),
+            br#"{"paused": true, "evaluation_count": 9"#,
+            "the damaged file is preserved"
+        );
+        // The matching critical API issue is covered by
+        // `api_issues::tests::state_restore_failure_is_critical_until_resolved_for_the_same_file`;
+        // the global registry is reset by every parallel test service, so it is
+        // not asserted here.
+
+        let resumed = read_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/trading/resume")
+                        .header("authorization", "Bearer secret")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resumed["ok"], true);
+        assert_eq!(
+            resumed["acknowledged_state_restore_failure"]["quarantined_path"],
+            moved.as_str()
+        );
+        let status = read_json(
+            app.oneshot(
+                Request::builder()
+                    .uri("/v1/trading/status")
+                    .header("authorization", "Bearer secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status["paused"], false);
+        assert!(status["state_restore_failure"].is_null());
+        upstream.verify().await;
     }
 
     #[tokio::test]

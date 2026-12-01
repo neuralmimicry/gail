@@ -1,13 +1,15 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    io::ErrorKind,
+    path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::{fs, sync::Mutex};
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 use uuid::Uuid;
 
 use super::backtest::BacktestSummary;
@@ -20,7 +22,13 @@ use super::quantitative::backtest::NativeBacktestReport;
 use super::quantitative::calibration::MultiHorizonCalibrationState;
 use super::quantitative::sleeves::{AlphaSleevesState, LlmRiskOverlayState};
 use super::quantitative::telemetry::ExecutionTelemetryState;
-use crate::{adaptive_schema, adaptive_schema::AdaptiveApiSchema};
+use crate::{adaptive_schema, adaptive_schema::AdaptiveApiSchema, api_issues};
+
+/// Reads of an existing state file attempted before an I/O error is treated
+/// as persistent. The retries absorb brief shared-storage (NFS) hiccups.
+const STATE_READ_ATTEMPTS: u32 = 3;
+/// Back-off before read retry `n` is `n` times this.
+const STATE_READ_RETRY_STEP: Duration = Duration::from_millis(200);
 
 fn now_ts() -> f64 {
     SystemTime::now()
@@ -221,6 +229,46 @@ pub struct BacktestAutoTuneState {
 }
 
 // ---------------------------------------------------------------------------
+// Fail-safe state restore
+// ---------------------------------------------------------------------------
+
+/// A trading state file that existed at startup but could not be restored.
+///
+/// Gail then starts with trading paused instead of silently starting fresh
+/// (which would drop the operator's pause, execution leases and evidence and
+/// overwrite them on the next persist). This record is persisted with the
+/// state and reported by `GET /v1/trading/status`, so it survives further
+/// restarts; an operator clears it by resuming trading.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StateRestoreFailure {
+    pub detected_at: f64,
+    /// The configured `trading.data_path`.
+    pub state_path: String,
+    /// `read` for an I/O error other than "not found"; `parse` when the file
+    /// was read but is not a valid trading state.
+    pub kind: String,
+    pub error: String,
+    /// Where the damaged file was moved (`<name>.corrupt-<unix ms>`). `None`
+    /// while it could not be moved; Gail then refuses to persist over it.
+    pub quarantined_path: Option<String>,
+    /// Why moving the file aside failed, if it did.
+    pub quarantine_error: Option<String>,
+}
+
+/// Result of [`SharedTradingState::restore`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum StateRestoreOutcome {
+    /// No state file existed: a fresh, unpaused start.
+    Fresh,
+    /// The persisted state was read and applied.
+    Restored,
+    /// The file existed but could not be read or parsed. Trading starts
+    /// paused and the file is preserved (see [`StateRestoreFailure`]).
+    FailedSafe(StateRestoreFailure),
+}
+
+// ---------------------------------------------------------------------------
 // Runtime status snapshot (lightweight, for status endpoint)
 // ---------------------------------------------------------------------------
 
@@ -262,6 +310,10 @@ pub struct TradingStatusSnapshot {
     pub llm_risk_overlay_expires_at: Option<f64>,
     pub llm_risk_overlay_score: Option<f64>,
     pub llm_risk_overlay_veto: bool,
+    /// Set when startup found a state file it could not restore; explains
+    /// why trading is paused and where the damaged file was moved.
+    #[serde(default)]
+    pub state_restore_failure: Option<StateRestoreFailure>,
 }
 
 // ---------------------------------------------------------------------------
@@ -339,6 +391,16 @@ pub struct TradingState {
     /// Last reliable LLM risk view. Its expiry is checked before every use.
     #[serde(default)]
     pub llm_risk_overlay: LlmRiskOverlayState,
+    /// Unacknowledged fail-safe restore (see [`StateRestoreFailure`]).
+    /// Cleared when an operator resumes trading.
+    #[serde(default)]
+    pub state_restore_failure: Option<StateRestoreFailure>,
+    /// State file that could not be read at startup and could not be moved
+    /// aside either. While set, persisting to that path first retries the
+    /// move and fails if it still cannot be done, so a fresh snapshot never
+    /// replaces state Gail was unable to read. Runtime-only.
+    #[serde(skip)]
+    unmoved_unreadable_state: Option<PathBuf>,
 }
 
 impl TradingState {
@@ -400,6 +462,8 @@ impl TradingState {
             paper_qualification: PaperQualificationState::default(),
             alpha_sleeves: AlphaSleevesState::default(),
             llm_risk_overlay: LlmRiskOverlayState::default(),
+            state_restore_failure: None,
+            unmoved_unreadable_state: None,
         }
     }
 
@@ -572,7 +636,21 @@ impl TradingState {
                 .updated_at
                 .map(|_| self.llm_risk_overlay.risk_score),
             llm_risk_overlay_veto: self.llm_risk_overlay.veto,
+            state_restore_failure: self.state_restore_failure.clone(),
         }
+    }
+
+    /// Clear the fail-safe restore record when an operator resumes trading,
+    /// returning it so the caller can log and resolve the API issue.
+    pub fn acknowledge_state_restore_failure(&mut self) -> Option<StateRestoreFailure> {
+        let failure = self.state_restore_failure.take()?;
+        self.log(
+            "info",
+            "control",
+            "Operator acknowledged the fail-safe state restore by resuming trading",
+            json!({ "state_restore_failure": failure }),
+        );
+        Some(failure)
     }
 
     /// Store a backtest result.  Maintains a ring buffer of up to 20 historical runs.
@@ -686,116 +764,306 @@ impl SharedTradingState {
     ///
     /// Most periodic snapshots are best-effort, but order execution must prove
     /// its intent lease is durable before invoking a mutating endpoint.
+    ///
+    /// If startup found an unreadable state file at `path` and could not move
+    /// it aside, this first retries the move and returns an error while it
+    /// still fails: the snapshot must never replace state Gail could not read.
     pub async fn persist_checked(&self, path: &PathBuf) -> Result<(), String> {
         // Serialize writers so an older concurrent snapshot cannot rename over
         // a newer fill/evaluation snapshot after finishing its disk write.
         let _persist_guard = self.1.lock().await;
+        self.move_aside_unreadable_state(path).await?;
         let snapshot = {
             let state = self.0.lock().await;
             serde_json::to_string_pretty(&*state)
                 .map_err(|err| format!("failed to serialise state: {err}"))?
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).await.map_err(|err| {
-                format!(
-                    "failed to create state directory {}: {err}",
-                    parent.display()
-                )
-            })?;
-        }
-        let file_name = path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .unwrap_or("trading_state.json");
-        let temporary_path = path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
-        fs::write(&temporary_path, snapshot).await.map_err(|err| {
-            format!(
-                "failed to write temporary state {}: {err}",
-                temporary_path.display()
-            )
-        })?;
-        if let Err(err) = fs::rename(&temporary_path, path).await {
-            let _ = fs::remove_file(&temporary_path).await;
-            return Err(format!(
-                "failed to atomically replace state {}: {err}",
-                path.display()
-            ));
-        }
+        write_atomically(path, snapshot.as_bytes()).await?;
         debug!("trading: state persisted to {}", path.display());
         Ok(())
     }
 
-    /// Restore state from disk if the file exists (best-effort, partial restore).
-    pub async fn restore(&self, path: &PathBuf) {
-        match fs::read_to_string(path).await {
-            Ok(raw) => match parse_persisted_state(&raw) {
-                Ok((restored, repaired_snapshot)) => {
-                    let mut state = self.0.lock().await;
-                    // Restore durable decisions and history, but not ephemeral
-                    // exchange observations/positions which are refreshed from
-                    // OctoBot after startup. A persisted pause is deliberate
-                    // operator state and must survive a reboot fail-closed.
-                    state.paused = restored.paused;
-                    state.evaluation_count = restored.evaluation_count;
-                    state.trade_count = restored.trade_count;
-                    state.last_evaluation_at = restored.last_evaluation_at;
-                    state.last_trade_at = restored.last_trade_at;
-                    let restored_recent_trades = restored.recent_trades;
-                    state.recent_trades = restored_recent_trades.clone();
-                    state.activity_log = restored.activity_log;
-                    state.config_overrides = restored.config_overrides;
-                    state.last_backtest = restored.last_backtest;
-                    state.backtest_history = restored.backtest_history;
-                    state.backtest_auto_tune = restored.backtest_auto_tune;
-                    state.api_schema = restored.api_schema;
-                    state.exchange_circuit = restored.exchange_circuit;
-                    state.trade_history = if restored.trade_history.is_empty() {
-                        restored_recent_trades
-                    } else {
-                        restored.trade_history
-                    };
-                    state.rebuild_recent_trades();
-                    state.observed_external_log_fingerprints =
-                        restored.observed_external_log_fingerprints;
-                    state.in_flight_order_intents = restored.in_flight_order_intents;
-                    state.outcome_ledger = restored.outcome_ledger;
-                    state.quant_migration = restored.quant_migration;
-                    state.quant_migration.normalize();
-                    state.last_native_quant_backtest = restored.last_native_quant_backtest;
-                    state.quant_edge_calibration = restored.quant_edge_calibration;
-                    state.execution_telemetry = restored.execution_telemetry;
-                    state.paper_qualification = restored.paper_qualification;
-                    state.alpha_sleeves = restored.alpha_sleeves;
-                    state.llm_risk_overlay = restored.llm_risk_overlay;
-                    state.log_info("startup", "Restored trading state from disk");
-                    drop(state);
-                    if let Some(snapshot) = repaired_snapshot {
-                        warn!(
-                            "trading: repaired legacy persisted state format in {}",
-                            path.display()
-                        );
-                        if let Err(err) = fs::write(path, snapshot).await {
-                            warn!(
-                                "trading: failed to write repaired state to {}: {}",
-                                path.display(),
-                                err
-                            );
-                        }
-                    }
-                }
-                Err(err) => {
-                    warn!(
-                        "trading: failed to parse persisted state from {}: {}",
-                        path.display(),
-                        err
-                    );
-                }
-            },
-            Err(_) => {
+    /// Retry moving aside a state file that startup could neither read nor
+    /// move. Called with the persist guard held.
+    async fn move_aside_unreadable_state(&self, path: &Path) -> Result<(), String> {
+        let pending = self.0.lock().await.unmoved_unreadable_state.clone();
+        if pending.as_deref() != Some(path) {
+            return Ok(());
+        }
+        let target = quarantine_path_for(path).await;
+        let moved = match fs::rename(path, &target).await {
+            Ok(()) => Some(target),
+            // Removed by an operator: nothing is left to protect.
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(format!(
+                    "refusing to overwrite trading state at {} that could not be read; \
+                     moving it aside to {} still fails: {err}",
+                    path.display(),
+                    target.display()
+                ));
+            }
+        };
+        let mut state = self.0.lock().await;
+        state.unmoved_unreadable_state = None;
+        let quarantined_path = moved.as_ref().map(|target| target.display().to_string());
+        if let Some(failure) = state.state_restore_failure.as_mut() {
+            failure.quarantined_path = quarantined_path.clone();
+            failure.quarantine_error = if moved.is_some() {
+                None
+            } else {
+                Some("the file disappeared before it could be moved aside".to_string())
+            };
+        }
+        let message = match quarantined_path.as_deref() {
+            Some(target) => format!(
+                "Moved unreadable trading state {} aside to {target}; trading stays paused until resumed",
+                path.display()
+            ),
+            None => format!(
+                "Unreadable trading state {} was removed before it could be moved aside",
+                path.display()
+            ),
+        };
+        warn!("trading: {message}");
+        state.log(
+            "warn",
+            "startup",
+            message,
+            json!({ "quarantined_path": quarantined_path }),
+        );
+        Ok(())
+    }
+
+    /// Restore state from `path` at startup.
+    ///
+    /// Only a missing file means a fresh start. Any other outcome that
+    /// prevents a full restore fails safe (GAIL-G06): an I/O error that
+    /// persists across [`STATE_READ_ATTEMPTS`] reads, invalid UTF-8, or
+    /// JSON that is not a valid trading state. In that case the file is
+    /// moved to `<name>.corrupt-<unix ms>` (never deleted), trading starts
+    /// **paused** so no new orders are placed until an operator resumes it,
+    /// and the failure is logged, raised as a critical API issue and
+    /// reported in the trading status. Previously any such error was
+    /// treated as "no state" and the next persist overwrote the file,
+    /// silently dropping the operator's pause, in-flight execution leases,
+    /// paper/quant evidence and trade history.
+    pub async fn restore(&self, path: &Path) -> StateRestoreOutcome {
+        let raw = match read_state_file(path).await {
+            Ok(Some(raw)) => raw,
+            Ok(None) => {
                 debug!("trading: no persisted state found at {}", path.display());
+                return StateRestoreOutcome::Fresh;
+            }
+            Err(err) => return self.fail_safe_restore(path, "read", err.to_string()).await,
+        };
+        let parsed = std::str::from_utf8(&raw)
+            .map_err(|err| format!("state file is not valid UTF-8: {err}"))
+            .and_then(|raw| parse_persisted_state(raw).map_err(|err| err.to_string()));
+        let (restored, repaired_snapshot) = match parsed {
+            Ok(parsed) => parsed,
+            Err(err) => return self.fail_safe_restore(path, "parse", err).await,
+        };
+
+        let mut state = self.0.lock().await;
+        // Restore durable decisions and history, but not ephemeral
+        // exchange observations/positions which are refreshed from
+        // OctoBot after startup. A persisted pause is deliberate
+        // operator state and must survive a reboot fail-closed.
+        state.paused = restored.paused;
+        state.evaluation_count = restored.evaluation_count;
+        state.trade_count = restored.trade_count;
+        state.last_evaluation_at = restored.last_evaluation_at;
+        state.last_trade_at = restored.last_trade_at;
+        let restored_recent_trades = restored.recent_trades;
+        state.recent_trades = restored_recent_trades.clone();
+        state.activity_log = restored.activity_log;
+        state.config_overrides = restored.config_overrides;
+        state.last_backtest = restored.last_backtest;
+        state.backtest_history = restored.backtest_history;
+        state.backtest_auto_tune = restored.backtest_auto_tune;
+        state.api_schema = restored.api_schema;
+        state.exchange_circuit = restored.exchange_circuit;
+        state.trade_history = if restored.trade_history.is_empty() {
+            restored_recent_trades
+        } else {
+            restored.trade_history
+        };
+        state.rebuild_recent_trades();
+        state.observed_external_log_fingerprints = restored.observed_external_log_fingerprints;
+        state.in_flight_order_intents = restored.in_flight_order_intents;
+        state.outcome_ledger = restored.outcome_ledger;
+        state.quant_migration = restored.quant_migration;
+        state.quant_migration.normalize();
+        state.last_native_quant_backtest = restored.last_native_quant_backtest;
+        state.quant_edge_calibration = restored.quant_edge_calibration;
+        state.execution_telemetry = restored.execution_telemetry;
+        state.paper_qualification = restored.paper_qualification;
+        state.alpha_sleeves = restored.alpha_sleeves;
+        state.llm_risk_overlay = restored.llm_risk_overlay;
+        // An earlier fail-safe start stays visible until an operator resumes.
+        state.state_restore_failure = restored.state_restore_failure;
+        state.log_info("startup", "Restored trading state from disk");
+        drop(state);
+        if let Some(snapshot) = repaired_snapshot {
+            warn!(
+                "trading: repaired legacy persisted state format in {}",
+                path.display()
+            );
+            // Atomic, so a crash mid-write cannot leave a truncated file.
+            if let Err(err) = write_atomically(path, snapshot.as_bytes()).await {
+                warn!("trading: failed to write repaired state: {err}");
+            }
+        }
+        StateRestoreOutcome::Restored
+    }
+
+    /// Start paused after a state file at `path` could not be restored, and
+    /// preserve the file by moving it aside.
+    async fn fail_safe_restore(
+        &self,
+        path: &Path,
+        kind: &str,
+        error: String,
+    ) -> StateRestoreOutcome {
+        let target = quarantine_path_for(path).await;
+        let (quarantined_path, quarantine_error, still_in_place) =
+            match fs::rename(path, &target).await {
+                Ok(()) => (Some(target.display().to_string()), None, false),
+                Err(err) => (
+                    None,
+                    Some(format!("failed to move it to {}: {err}", target.display())),
+                    err.kind() != ErrorKind::NotFound,
+                ),
+            };
+        let failure = StateRestoreFailure {
+            detected_at: now_ts(),
+            state_path: path.display().to_string(),
+            kind: kind.to_string(),
+            error,
+            quarantined_path,
+            quarantine_error,
+        };
+        let message = match &failure.quarantined_path {
+            Some(moved) => format!(
+                "Trading state at {} could not be restored ({kind} error: {}). The file was moved to \
+                 {moved} and trading started PAUSED; review that file, then resume trading explicitly.",
+                failure.state_path, failure.error
+            ),
+            None => format!(
+                "Trading state at {} could not be restored ({kind} error: {}) and could not be moved \
+                 aside ({}). Trading started PAUSED and Gail will not overwrite the file until it can \
+                 be moved; fix access to it, then resume trading explicitly.",
+                failure.state_path,
+                failure.error,
+                failure
+                    .quarantine_error
+                    .as_deref()
+                    .unwrap_or("unknown error")
+            ),
+        };
+        error!(
+            state_path = %failure.state_path,
+            quarantined_path = ?failure.quarantined_path,
+            kind,
+            "trading: {message}"
+        );
+        {
+            let mut state = self.0.lock().await;
+            state.paused = true;
+            if still_in_place {
+                state.unmoved_unreadable_state = Some(path.to_path_buf());
+            }
+            state.state_restore_failure = Some(failure.clone());
+            state.log_error("startup", message.clone());
+            if let Some(entry) = state.activity_log.back_mut() {
+                entry.context = json!({ "state_restore_failure": failure });
+            }
+        }
+        api_issues::observe_state_restore_failure(
+            "trading",
+            &failure.state_path,
+            &message,
+            &failure.error,
+            json!(failure),
+        )
+        .await;
+        StateRestoreOutcome::FailedSafe(failure)
+    }
+}
+
+/// Read the whole state file. `Ok(None)` means it does not exist; other I/O
+/// errors are retried a few times before being returned.
+async fn read_state_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let mut attempt = 1;
+    loop {
+        match fs::read(path).await {
+            Ok(raw) => return Ok(Some(raw)),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) if attempt >= STATE_READ_ATTEMPTS => return Err(err),
+            Err(err) => {
+                warn!(
+                    "trading: reading persisted state {} failed (attempt {attempt}/{STATE_READ_ATTEMPTS}): {err}",
+                    path.display()
+                );
+                tokio::time::sleep(STATE_READ_RETRY_STEP * attempt).await;
+                attempt += 1;
             }
         }
     }
+}
+
+/// An unused sibling path `<file name>.corrupt-<unix ms>[-n]` for a state
+/// file that could not be restored.
+async fn quarantine_path_for(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("trading_state.json");
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default();
+    let base = format!("{file_name}.corrupt-{stamp}");
+    let mut candidate = path.with_file_name(&base);
+    let mut suffix = 1;
+    while fs::try_exists(&candidate).await.unwrap_or(false) {
+        candidate = path.with_file_name(format!("{base}-{suffix}"));
+        suffix += 1;
+    }
+    candidate
+}
+
+/// Write `bytes` to a unique temporary sibling and rename it over `path`, so
+/// readers only ever see the previous or the new complete file.
+async fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).await.map_err(|err| {
+            format!(
+                "failed to create state directory {}: {err}",
+                parent.display()
+            )
+        })?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("trading_state.json");
+    let temporary_path = path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+    fs::write(&temporary_path, bytes).await.map_err(|err| {
+        format!(
+            "failed to write temporary state {}: {err}",
+            temporary_path.display()
+        )
+    })?;
+    if let Err(err) = fs::rename(&temporary_path, path).await {
+        let _ = fs::remove_file(&temporary_path).await;
+        return Err(format!(
+            "failed to atomically replace state {}: {err}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn parse_persisted_state(raw: &str) -> Result<(TradingState, Option<String>), serde_json::Error> {
