@@ -160,6 +160,15 @@ only the most recent non-expired overlay and ignores it after expiry. This
 preserves deterministic latency while retaining a short-lived qualitative
 risk brake.
 
+### Book-level regime overlay
+
+`trading.quantitative.regime_overlay` holds a coin only while its daily trend
+is up (by default, last completed close above its 50-day SMA) and otherwise
+moves it to USDT in staged orders, re-buying up to the recorded pre-exit size
+when the trend turns back up. Unlike the sleeves above, it acts on the whole
+book rather than on single trades. It is off by default and starts in paper
+mode. See [Trading regime overlay](trading-regime-overlay.md).
+
 ## Configuration and safe rollout
 
 All new settings are under `trading.quantitative`. Values are normalised to
@@ -182,6 +191,8 @@ Important activity markers are:
 | `QUANT_MULTI_HORIZON_OBSERVATIONS_RESOLVED` | One or more horizon labels became available. |
 | `QUANT_ALPHA_SLEEVES_EVALUATED` | Pairs and carry completed their concurrent shadow evaluation. |
 | `QUANT_LLM_RISK_OVERLAY_APPLIED` | The bounded risk view was refreshed or used. |
+| `REGIME_SWITCH` / `REGIME_OBSERVED` | A regime-overlay asset changed between `on` and `off`, or got its first signal. |
+| `REGIME_OVERLAY_EXIT` / `REGIME_OVERLAY_REENTRY` | A staged overlay order was placed live or recorded as a paper intent. |
 
 ## ROI interpretation
 

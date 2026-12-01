@@ -1,0 +1,370 @@
+# Trading regime overlay
+
+The regime overlay is a book-level trend filter. It moves each held coin
+between the coin and USDT with one rule:
+
+> Hold a coin only while its last completed daily close is above its own
+> 50-day simple moving average. Otherwise hold USDT.
+
+Gail evaluates the rule after each daily close and acts after that close, so
+the position takes effect for the next day. Per-trade signals have shown no
+edge after costs. This overlay is the main lever on USDT return.
+
+It is **off by default**. When it is enabled it starts in **paper** mode:
+its own exits and re-entries are recorded as paper intents and never reach
+OctoBot.
+
+Code: `src/trading/quantitative/regime.rs` (rule, configuration, state and
+order staging, all pure), `src/trading/venue_candles.rs` (public daily
+candles) and `src/trading/regime_overlay.rs` (refresh task, planning,
+execution bookkeeping, status and metrics).
+
+## The rule
+
+| Item | Behaviour |
+|---|---|
+| `close_above_sma` (default) | `on` when the newest completed close is strictly above the mean of the last `lookback_days` completed closes, that close included. Equal to the mean is `off`. |
+| `tsmom` | `on` when the close divided by the close `lookback_days` bars earlier, minus 1, is strictly above 0. It needs `lookback_days + 1` bars. |
+| Daily close | A Bitget `1day` bar closes at 16:00 UTC (midnight UTC+8). These are the bars the research used. A Binance `1d` bar closes at 00:00 UTC. |
+| Day in progress | Never used. Both venues return today's unfinished candle as the newest row, and Gail drops every bar whose close time is still in the future. |
+| `unknown` | No action. This happens with fewer consecutive completed bars than the rule needs, a missing day in the series (the run restarts after a gap, as the research's moving average did), a newest bar more than 30 h old (one day plus 6 h of publication slack), or a failed download. |
+| Hysteresis | None. The research rule had none. |
+| `cadence: weekly` | Gail uses the bar that closes on a Monday (UTC), so the signal can change at most once a week. The research also tested this variant. |
+
+## Evidence
+
+**Source.** The research used public Bitget daily bars from 2019 to 1 Dec
+2026, kept on qc01 in
+`/home/srv-archive/gail-edge-research-20261201/regime/` (`regime.py`,
+`regime_out.txt`, `regime_yearly.txt`).
+
+**Method.**
+
+- The rules were fixed in advance. There was no parameter search.
+- A signal uses closes up to day t and sets the position for day t+1.
+- Each switch costs 15 bps of the notional switched, or 30 bps for a round
+  trip. This is the measured cost.
+- Closes from 1 Oct 2026 onwards are a holdout. They were reported but never
+  used to choose anything.
+
+**Per coin, daily rebalance, 50-day SMA against buy-and-hold.**
+
+| Coins | Better CAGR | Smaller max drawdown | Better holdout (Oct-Nov 2026) |
+|---|---|---|---|
+| 20 coins with at least 2 years of history | 18 / 20 | 18 / 20 | 20 / 20 |
+| All 24 symbols | 21 / 24 | 21 / 24 | 23 / 24 |
+
+Across the 24 symbols, the median research-period CAGR was +20.0 % with the
+rule and −16.0 % with buy-and-hold. The median holdout return was −16.1 %
+with the rule and −38.6 % with buy-and-hold.
+
+**Gail's own book.** These figures use the 1 Dec 2026 value weights without
+PUFFER, over a research window from 18 Nov 2023 to 30 Sep 2026.
+
+| Strategy | Research CAGR | Max drawdown | Months positive | Holdout |
+|---|---|---|---|---|
+| Buy and hold | +25.2 % | −72.9 % | 54 % | −34.8 % |
+| 50-day SMA, daily | +44.5 % | −38.6 % | 43 % | −15.0 % |
+| 50-day SMA, weekly | +42.6 % | −51.5 % | 40 % | −14.4 % |
+| 30-day momentum, daily | +42.3 % | −51.8 % | 49 % | −17.2 % |
+
+**In dollars.** On the 30 Sep 2026 close the book was worth $341.87. With the
+rule switched on from 1 Oct it would have ended 1 Dec 2026 at **$302.61**.
+Buy-and-hold ended at **$223.48**. The rule made 18 switches in that period.
+
+**Calendar years for the book.**
+
+| Year | Buy and hold | 50-day SMA |
+|---|---|---|
+| 2023 | +39 % | +37 % |
+| 2024 | +162 % | +78 % |
+| 2025 | −40 % | +7 % |
+| 2026 (to 1 Dec) | −43 % | −7 % |
+
+## Risks and limitations
+
+- **Whipsaw in V-shaped recoveries.** The rule sells into a sharp fall and
+  buys back only after the close has recovered above a 50-day average. A fast
+  V-shaped recovery is missed and costs two switches. In 2024 the book made
+  +78 % with the rule against +162 % with buy-and-hold. Each coin switched
+  about 18 to 32 times a year, so expect roughly one round trip a month per
+  coin in choppy markets, at about 30 bps each.
+- **Fewer positive months.** The book had positive months 43 % of the time
+  with the rule, against 54 % with buy-and-hold. The rule beat buy-and-hold in
+  only about 40 % of individual months. The gain comes from avoiding large
+  drawdowns, not from winning most months. Several flat or slightly negative
+  months in a row are expected, and are not a malfunction.
+- **Survivorship bias.** The 24 symbols are coins Gail holds or has held, and
+  every one still trades on Bitget. Coins that were delisted or went to zero
+  are missing, and the book weights are today's holdings. Real results are
+  likely to be worse than the back-test.
+- **Short holdout.** The untouched holdout covers only October and November
+  2026. That is two months, in one falling market. A 20 / 20 result in a
+  single regime is weak evidence for how the rule behaves in a rising or
+  sideways market.
+- **No protection within a day.** The rule acts once a day, after the close.
+  An intraday crash is fully absorbed until that close.
+- **Correlated switches.** Crypto coins move together. On 1 Dec 2026 every
+  holding was below its 50-day SMA, so the first live cycle sells the whole
+  book (see below). Exposure therefore moves in large steps.
+- **Costs and venue differences.** Gail models 10 bps of fees plus 12 bps of
+  slippage per side, close to the 15 bps used in the research. Bitget and
+  Binance daily closes are 8 hours apart, so a coin can be `on` on one venue
+  and `off` on the other near the threshold. Gail uses the venue that holds
+  the coin, falling back to the other.
+- **Live re-entry needs the backtest gate.** The exemption covers exits only.
+  While the backtest-profitability gate is closed, as it was on 1 Dec 2026, a
+  live overlay sells `off` coins but records re-entries as paper intents. The
+  book then drifts towards USDT until the gate opens or an operator acts.
+
+## How it works in Gail
+
+1. **Signals.** A background task refreshes the signals off the evaluation
+   loop, so candle downloads never delay an evaluation. It wakes every 60 s and
+   refreshes when `data_refresh_seconds` has passed or a holding worth at
+   least the minimum order has never been evaluated. It downloads 60 or more
+   completed daily bars for:
+   - every non-stable holding worth at least `micro_trade_min_usd`;
+   - BTC, always, as a reference;
+   - every asset with an open exit record.
+
+   Bars come from the venues' public candle APIs: Bitget v2
+   `spot/market/candles` with `granularity=1day`, and Binance
+   `api/v3/klines` with `interval=1d`. Gail uses the venue that holds the
+   asset first, then the other one, with the base URLs in
+   `venue_ticker_endpoints`. Requests are unauthenticated and limited by
+   `venue_ticker_timeout_seconds`, with at most four in flight. Each series
+   is cached and downloaded again only after the next daily bar has closed,
+   or five minutes after a failure. A failed series is never served from the
+   old cache. Signals, switch times and counters are persisted in
+   `TradingState.regime_overlay`.
+2. **Exits.** When a holding is `off`, its pre-exit sleeve size (value and
+   quantity) is recorded. The pruning review then plans sells into USDT. It
+   does not wait for a bearish composite score or an advisory round.
+   - **Staging.** Each review places at most one order per asset, of at most
+     `exit_order_max_usd`. An order is shortened when a full-size order would
+     leave a remainder below the minimum order. Nothing below
+     `micro_trade_min_usd` is planned, because that is dust.
+   - **Scheduling.** A staged overlay order runs as a short overlay-only
+     review on the next evaluation tick, alternating with any due discovery or
+     signal-pruning review so neither can starve the other.
+   - **Pricing.** Orders are sized and priced from fresh OctoBot snapshots.
+   - **Retries.** If an order makes no progress, that coin waits 30 minutes
+     before its next overlay order. No progress means an execution gate
+     skipped it, or a live-mode order was held back as a paper intent because
+     a global live gate was closed. A closed gate therefore costs one log line
+     per coin every half hour, not one per tick.
+   - **Advisory round.** Signal pruning skips coins the overlay is exiting.
+3. **Buys of `off` coins are blocked everywhere.**
+   - `execute_if_warranted` refuses the buy. This covers primary evaluation,
+     discovery and every other path.
+   - Discovery leaves `off` coins out of its advisory round. Before it
+     returns a buy plan, it checks the chosen candidate's daily bars.
+   - Before executing a buy, the primary evaluation checks the daily bars of
+     any coin the overlay does not yet track. Without this, Gail could buy a
+     coin that is already `off` and sell it again at the next refresh.
+   - An `unknown` coin is never blocked.
+   - An operator override is not blocked. It is logged as a warning.
+4. **Re-entry.** When an exited coin turns `on` again and
+   `reentry: restore` is set, the overlay buys back up to the recorded
+   pre-exit sleeve. Each order is capped by `micro_trade_max_usd` and by the
+   free USDT, and all re-entry orders together never exceed the sleeve. The
+   record is retired once the gap is below the minimum order.
+5. **Execution.** Overlay orders go through `execute_if_warranted`, where all
+   of these checks still apply:
+   - advisory and snapshot freshness;
+   - repricing drift;
+   - routing to the venue that holds the coin;
+   - free balance, with a 99 % sell cap;
+   - the minimum order;
+   - paper qualification;
+   - operator permission (`live_execution_enabled`, or the auto gate);
+   - durable intent leases;
+   - pair activation.
+
+   Overlay orders skip only the per-trade net-edge checks, because they carry
+   no per-trade edge estimate. An overlay order is dropped if its coin's
+   signal changed after it was planned.
+6. **Paper and live.**
+   - In `mode: paper`, every overlay order stops at the paper stage, whatever
+     the global live setting is. Gail keeps a simulated exit or re-entry
+     quantity, so a paper exit runs to completion once and does not repeat
+     every cycle.
+   - Overlay paper intents never count as paper-qualification evidence,
+     because they are rule actions, not signal evidence.
+   - Switching between modes discards the previous mode's record.
+7. **Backtest-gate exemption.** In `mode: live`, an overlay **exit** skips the
+   backtest-profitability gate, unless `live_exits_exempt_from_backtest_gate:
+   false` is set.
+
+   The gate exists to stop a strategy that has not proved profitable from
+   *opening* positions. An overlay exit can only sell an existing holding into
+   USDT. It cannot buy, add exposure or change the asset mix beyond what is
+   already held, so the worst it can do is miss an upside. Keeping exits behind
+   a gate that measures the signal strategy would leave the book fully exposed
+   in a downtrend because of an unrelated strategy's back-test.
+
+   Re-entries, signal buys and signal sells still need the gate. Every other
+   live gate still applies to exits, as listed in step 5. Each exempt exit
+   logs `Live overlay exit proceeding under the backtest-gate exemption`.
+8. **Ledger.** Overlay orders are marked in four places:
+   - the decision (`regime_overlay` on `TradeDecision`);
+   - the logs (category `regime_overlay`);
+   - the trade ledger (`regime_overlay: exit | reentry` on each
+     `trade_history` record, returned by `/v1/trading/history`);
+   - the rationale, which starts with `Regime overlay exit` or
+     `Regime overlay reentry`.
+
+   Overlay orders are kept out of the markout ledger, so provider, symbol and
+   ROI calibration describe the per-trade signals only.
+
+## Configuration
+
+`trading.quantitative.regime_overlay`:
+
+| Key | Default | Validation |
+|---|---|---|
+| `enabled` | `false` | An unknown `rule` or `cadence` turns it off and reports the error. |
+| `rule` | `close_above_sma` | `close_above_sma` or `tsmom`. |
+| `lookback_days` | `50` | Clamped to 2-365. |
+| `cadence` | `daily` | `daily` or `weekly`. |
+| `mode` | `paper` | `paper` or `live`. An unknown value becomes `paper`. |
+| `exit_order_max_usd` | `60` | Clamped to 1-10,000; non-finite becomes 60; raised to the minimum order if smaller. |
+| `reentry` | `restore` | `restore` or `off`. An unknown value becomes `off`. |
+| `data_refresh_seconds` | `900` | Clamped to 60-21,600. |
+| `live_exits_exempt_from_backtest_gate` | unset | Unset means `true` in live mode. It never applies in paper mode. |
+
+`config_errors` is reported in status and cannot be set. Order limits come from
+the effective `micro_trade_min_usd` and `micro_trade_max_usd`, including any
+runtime overrides. Venue base URLs come from `trading.venue_ticker_endpoints`.
+
+### Enable in paper mode first
+
+```yaml
+trading:
+  quantitative:
+    regime_overlay:
+      enabled: true
+      mode: paper
+```
+
+### Then live
+
+```yaml
+trading:
+  quantitative:
+    regime_overlay:
+      enabled: true
+      mode: live
+      exit_order_max_usd: 60
+      reentry: restore
+      # live_exits_exempt_from_backtest_gate: true   # the default in live mode
+```
+
+`mode: live` does not grant live trading by itself. Overlay orders still need:
+
+- `trading.live_execution_enabled`, or `live_execution_auto_gate_enabled`;
+- a paper-qualified current build. Qualification restarts with every new
+  build and needs `paper_qualification_min_evaluations` cycles.
+
+In production the Gail configuration is generated by swarmhpc
+(`continuum_tenant_gail` role), which does not currently emit a
+`quantitative` section. Enabling the overlay needs a
+`quantitative: {regime_overlay: {...}}` entry in that payload. The other
+quantitative settings keep their defaults when they are omitted.
+
+## Observing it
+
+- **`/v1/trading/status` → `regime_overlay`.** This shows the effective
+  configuration (including `live_exits_exempt_from_backtest_gate`, the
+  minimum order and the re-entry cap), `config_errors`, `last_refresh_at` and
+  `last_refresh_error`. It also shows these totals:
+  - `switches_total`;
+  - `exit_orders_total`;
+  - `reentry_orders_total`;
+  - `paper_intents_total`;
+  - `pending_exit_usd`;
+  - `pending_reentry_usd`;
+  - `pending_orders`.
+
+  An `assets` list gives each asset's state (`on`, `off` or `unknown`) with:
+  - whether it is held, and the value and exchange of the holding;
+  - the close (`price`), `sma` or `trailing_return`, and
+    `signal_bar_close_at`;
+  - the data venue and any download error;
+  - `last_switch_at`;
+  - the exit record (pre-exit sleeve, exited and re-entered amounts);
+  - the next pending order.
+- **Logs** (category `regime_overlay`; also `tracing` at info):
+  - `REGIME_OBSERVED <asset> unknown -> on|off` for a first observation;
+  - `REGIME_SWITCH <asset> on -> off` (or the reverse) for every switch;
+  - `REGIME_OVERLAY_EXIT` and `REGIME_OVERLAY_REENTRY` for each booked
+    order, live or paper;
+  - `Regime overlay planned N staged order(s)`;
+  - skipped trades, with the reason;
+  - creation and retirement of exit records.
+- **Metrics** (`/metrics`):
+  - `gail_trading_regime_overlay_enabled{mode}`;
+  - `gail_trading_regime_overlay_asset_state{asset}`, where 1 is on, 0 is off
+    and −1 is unknown;
+  - `gail_trading_regime_overlay_pending_usd{kind}`;
+  - `gail_trading_regime_overlay_switches_total`;
+  - `gail_trading_regime_overlay_exit_orders_total`;
+  - `gail_trading_regime_overlay_reentry_orders_total`;
+  - `gail_trading_regime_overlay_paper_intents_total`;
+  - `gail_trading_regime_overlay_last_refresh_timestamp_seconds`.
+
+  Suggested alerts:
+  - the refresh timestamp falls more than three `data_refresh_seconds`
+    behind while the overlay is enabled;
+  - `pending_usd{kind="exit"}` stays above zero for several hours in live
+    mode, which means exits are being skipped (check the `execute` and
+    `regime_overlay` logs).
+
+## Rollback
+
+- **Stop new overlay orders.** Set `enabled: false`, or set `mode: paper` to
+  keep observing without orders, and restart Gail. Once the overlay is
+  disabled, any planned overlay order still in flight is dropped at
+  execution, and the buy block lifts.
+- **Persisted state.** `TradingState.regime_overlay` stays on disk and is
+  inert while the overlay is disabled. If the overlay is enabled again, the
+  recorded exit sleeves are used for re-entry. To start clean, delete the
+  `regime_overlay` key from the state file while Gail is stopped.
+- **Trades already placed.** These are ordinary spot fills in the trade
+  history. Rolling back does not undo them, and the next decisions see the
+  resulting USDT balance.
+- **Code rollback.** Older builds ignore the `regime_overlay` keys in the
+  configuration and the state file.
+
+## First live cycle on 1 Dec 2026
+
+This was computed from the public Bitget daily bars (latest completed close
+2026-12-01 16:00 UTC) and the read-only portfolio at 22:28 UTC, with the
+default configuration (`close_above_sma`, 50, daily, `exit_order_max_usd` 60,
+minimum order $1).
+
+All eight holdings worth at least $1 were `off`. Binance agreed for each one;
+PUFFER is not listed there. BTC, held only as dust, was `off` as well.
+
+| Asset | Holding | Close | 50-day SMA | First exit order |
+|---|---|---|---|---|
+| SOL | $57.32 | 73.45 | 87.94 | $57.32 (about $56.74 after the 99 % sell cap) |
+| SUI | $37.99 | 0.6808 | 0.8375 | $37.99 |
+| XRP | $35.61 | 0.9568 | 1.1404 | $35.61 |
+| ETH | $19.38 | 1,699.49 | 2,093.34 | $19.38 |
+| ADA | $18.42 | 0.1512 | 0.1823 | $18.42 |
+| BNB | $15.30 | 563.08 | 660.47 | about $11.8 on Bitget, then about $3.3 on Binance in the next review |
+| PUFFER | $10.52 | 0.01867 | 0.02672 | $10.52 |
+| DOGE | $1.12 | 0.05929 | 0.06937 | $1.12 |
+
+In total, about $195.6 of coins would be sold to USDT, almost all of it in one
+review, at about $0.3 per side in modelled costs. With
+`exit_order_max_usd: 25` instead, the sales would be staged as follows:
+
+- SOL: $25, $25, then the rest;
+- SUI: $25, then the rest;
+- XRP: $25, then the rest;
+- every other holding: one order.
+
+In paper mode, all of this is logged as paper intents only.

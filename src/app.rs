@@ -1169,6 +1169,18 @@ async fn prometheus_metrics(State(service): State<GailService>, headers: HeaderM
     }
     let mut rendered = api_issues::prometheus_metrics().await;
     rendered.push_str(&service.provider_prometheus_metrics().await);
+    if let Some(bridge) = service.trading_bridge() {
+        // Bounded wait: a scrape must never queue behind a long trading-state
+        // holder. A contended scrape omits the overlay series once.
+        if let Ok(state) =
+            tokio::time::timeout(std::time::Duration::from_millis(250), bridge.state.0.lock()).await
+        {
+            rendered.push_str(&crate::trading::regime_overlay::prometheus_metrics(
+                &state,
+                &bridge.config,
+            ));
+        }
+    }
     ([(CONTENT_TYPE, "text/plain; version=0.0.4")], rendered).into_response()
 }
 
@@ -1235,6 +1247,8 @@ pub(crate) async fn trading_status(
             let mut response = json!(snapshot);
             response["decision_policy"] =
                 crate::trading::decision::DecisionEngine::policy_status(&state, &bridge.config);
+            response["regime_overlay"] =
+                crate::trading::regime_overlay::status_json(&state, &bridge.config);
             Json(response).into_response()
         }
     }

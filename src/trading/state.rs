@@ -20,6 +20,7 @@ use super::qualification::PaperQualificationState;
 use super::quant::QuantMigrationState;
 use super::quantitative::backtest::NativeBacktestReport;
 use super::quantitative::calibration::MultiHorizonCalibrationState;
+use super::quantitative::regime::{OverlayActionKind, RegimeOverlayState};
 use super::quantitative::sleeves::{AlphaSleevesState, LlmRiskOverlayState};
 use super::quantitative::telemetry::ExecutionTelemetryState;
 use crate::{adaptive_schema, adaptive_schema::AdaptiveApiSchema, api_issues};
@@ -131,6 +132,10 @@ pub struct ExecutedTrade {
     /// ownership; imported records are explicitly marked as OctoBot history.
     #[serde(default)]
     pub source: TradeRecordSource,
+    /// Set when the order was a regime-overlay exit or re-entry rather than a
+    /// per-trade signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regime_overlay: Option<OverlayActionKind>,
 }
 
 fn trade_identity(trade: &ExecutedTrade) -> String {
@@ -391,6 +396,10 @@ pub struct TradingState {
     /// Last reliable LLM risk view. Its expiry is checked before every use.
     #[serde(default)]
     pub llm_risk_overlay: LlmRiskOverlayState,
+    /// Per-asset trend signals, switch history and recorded pre-exit sleeve
+    /// sizes of the book-level regime overlay.
+    #[serde(default)]
+    pub regime_overlay: RegimeOverlayState,
     /// Unacknowledged fail-safe restore (see [`StateRestoreFailure`]).
     /// Cleared when an operator resumes trading.
     #[serde(default)]
@@ -462,6 +471,7 @@ impl TradingState {
             paper_qualification: PaperQualificationState::default(),
             alpha_sleeves: AlphaSleevesState::default(),
             llm_risk_overlay: LlmRiskOverlayState::default(),
+            regime_overlay: RegimeOverlayState::default(),
             state_restore_failure: None,
             unmoved_unreadable_state: None,
         }
@@ -901,6 +911,7 @@ impl SharedTradingState {
         state.paper_qualification = restored.paper_qualification;
         state.alpha_sleeves = restored.alpha_sleeves;
         state.llm_risk_overlay = restored.llm_risk_overlay;
+        state.regime_overlay = restored.regime_overlay;
         // An earlier fail-safe start stays visible until an operator resumes.
         state.state_restore_failure = restored.state_restore_failure;
         state.log_info("startup", "Restored trading state from disk");

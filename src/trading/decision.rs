@@ -11,6 +11,7 @@ use super::economics::{TradeEconomics, estimate_trade_economics};
 use super::fuzzy::FuzzyDecision;
 use super::octobot::MarketSnapshot;
 use super::outcomes::OutcomeLedger;
+use super::quantitative::regime::OverlayActionKind;
 use super::state::{TradeAction, TradingState};
 
 fn now_ts() -> f64 {
@@ -72,6 +73,32 @@ pub struct TradeDecision {
     /// Cross-sectional risk budget applied to the configured micro-trade cap.
     #[serde(default)]
     pub portfolio_target_weight: Option<f64>,
+    /// Present when the book-level regime overlay produced this decision
+    /// (an exit of an `off` holding or a re-entry). Such decisions carry no
+    /// per-trade edge; see `execute_if_warranted` for the gates they skip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regime_overlay: Option<RegimeOverlayIntent>,
+}
+
+/// Why the regime overlay produced a decision, carried into execution, logs
+/// and the trade ledger.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RegimeOverlayIntent {
+    pub kind: OverlayActionKind,
+    /// Overlay mode when the order was planned (`paper` or `live`).
+    pub mode: String,
+    /// e.g. `close_above_sma(50, daily)`.
+    pub rule: String,
+    pub asset: String,
+    /// Staged order number within this exit or re-entry.
+    pub stage: u32,
+    /// Holding value still to exit, or amount still to restore.
+    pub remaining_usd: f64,
+    /// Close time of the daily bar the signal was computed on.
+    pub signal_as_of: Option<f64>,
+    pub close: Option<f64>,
+    pub sma: Option<f64>,
+    pub trailing_return: Option<f64>,
 }
 
 impl TradeDecision {
@@ -103,6 +130,7 @@ impl TradeDecision {
             market_regime: "unknown".to_string(),
             holding_horizon_seconds: None,
             portfolio_target_weight: None,
+            regime_overlay: None,
         }
     }
 }
@@ -448,6 +476,7 @@ impl DecisionEngine {
             market_regime,
             holding_horizon_seconds,
             portfolio_target_weight,
+            regime_overlay: None,
         }
     }
 
@@ -494,6 +523,7 @@ impl DecisionEngine {
             market_regime: "operator_override".to_string(),
             holding_horizon_seconds: None,
             portfolio_target_weight: None,
+            regime_overlay: None,
         }
     }
 }

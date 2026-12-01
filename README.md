@@ -703,7 +703,11 @@ trading:
 The quantitative settings above are conservative operational defaults, not a
 claim of positive returns. See [Quantitative trading architecture](docs/quantitative-trading.md)
 for the data flow, validation gates, sleeve mathematics, rollout sequence and
-ROI measurement guidance.
+ROI measurement guidance. The book-level trend overlay
+(`trading.quantitative.regime_overlay`, off by default) holds a coin only while
+its daily close is above its own 50-day SMA and otherwise moves it to USDT; see
+[Trading regime overlay](docs/trading-regime-overlay.md) for the evidence, risks,
+enablement and rollback.
 
 For the credential rotation, immutable-image, trainer recovery, AARNN decoder,
 and mandatory paper-to-live sequence, see
