@@ -887,12 +887,21 @@ async fn openai_audio_transcriptions(
         ));
     };
 
+    let profile_credentials = profile_credentials_follow(base_url.as_deref(), profile.as_ref());
     match service
         .transcribe(
             provider,
             model.or_else(|| profile.as_ref().and_then(|item| item.model.clone())),
-            api_key.or_else(|| profile.as_ref().and_then(|item| item.api_key.clone())),
-            access_token.or_else(|| profile.as_ref().and_then(|item| item.access_token.clone())),
+            api_key.or_else(|| {
+                profile_credentials
+                    .then(|| profile.as_ref().and_then(|item| item.api_key.clone()))
+                    .flatten()
+            }),
+            access_token.or_else(|| {
+                profile_credentials
+                    .then(|| profile.as_ref().and_then(|item| item.access_token.clone()))
+                    .flatten()
+            }),
             base_url.or_else(|| profile.as_ref().and_then(|item| item.base_url.clone())),
             input,
         )
@@ -1935,12 +1944,20 @@ fn build_direct_provider_request(
     source: Option<String>,
     request_profile: Option<String>,
 ) -> ProviderCompletionRequest {
+    let profile_credentials = profile_credentials_follow(base_url.as_deref(), profile.as_ref());
     ProviderCompletionRequest {
         provider,
         model: model.or_else(|| profile.as_ref().and_then(|item| item.model.clone())),
-        api_key: api_key.or_else(|| profile.as_ref().and_then(|item| item.api_key.clone())),
-        access_token: access_token
-            .or_else(|| profile.as_ref().and_then(|item| item.access_token.clone())),
+        api_key: api_key.or_else(|| {
+            profile_credentials
+                .then(|| profile.as_ref().and_then(|item| item.api_key.clone()))
+                .flatten()
+        }),
+        access_token: access_token.or_else(|| {
+            profile_credentials
+                .then(|| profile.as_ref().and_then(|item| item.access_token.clone()))
+                .flatten()
+        }),
         base_url: base_url.or_else(|| profile.as_ref().and_then(|item| item.base_url.clone())),
         messages,
         system,
@@ -1956,6 +1973,28 @@ fn build_direct_provider_request(
         source,
         request_profile,
     }
+}
+
+/// Whether a resolved profile's own credentials may be attached to a
+/// request (GAIL-G01).
+///
+/// They may when the caller named no endpoint, or named exactly that
+/// profile's endpoint. When the caller named a different endpoint, it gets
+/// only the caller's own credentials. Gail separately admits or refuses the
+/// endpoint itself (see `crate::request_endpoints`).
+fn profile_credentials_follow(
+    caller_base_url: Option<&str>,
+    profile: Option<&ProviderProfile>,
+) -> bool {
+    let Some(requested) = caller_base_url
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return true;
+    };
+    profile
+        .and_then(|item| item.base_url.as_deref())
+        .is_some_and(|configured| crate::request_endpoints::same_endpoint(requested, configured))
 }
 
 fn explicit_request_has_provider_override(
@@ -2042,6 +2081,8 @@ fn build_completion_request(
             // override.  Leave it to the configured endpoint pool so an
             // explicit model request cannot probe whichever profile happens
             // to be returned first (for example an inactive trained replica).
+            let profile_credentials =
+                profile_credentials_follow(base_url.as_deref(), profile.as_ref());
             CompletionRequest {
                 request_id: None,
                 workflow,
@@ -2049,10 +2090,16 @@ fn build_completion_request(
                 preferred_provider: Some(provider),
                 preferred_model: model
                     .or_else(|| profile.as_ref().and_then(|item| item.model.clone())),
-                preferred_api_key: api_key
-                    .or_else(|| profile.as_ref().and_then(|item| item.api_key.clone())),
-                preferred_access_token: access_token
-                    .or_else(|| profile.as_ref().and_then(|item| item.access_token.clone())),
+                preferred_api_key: api_key.or_else(|| {
+                    profile_credentials
+                        .then(|| profile.as_ref().and_then(|item| item.api_key.clone()))
+                        .flatten()
+                }),
+                preferred_access_token: access_token.or_else(|| {
+                    profile_credentials
+                        .then(|| profile.as_ref().and_then(|item| item.access_token.clone()))
+                        .flatten()
+                }),
                 fallback_provider: None,
                 fallback_model: None,
                 fallback_api_key: None,
@@ -4483,6 +4530,15 @@ mod tests {
         GailService::new(config).await.expect("service")
     }
 
+    /// Default config whose `security.allowed_request_endpoints` admits the
+    /// given mock servers, for tests that name a provider `base_url` in the
+    /// request (GAIL-G01).
+    fn config_allowing_request_endpoints(endpoints: &[String]) -> GailConfig {
+        let mut config = GailConfig::default();
+        config.security.allowed_request_endpoints = endpoints.to_vec();
+        config
+    }
+
     async fn read_json(response: Response) -> Value {
         let status = response.status();
         assert!(status.is_success(), "unexpected status: {status}");
@@ -5173,7 +5229,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -5692,7 +5750,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -5749,7 +5809,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -5831,7 +5893,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -5900,7 +5964,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -5990,7 +6056,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -6061,7 +6129,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -6119,7 +6189,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -6205,7 +6277,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let team_name = format!("SaturationFallbackTeam{}", uuid::Uuid::new_v4().simple());
         let manager_prompt = format!(
             "Analyze the following team structure and create an execution plan:\n\
@@ -6330,7 +6404,13 @@ mod tests {
             .mount(&saturated_server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[
+                success_server.uri(),
+                saturated_server.uri(),
+            ]))
+            .await,
+        );
         let team_name = format!("ExecutionPlanCacheTeam{}", uuid::Uuid::new_v4().simple());
         let manager_prompt = format!(
             "Analyze the following team structure and create an execution plan:\n\
@@ -6448,7 +6528,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -6521,7 +6603,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -6593,7 +6677,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -6654,7 +6740,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -6715,7 +6803,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -6776,7 +6866,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -7579,7 +7671,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -7627,7 +7721,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -7717,7 +7813,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let team_name = format!("ResponsesFallbackTeam{}", uuid::Uuid::new_v4().simple());
         let manager_prompt = format!(
             "Analyze the following team structure and create an execution plan:\n\
@@ -7843,7 +7941,13 @@ mod tests {
             .mount(&saturated_server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[
+                success_server.uri(),
+                saturated_server.uri(),
+            ]))
+            .await,
+        );
         let team_name = format!("ExecutionPlanCacheTeam{}", uuid::Uuid::new_v4().simple());
         let manager_prompt = format!(
             "Analyze the following team structure and create an execution plan:\n\
@@ -7963,7 +8067,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -8021,7 +8127,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let app = build_router(test_service_with_config(GailConfig::default()).await);
+        let app = build_router(
+            test_service_with_config(config_allowing_request_endpoints(&[server.uri()])).await,
+        );
         let response = app
             .oneshot(
                 Request::builder()

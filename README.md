@@ -214,7 +214,7 @@ For Hugging Face downloads, save the access token as the `huggingface` provider 
 - Gail keeps an Ollama local fallback candidate available when configured provider lists omit it, using `GAIL_OLLAMA_BASE_URL`/`GAIL_OLLAMA_MODEL` or the Continuum Ollama defaults. Ollama health checks use `/api/tags` by default to avoid false negatives on slower local models; enable `GAIL_OLLAMA_HEALTH_GENERATE_PROBE=true` when you need bounded generation probes in health checks.
 - Ollama endpoint selection is adaptive. Gail tries the request/profile endpoint first, derives an HTTPS variant for public HTTP endpoints, and then tries `GAIL_OLLAMA_FALLBACK_BASE_URLS` plus the cluster-local Ollama service when the configured endpoint is not local. These attempts share one request budget instead of multiplying the timeout by the number of endpoints.
 - When a request includes an explicit Ollama `base_url` (such as a provider profile bound to one integration pod), Gail keeps fallback scoped to that endpoint by default and does not fan out across other Ollama integration endpoints unless `GAIL_OLLAMA_ALLOW_CROSS_ENDPOINT_FALLBACK=true` is set.
-- Local Ollama generation is tuned for higher-latency local inference by default: endpoint-scoped `GAIL_OLLAMA_MAX_CONCURRENT_REQUESTS` defaults to `1`, `GAIL_OLLAMA_QUEUE_TIMEOUT_SECONDS` defaults to `20`, `GAIL_OLLAMA_SATURATION_BACKOFF_SECONDS` defaults to `20`, `GAIL_OLLAMA_TIMEOUT_SECONDS` defaults to `90`, `GAIL_OLLAMA_MAX_RETRIES` defaults to `0`, and `GAIL_OLLAMA_MAX_PREDICT` defaults to `512`. Queue-saturation signals place the affected endpoint into cooldown (and the whole Ollama family only when `GAIL_OLLAMA_FAMILY_SATURATION_BACKOFF=true`), while unrelated Ollama hosts continue in parallel. Runner exits receive one bounded respawn retry without extending the original request deadline.
+- Local Ollama generation is tuned for higher-latency local inference by default: host-scoped `GAIL_OLLAMA_MAX_CONCURRENT_REQUESTS` (one limiter per `scheme://host:port`, capped at 256 hosts) defaults to `1`, `GAIL_OLLAMA_QUEUE_TIMEOUT_SECONDS` defaults to `20`, `GAIL_OLLAMA_SATURATION_BACKOFF_SECONDS` defaults to `20`, `GAIL_OLLAMA_TIMEOUT_SECONDS` defaults to `90`, `GAIL_OLLAMA_MAX_RETRIES` defaults to `0`, and `GAIL_OLLAMA_MAX_PREDICT` defaults to `512`. Queue-saturation signals place the affected endpoint into cooldown (and the whole Ollama family only when `GAIL_OLLAMA_FAMILY_SATURATION_BACKOFF=true`), while unrelated Ollama hosts continue in parallel. Runner exits receive one bounded respawn retry without extending the original request deadline.
 - Ollama model resolution now excludes embedding/rerank models for `/api/generate` requests, so Gail will not route generation traffic to models such as `nomic-embed-text`.
 - Ollama responses now emit local usage telemetry (`queue_wait_ms`, `inference_ms`, token estimates) inside response metadata. Gail feeds these metrics into candidate routing weights so queue-bound or slow local paths are down-ranked automatically.
 - `gail-auto` dispatches providers in ranked waves. If a candidate reports quota, rate-limit, upstream HTTP 429, or transient upstream failures such as 502/503/504, Gail marks that provider family throttled for the request, records health and an API issue mitigation, and tries the next suitable provider family instead of surfacing the first failure.
@@ -244,8 +244,31 @@ For Hugging Face downloads, save the access token as the `huggingface` provider 
 - `storage.llm_ledger_path`: local JSONL ledger path for recorded LLM interactions.
 - `storage.trainer_output_path`: root directory for trainer datasets/snapshots/pipeline reports.
 - `security.allow_unauthenticated_metrics`: allows Prometheus to scrape `/metrics` without sharing a bearer token. Keep it enabled only on trusted network paths.
+- `security.allowed_request_endpoints` (default `[]`): extra provider endpoints that API callers may name in a request `base_url`. See [Request `base_url` policy](#request-base_url-policy).
 - `orchestration.health_ttl_seconds`: cached provider-health TTL. Runtime quota health remains in backoff until this TTL expires, so later requests skip rate-limited candidates before probing them again.
 - `storage.ollama_model_store_path`: cached Ollama model inventory summary.
+
+## Request `base_url` policy
+
+`/v1/llm/complete`, `/v1/llm/direct-complete`, `/v1/chat/completions`, `/v1/responses`, `/v1/llm/transcribe` and `/v1/audio/transcriptions` accept an optional `base_url` that names the provider endpoint for that request. Gail holds provider credentials: profile `api_key` values and the `OPENAI_API_KEY`/`NVIDIA_API_KEY` environment fallbacks. It therefore admits a request `base_url` only when the URL is one of these:
+
+- exactly a configured provider endpoint: a `providers[].base_url`, the Ollama local fallback endpoint, or a provider's built-in default (`https://api.openai.com/v1`, `https://integrate.api.nvidia.com/v1`);
+- below an entry of `security.allowed_request_endpoints`. Scheme, host and port must be equal, and the path must equal the entry path or sit below it on a `/` boundary. For example, `https://llm.example.com/v1` admits `https://llm.example.com/v1/team-a`, but not `https://llm.example.com/v10` or `https://llm.example.com:8443/v1`.
+
+Any other `base_url` gets HTTP 400 before Gail makes an outbound request. This includes URLs with user credentials (`user:pass@`), schemes other than `http`/`https`, and paths with percent-encoded `/`, `\` or `.`. Before use, Gail strips query strings, fragments and trailing slashes from admitted URLs. A scheme-less `host:port` means `http://host:port`.
+
+Credentials follow configuration, not the request:
+
+- An endpoint configured for the request's provider type keeps that profile's key, or the provider's environment key when the profile has none.
+- An allow-listed endpoint receives only the `api_key`/`access_token` the caller sent, or no `Authorization` header at all. Gail never attaches its own provider keys to it, including to an endpoint configured for a different provider type.
+
+Make allow-list entries as specific as possible. Each distinct URL under an entry is a separate routing candidate for metrics and health. The list is empty by default, so callers can then name only configured provider endpoints. Requests that omit `base_url` are unaffected.
+
+```yaml
+security:
+  allowed_request_endpoints:
+    - "https://llm.example.com/v1"
+```
 
 ## Distributed CPU training with Slurm
 

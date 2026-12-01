@@ -24,6 +24,11 @@ use super::{
 
 const DEFAULT_GENERATION_BUDGET_TOKENS: u32 = 16_384;
 
+/// Endpoint the `openai` adapter uses when a profile names none.
+pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+/// Endpoint the `nvidia` adapter uses when a profile names none.
+pub const NVIDIA_DEFAULT_BASE_URL: &str = "https://integrate.api.nvidia.com/v1";
+
 #[derive(Clone)]
 pub struct OpenAIProvider {
     client: Client,
@@ -45,7 +50,7 @@ impl OpenAIProvider {
             "openai",
             "OPENAI_API_KEY",
             "OPENAI_DEFAULT_MODEL",
-            "https://api.openai.com/v1",
+            OPENAI_DEFAULT_BASE_URL,
             "gpt-5.3-codex",
             true,
             true,
@@ -60,7 +65,7 @@ impl OpenAIProvider {
             "nvidia",
             "NVIDIA_API_KEY",
             "NVIDIA_DEFAULT_MODEL",
-            "https://integrate.api.nvidia.com/v1",
+            NVIDIA_DEFAULT_BASE_URL,
             "moonshotai/kimi-k2-instruct-0905",
             false,
             false,
@@ -80,11 +85,7 @@ impl OpenAIProvider {
         supports_transcriptions: bool,
         supports_prompt_cache: bool,
     ) -> Result<Self> {
-        let api_key = profile
-            .api_key
-            .clone()
-            .or_else(|| env::var(api_key_env).ok())
-            .ok_or_else(|| GailError::bad_request(format!("{api_key_env} not configured")))?;
+        let api_key = resolve_api_key(profile, api_key_env, |name| env::var(name).ok())?;
         let default_model =
             env::var(default_model_env).unwrap_or_else(|_| default_model_fallback.to_string());
         let model = profile
@@ -561,10 +562,11 @@ impl OpenAIProvider {
             );
         let started = Instant::now();
         let url = endpoint(&self.base_url, "audio/transcriptions");
-        let response = match self
-            .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
+        let mut upload = self.client.post(&url);
+        if !self.api_key.trim().is_empty() {
+            upload = upload.header("Authorization", format!("Bearer {}", self.api_key));
+        }
+        let response = match upload
             .multipart(form)
             .timeout(Duration::from_secs(
                 input.timeout_seconds.unwrap_or(60).max(1),
@@ -780,6 +782,29 @@ impl OpenAIProvider {
     fn resolve_base_url(&self, request_base_url: Option<&str>) -> String {
         normalize_base_url(request_base_url.unwrap_or(self.base_url.as_str()))
     }
+}
+
+/// Choose the bearer credential for an adapter built from `profile`.
+///
+/// A profile key always wins. Otherwise the provider's environment key
+/// (`OPENAI_API_KEY`, `NVIDIA_API_KEY`) is the fallback, but only for an
+/// endpoint the operator configured. When `profile.caller_endpoint` is set,
+/// the endpoint came from an API caller (GAIL-G01). The adapter then has no
+/// server credential, and requests carry only what the caller supplied, or
+/// no `Authorization` header at all.
+fn resolve_api_key(
+    profile: &ProviderProfile,
+    api_key_env: &str,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String> {
+    if let Some(api_key) = profile.api_key.clone() {
+        return Ok(api_key);
+    }
+    if profile.caller_endpoint {
+        return Ok(String::new());
+    }
+    env_lookup(api_key_env)
+        .ok_or_else(|| GailError::bad_request(format!("{api_key_env} not configured")))
 }
 
 fn openai_model_supports_reasoning_effort(model: &str) -> bool {
@@ -1232,5 +1257,38 @@ mod tests {
         let response = json!({"choices": [{"text": "OK"}]});
 
         assert_eq!(extract_openai_response_text(&response), "OK");
+    }
+
+    #[test]
+    fn environment_key_never_backs_a_caller_endpoint() {
+        let env = |name: &str| (name == "OPENAI_API_KEY").then(|| "server-env-key".to_string());
+        let configured = ProviderProfile {
+            provider_type: "openai".to_string(),
+            ..ProviderProfile::default()
+        };
+        assert_eq!(
+            resolve_api_key(&configured, "OPENAI_API_KEY", env).unwrap(),
+            "server-env-key"
+        );
+        let caller = ProviderProfile {
+            caller_endpoint: true,
+            ..configured.clone()
+        };
+        assert_eq!(resolve_api_key(&caller, "OPENAI_API_KEY", env).unwrap(), "");
+        let caller_with_key = ProviderProfile {
+            api_key: Some("caller-key".to_string()),
+            ..caller
+        };
+        assert_eq!(
+            resolve_api_key(&caller_with_key, "OPENAI_API_KEY", env).unwrap(),
+            "caller-key"
+        );
+        assert!(resolve_api_key(&configured, "NVIDIA_API_KEY", env).is_err());
+        assert!(auth_headers("").get(http::header::AUTHORIZATION).is_none());
+        assert!(
+            auth_headers("  ")
+                .get(http::header::AUTHORIZATION)
+                .is_none()
+        );
     }
 }
