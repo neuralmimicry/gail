@@ -293,13 +293,22 @@ trading:
   min_trade_interval_seconds: 120
   target_exchanges: []
   target_currencies: []
-  # Discovery uses a rolling scan: OctoBot rotates through all stable-quote
-  # exchange-listed symbols, including symbols not currently in the portfolio.
+  # Discovery ranks OctoBot's listed stable-quote pairs by venue quote volume
+  # and scores the most liquid ones Gail does not hold. Without venue tickers
+  # it falls back to OctoBot's rolling scan of the exchange-listed universe.
   token_discovery_enabled: true
   token_discovery_interval_seconds: 1800
   token_discovery_snapshot_limit: 20
   token_discovery_candidate_pool_size: 20
   token_discovery_min_composite_score: 0.55
+  # Public, unauthenticated venue 24h tickers: fill missing 24h statistics and
+  # rank discovery. Never used for prices, spreads or order routing.
+  venue_tickers_enabled: true
+  venue_ticker_endpoints:
+    binance: "https://api.binance.com"
+    bitget: "https://api.bitget.com"
+  venue_ticker_refresh_seconds: 300
+  venue_ticker_timeout_seconds: 10
   portfolio_pruning_enabled: true
   portfolio_pruning_interval_seconds: 1800
   portfolio_pruning_min_holding_usd: 0

@@ -471,7 +471,7 @@ fn has_real_24h_stats(snapshot: &MarketSnapshot) -> bool {
     snapshot
         .price_change_pct_24h
         .is_some_and(|value| value.is_finite())
-        && snapshot.volume_24h.is_some_and(|value| value.is_finite())
+        && snapshot.quote_volume_24h().is_some()
 }
 
 /// USD value of one balance, taking a stablecoin at face value when OctoBot
@@ -549,8 +549,9 @@ fn rank_advisory_candidates_with_history(
                 })
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0);
+            // Quote (USD) volume: base units ranked SHIB above BTC.
             let liquidity =
-                ((snapshot.volume_24h.unwrap_or(0.0) + 1.0).ln() / 20.0).clamp(0.0, 1.0);
+                ((snapshot.quote_volume_24h().unwrap_or(0.0) + 1.0).ln() / 20.0).clamp(0.0, 1.0);
             (movement * 0.40 + history * 0.35 + liquidity * 0.25).clamp(0.0, 1.0)
         };
         evidence_tier(left)
@@ -1069,15 +1070,17 @@ fn build_advisory_prompt(
                         )
                     })
                     .unwrap_or_default();
+                // Volume is in the quote currency so rows are comparable; base
+                // units told advisors SHIB traded 17 million times more than BTC.
                 format!(
-                    "  rank={}: {}/{}: price={:.4}, 24h_chg={}{}, vol24h={}{}",
+                    "  rank={}: {}/{}: price={:.4}, 24h_chg={}{}, quote_vol24h={}{}",
                     index + 1,
                     s.exchange,
                     s.symbol,
                     s.price,
                     prompt_stat(change, "%"),
                     trend,
-                    prompt_stat(s.volume_24h, ""),
+                    prompt_stat(s.quote_volume_24h(), ""),
                     historical,
                 )
             })
@@ -1404,9 +1407,20 @@ fn has_complete_advisory_fields(object: &serde_json::Map<String, Value>) -> bool
         "suggested_amount_usd",
         "risk_score",
         "risk_flags",
-        "target_symbol",
     ];
+    // The prompt's schema allows `"target_symbol": null` only for a hold, and
+    // a hold executes nothing, so an omitted key on a literal "hold" means the
+    // same null. On 1 Dec gail-inhouse:latest omitted it on 237 of 310 holds
+    // (qwen3.5:9b on 41 of 545). Each such complete reply was counted as an
+    // advisor failure, which halved round coverage and raised the adaptive
+    // confidence threshold from 0.70 to 0.75. An actionable advisory must
+    // still name its target key explicitly.
+    let is_literal_hold = object
+        .get("action")
+        .and_then(Value::as_str)
+        .is_some_and(|action| action.trim().eq_ignore_ascii_case("hold"));
     required.iter().all(|key| object.contains_key(*key))
+        && (object.contains_key("target_symbol") || is_literal_hold)
         && object
             .get("action")
             .and_then(Value::as_str)
@@ -1829,6 +1843,50 @@ mod tests {
         assert!(parsed.risk_flags.contains(&"incomplete_json".to_string()));
     }
 
+    /// Regression for the 1 Dec adviser failures: a reply copied from
+    /// gail-inhouse:latest, complete except for the nullable target key.
+    #[test]
+    fn parse_advisory_response_accepts_a_hold_that_omits_its_null_target() {
+        let parsed = parse_advisory_response(
+            r#"{
+  "action": "hold",
+  "confidence": 0.90,
+  "reasoning": "The portfolio is well-diversified and current market signals are mixed.",
+  "suggested_amount_usd": null,
+  "risk_score": 0.45,
+  "risk_flags": ["mixed_signals", "low_liquidity_assets"]
+}"#,
+        );
+        assert!(
+            parsed.parsed_ok,
+            "a complete hold is a responder, not a failure"
+        );
+        assert_eq!(parsed.action, "hold");
+        assert_eq!(parsed.target_symbol, None);
+        assert!((parsed.confidence - 0.90).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_advisory_response_still_requires_an_actionable_target_key() {
+        for action in ["buy", "strong_sell", "neutral"] {
+            let parsed = parse_advisory_response(&format!(
+                r#"{{"action":"{action}","confidence":0.8,"reasoning":"breakout","suggested_amount_usd":5.0,"risk_score":0.2,"risk_flags":[]}}"#
+            ));
+            assert!(
+                !parsed.parsed_ok,
+                "{action} without a target_symbol key is incomplete"
+            );
+            assert!(parsed.risk_flags.contains(&"incomplete_json".to_string()));
+        }
+        let explicit_null = parse_advisory_response(
+            r#"{"action":"buy","confidence":0.8,"reasoning":"breakout","suggested_amount_usd":5.0,"risk_score":0.2,"risk_flags":[],"target_symbol":null}"#,
+        );
+        assert!(
+            explicit_null.parsed_ok,
+            "an explicit null keeps its meaning"
+        );
+    }
+
     #[test]
     fn aggregate_consensus_penalizes_disagreement_and_failures() {
         let clean = aggregate_consensus(
@@ -1915,16 +1973,29 @@ mod tests {
             &ResearchContext::empty("crypto"),
             &OctobotPortfolio::default(),
         );
+        // 1,234.5 base units at a price of 10 is 12,345 in the quote currency.
         assert!(prompt.contains(
-            "binance/BTC/USDT: price=10.0000, 24h_chg=-0.55% ↓, vol24h=1234.50, \
+            "binance/BTC/USDT: price=10.0000, 24h_chg=-0.55% ↓, quote_vol24h=12345.00, \
              hist[m_short=-0.12% m_mid=n/a m_long=n/a vol=0.40% dd=n/a v_reg=n/a]"
         ));
-        assert!(prompt.contains("bitget/XRP/USDT: price=10.0000, 24h_chg=n/a, vol24h=n/a\n"));
+        assert!(prompt.contains("bitget/XRP/USDT: price=10.0000, 24h_chg=n/a, quote_vol24h=n/a\n"));
         assert!(
             !prompt.contains("0.00%"),
             "missing values must not read as zero"
         );
         assert!(!prompt.contains("vol24h=0.00"));
+    }
+
+    /// Regression for the 1 Dec quorum: base units put SHIB's 85 billion
+    /// "volume" ahead of BTC's 4,868 in the bounded advisory prompt.
+    #[test]
+    fn advisory_ranking_compares_liquidity_in_quote_currency() {
+        let mut btc = market("bitget", "BTC/USDT", Some(2.0), Some(4_868.0));
+        btc.price = 60_280.0;
+        let mut shib = market("bitget", "SHIB/USDT", Some(2.0), Some(85_500_000_000.0));
+        shib.price = 0.000_003_7;
+        let ranked = rank_advisory_candidates(&[shib, btc], 1);
+        assert_eq!(ranked[0].symbol, "BTC/USDT", "$293M outranks $316k");
     }
 
     #[test]

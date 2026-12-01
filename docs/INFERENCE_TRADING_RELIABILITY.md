@@ -134,6 +134,13 @@ availability, direction, portfolio holdings and the effective trade floor.
 Unresolvable high-confidence targets are converted to `hold` rather than being
 executed against a fallback symbol with an unrelated rationale.
 
+This is why every evaluation cycle logs `Evaluated 1 markets`. The advisers see
+up to `trading.advisory_candidate_limit` ranked rows from the cycle's market
+sample, and the cycle resolves the single target their consensus supports. The
+count is the number of resolved targets, not the number of markets considered.
+Breadth comes from the advisory rows, the rolling market sample and the
+independent discovery and pruning reviews.
+
 Discovery and pruning remain symbol-specific. Their independent Refiner and LLM
 calls use `buffer_unordered` with
 `trading.max_parallel_symbol_evaluations`, providing bounded parallelism without
@@ -236,6 +243,10 @@ and a matching in-progress count.
 | `orchestration.workload_pool_wait_timeout_ms` | `30000` | Global workload-pool wait. |
 | `orchestration.candidate_queue_wait_timeout_ms` | `30000` | Provider/host reservation wait. |
 | `trading.max_parallel_symbol_evaluations` | `2` | Bounded discovery/pruning parallelism. |
+| `trading.venue_tickers_enabled` | `true` | Read public venue bulk 24h tickers for missing statistics and discovery ranking. |
+| `trading.venue_ticker_endpoints` | binance, bitget | Exchange name to public market-data API base URL. |
+| `trading.venue_ticker_refresh_seconds` | `300` | Reuse a venue ticker list this long (clamped 10-300). |
+| `trading.venue_ticker_timeout_seconds` | `10` | HTTP timeout for one bulk ticker request. |
 | `trading.min_trade_interval_seconds` | `120` | Recent equivalent-fill cooldown. |
 
 Environment overrides are available as

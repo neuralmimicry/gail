@@ -1181,11 +1181,7 @@ pub(crate) fn evaluate_universe_for_parameters(
                 .unwrap_or_else(|| range_risk(snapshot) * 8.0)
                 .abs()
                 .max(0.01);
-            let quote_volume_usd = snapshot
-                .microstructure
-                .quote_volume_24h
-                .or_else(|| snapshot.volume_24h.map(|volume| volume * snapshot.price))
-                .filter(|value| value.is_finite() && *value >= 0.0);
+            let quote_volume_usd = snapshot.quote_volume_24h();
             let microstructure_signal = snapshot
                 .microstructure
                 .order_flow_imbalance

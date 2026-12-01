@@ -35,6 +35,93 @@ reach back a full day reports no 24h statistics rather than a partial window.
 Schema 3 rows are retained for audit and excluded in the same way as legacy
 rows, and the change requests a fresh history bootstrap.
 
+## Market coverage and comparable statistics
+
+The 1 December 2026 discovery and pruning scorecards showed five input defects.
+None of the fixes below changes a threshold, gate, horizon, cost assumption,
+risk limit or the live/paper setting.
+
+**Venue 24h statistics.** OctoBot's `/api/market/ticker` returns a mark price
+only, and its dashboard graph has 24h statistics only for the pairs it watches.
+Every other scored market had a null 24h change and volume, so its opportunity
+score collapsed to 0.003-0.09. Gail now reads each venue's public bulk ticker
+once per `trading.venue_ticker_refresh_seconds`, default 300 (Binance
+`/api/v3/ticker/24hr?type=MINI`, about 1 MB, and Bitget
+`/api/v2/spot/market/tickers`, about 1.2 MB; unauthenticated, read-only). The tickers fill only the 24h change, base and quote volume, high
+and low that a snapshot is missing, in the evaluation cycle, discovery and
+pruning. OctoBot's values are kept where present. A ticker older than 600 s, or
+whose last price is more than 5 % from OctoBot's mark price (another market or
+an old price), is rejected. Missing venue fields stay `null`. Bid, ask and
+depth are never copied, because they drive the execution cost model.
+`trading.venue_tickers_enabled: false` turns the source off; statistics then
+stay missing as before. The decision, discovery and pruning logs carry a
+`venue_statistics` summary (`filled`, `not_listed`, `stale`, `price_mismatch`,
+`venue_unavailable`, `unsupported_venue`).
+
+**Quote-currency volume.** `volume_24h` is base-asset volume: about 4,868 for
+BTC and 85.5 billion for SHIB on 1 December. Every place that ranks, scores or
+compares liquidity now uses `MarketSnapshot::quote_volume_24h()`: the venue's
+or candles' exact quote volume, else base volume at the current price. That
+covers market and composite scores, the market-evidence liquidity term, the
+advisory row ranking and prompt (`quote_vol24h=`), the quant liquidity input and
+native-replay symbol ranking. Dashboard and history candles now also record
+their trailing-day quote volume (each candle's volume at its own close) in the
+existing `microstructure.quote_volume_24h` field. The lake schema is unchanged:
+the field already existed, older rows fall back to the price conversion, and
+the `volume_24h` column keeps its base-unit meaning. Scorecards report
+`quote_volume_24h` and `base_volume_24h` instead of the ambiguous `volume_24h`.
+The ELM net-edge feature `log_volume_24h` always declared the unit `log_usd`
+but held base volume; it now holds quote volume, and the feature schema moves to
+`gail-quant-net-edge:v2` so v1 vectors are never mixed with v2 ones. The fuzzy
+`volume_ratio` input is relative volume (1.0 = usual), so it no longer reads
+absolute volume divided by a constant. It uses the row's relative volume when
+present and is otherwise neutral, with the lake's short/long volume ratio
+blended in as before.
+
+**History window coverage.** XRP's `history_momentum_long_pct` of -35.4 % and
+`history_drawdown_pct` of -38.3 % next to a +3.47 % day were not corrupt. The
+bitget and binance series agree with each other and with the venue: XRP fell
+from about 1.47 on 2 October to about 0.95 on 1 December. XRP was one of only
+eight symbols in the build bootstrap (`market_datalake_bootstrap_symbol_limit`
+is 8 in production), so it had 300 days of history. ADA, BTC and the rest had
+only about 21 hours of live samples, and their "60-day" momentum and drawdown
+were computed over those 21 hours. A windowed momentum, and the drawdown from
+the long-window peak, are now reported only when the samples in the window
+reach back over at least 90 % of it; otherwise they are `null`. Realised
+volatility and the short/long volume ratio do not depend on the span and are
+still reported. `MarketHistoricalFeatures.span_seconds` (scorecard
+`history_span_hours`) shows how far back the history reaches. The same features
+feed native replay, so replay frames before a window is covered no longer carry
+that window's momentum either. Long-window features for a symbol appear once
+its lake history spans 54 days, or after a bootstrap that includes it.
+
+**Discovery universe.** Discovery scored OctoBot's rolling scan: a 20-symbol
+window that walks each venue's listing alphabetically and is shared with the
+evaluation cycle, so on 1 December the only newcomers were TMFB, TAO, THETA,
+TOWNS, TNSR, THE and TLM. Every holding was also merged in, and dust holdings
+below the buy floor were admitted for a possible top-up. Because they had lake
+history and the newcomers had none, 13 of the 20 "non-portfolio" scorecards
+were holdings. Discovery now ranks OctoBot's listed spot universe by venue
+quote volume, keeps the most liquid pairs Gail does not hold (one venue per base
+asset, at most `token_discovery_snapshot_limit`, never more than OctoBot's
+20-snapshot cap) and fetches them from OctoBot as explicit targets. Stablecoin
+bases, leveraged tokens (`*3L`, `*5S`, `*BULL`, `*BEAR`, `*DOWN`, and `*UP` when
+its `*DOWN` twin is listed), derivatives and pairs without a fresh ticker are
+excluded. Unheld markets fill the scoring pool first; dust holdings remain
+eligible for a top-up only in slots left over. When no supported venue returns
+tickers, discovery falls back to the rolling scan. The log line reads
+`Scored N discovery candidates (M not held, K dust top-ups)` and carries
+`universe_source` (`venue_quote_volume` or `rolling_scan`).
+
+**Adviser replies without a target.** The advisory schema allows
+`"target_symbol": null` only for a hold. `gail-inhouse:latest` omitted the key
+on 237 of its 310 holds in the six hours to 21:10 UTC on 1 December (`qwen3.5:9b` on
+41 of 545). Each was a complete, valid hold, but it was counted as
+`incomplete_json` and as an adviser failure, which halved round coverage and
+raised the adaptive confidence threshold from 0.70 to 0.75. An omitted
+`target_symbol` on a literal `"hold"` now means `null`. Buy and sell replies
+must still include the key.
+
 A partial bootstrap persists successful rows but remains failed/retryable until
 every requested venue/symbol/timeframe has returned nonempty history. This
 prevents one healthy venue from hiding another venue's missing data behind a
