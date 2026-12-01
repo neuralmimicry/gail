@@ -59,7 +59,48 @@ async fn acquire_ollama_request_permit(
     }
 }
 
-/// Return the semaphore dedicated to one normalized Ollama endpoint.
+/// Upper bound on entries in each per-endpoint Ollama state map. Endpoints
+/// come from configuration or `security.allowed_request_endpoints`, so real
+/// deployments stay far below this. The cap keeps the maps bounded anyway.
+const OLLAMA_ENDPOINT_STATE_CAPACITY: usize = 256;
+/// Shared key for endpoints beyond the capacity, or that do not parse.
+const OLLAMA_OVERFLOW_ENDPOINT_KEY: &str = "*overflow*";
+
+/// Key per-endpoint state by host: `scheme://host:port`.
+///
+/// The limiters protect each Ollama host. Keying by the full URL let every
+/// path, query or case variant of a caller-supplied `base_url` mint a new,
+/// never-evicted limiter (GAIL-G01). All spellings of one host now share one
+/// entry.
+fn ollama_endpoint_key(base_url: &str) -> String {
+    let Some(normalized) = normalize_base_url(base_url) else {
+        return OLLAMA_OVERFLOW_ENDPOINT_KEY.to_string();
+    };
+    let Ok(url) = reqwest::Url::parse(&normalized) else {
+        return OLLAMA_OVERFLOW_ENDPOINT_KEY.to_string();
+    };
+    match (url.host_str(), url.port_or_known_default()) {
+        (Some(host), Some(port)) if !host.is_empty() => format!(
+            "{}://{}:{port}",
+            url.scheme().to_ascii_lowercase(),
+            host.to_ascii_lowercase()
+        ),
+        _ => OLLAMA_OVERFLOW_ENDPOINT_KEY.to_string(),
+    }
+}
+
+/// The key under which to store new state for `base_url`: its host key, or
+/// the shared overflow key once the map is full.
+fn bounded_ollama_endpoint_key<V>(map: &HashMap<String, V>, base_url: &str) -> String {
+    let key = ollama_endpoint_key(base_url);
+    if map.contains_key(&key) || map.len() < OLLAMA_ENDPOINT_STATE_CAPACITY {
+        key
+    } else {
+        OLLAMA_OVERFLOW_ENDPOINT_KEY.to_string()
+    }
+}
+
+/// Return the semaphore dedicated to one Ollama host.
 ///
 /// Keeping registry mutation in this small pure helper makes endpoint
 /// isolation directly testable without clearing the process-wide registry.
@@ -70,8 +111,9 @@ fn ollama_endpoint_request_semaphore(
     base_url: &str,
     max_concurrent_requests: usize,
 ) -> Arc<Semaphore> {
+    let key = bounded_ollama_endpoint_key(semaphores, base_url);
     semaphores
-        .entry(base_url.to_ascii_lowercase())
+        .entry(key)
         .or_insert_with(|| Arc::new(Semaphore::new(max_concurrent_requests.max(1))))
         .clone()
 }
@@ -1525,7 +1567,7 @@ async fn mark_ollama_saturated() -> Duration {
 }
 
 async fn ollama_endpoint_saturation_remaining(base_url: &str) -> Option<Duration> {
-    let key = normalize_base_url(base_url).unwrap_or_else(|| base_url.to_string());
+    let key = ollama_endpoint_key(base_url);
     let mut guard = OLLAMA_ENDPOINT_SATURATED_UNTIL.lock().await;
     let until = guard.get(&key).copied()?;
     let now = Instant::now();
@@ -1539,9 +1581,11 @@ async fn ollama_endpoint_saturation_remaining(base_url: &str) -> Option<Duration
 
 async fn mark_ollama_endpoint_saturated(base_url: &str) -> Duration {
     let backoff = ollama_saturation_backoff();
-    let key = normalize_base_url(base_url).unwrap_or_else(|| base_url.to_string());
+    let now = Instant::now();
     let mut guard = OLLAMA_ENDPOINT_SATURATED_UNTIL.lock().await;
-    guard.insert(key, Instant::now() + backoff);
+    guard.retain(|_, until| *until > now);
+    let key = bounded_ollama_endpoint_key(&guard, base_url);
+    guard.insert(key, now + backoff);
     backoff
 }
 
@@ -1550,10 +1594,10 @@ async fn should_log_ollama_endpoint_cooldown_skip(base_url: &str) -> bool {
     if interval.is_zero() {
         return true;
     }
-    let key = normalize_base_url(base_url).unwrap_or_else(|| base_url.to_string());
     let now = Instant::now();
     let mut guard = OLLAMA_ENDPOINT_SKIP_LOGGED_AT.lock().await;
     guard.retain(|_, logged_at| now.saturating_duration_since(*logged_at) <= interval);
+    let key = bounded_ollama_endpoint_key(&guard, base_url);
     if let Some(last_logged_at) = guard.get(&key)
         && now.saturating_duration_since(*last_logged_at) < interval
     {
@@ -1932,6 +1976,38 @@ mod tests {
         assert!(!Arc::ptr_eq(&qc02, &qc03));
         assert!(Arc::ptr_eq(&qc02, &qc02_again));
         assert_eq!(semaphores.len(), 2);
+    }
+
+    /// GAIL-G01: caller-chosen spellings of one host must not mint new
+    /// limiters, and the registry stays bounded however many hosts appear.
+    #[test]
+    fn ollama_request_limiters_cannot_grow_from_caller_urls() {
+        let mut semaphores = HashMap::new();
+        let first = ollama_endpoint_request_semaphore(&mut semaphores, "http://qc02:11434", 1);
+        for index in 0..2_000 {
+            let variant = format!("HTTP://QC02:11434/probe/{index}?q={index}#f");
+            let limiter = ollama_endpoint_request_semaphore(&mut semaphores, &variant, 1);
+            assert!(Arc::ptr_eq(&first, &limiter), "{variant}");
+        }
+        let bare = ollama_endpoint_request_semaphore(&mut semaphores, "qc02:11434", 1);
+        assert!(Arc::ptr_eq(&first, &bare));
+        assert_eq!(semaphores.len(), 1);
+
+        for index in 0..2_000 {
+            ollama_endpoint_request_semaphore(
+                &mut semaphores,
+                &format!("http://host-{index}.example:11434"),
+                1,
+            );
+        }
+        assert!(
+            semaphores.len() <= OLLAMA_ENDPOINT_STATE_CAPACITY + 1,
+            "limiter registry grew to {}",
+            semaphores.len()
+        );
+        // Hosts registered before the cap keep their own limiter.
+        let again = ollama_endpoint_request_semaphore(&mut semaphores, "http://qc02:11434/", 1);
+        assert!(Arc::ptr_eq(&first, &again));
     }
 
     #[test]
