@@ -162,10 +162,11 @@ pub fn provider_request_from_profile(
             .access_token
             .clone()
             .or_else(|| profile.access_token.clone()),
-        base_url: profile
-            .base_url
-            .clone()
-            .or_else(|| request.base_url.clone()),
+        // Only the candidate's own endpoint. A request-level `base_url` is
+        // already on request candidates' profiles. Falling back to it here
+        // sent configured profiles' credentials (or the adapter's
+        // environment key) to the caller's URL (GAIL-G01).
+        base_url: profile.base_url.clone(),
         messages: request.messages.clone(),
         system: request.system.clone(),
         max_tokens: request.max_tokens,
@@ -528,9 +529,15 @@ pub fn is_model_not_found(status: StatusCode, message: &str) -> bool {
     }
 }
 
+/// JSON request headers with a bearer credential. A blank `api_key` sends no
+/// `Authorization` header, for example for an allow-listed caller endpoint
+/// where the caller supplied no key (see `crate::request_endpoints`).
 pub fn auth_headers(api_key: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if api_key.trim().is_empty() {
+        return headers;
+    }
     let value = format!("Bearer {api_key}");
     headers.insert(
         AUTHORIZATION,

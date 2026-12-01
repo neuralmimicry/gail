@@ -48,6 +48,7 @@ use crate::{
         ProviderHealth, ProviderInvocationResponse, TranscriptionInput, build_adapter,
         normalize_provider_type, provider_request_from_profile,
     },
+    request_endpoints::{RequestEndpointPolicy, same_endpoint},
     routing::{default_routing_profiles, resolve_routing_profiles_path},
     specialists::{
         SpecialistEngine, analyze_specialist_engines, build_specialist_engines,
@@ -148,6 +149,9 @@ struct GailServiceInner {
     trading_pool: Arc<Semaphore>,
     postgres_dsn: Option<String>,
     readiness_cache: ReadinessCache,
+    /// Which caller-named `base_url`s are admitted, and which may receive
+    /// server-held credentials (GAIL-G01).
+    request_endpoints: RequestEndpointPolicy,
     #[cfg(feature = "elm")]
     elm_runtime: Option<Arc<ElmRuntime>>,
 }
@@ -610,6 +614,12 @@ impl GailService {
             None
         };
         let governance = crate::governance::Governance::new(&config.governance, &config.security)?;
+        let request_endpoints =
+            RequestEndpointPolicy::from_config(&config, local_ollama_fallback_base_url().as_str())?;
+        tracing::info!(
+            allowed_request_endpoints = request_endpoints.allowed_len(),
+            "request base_url policy: configured provider endpoints plus security.allowed_request_endpoints"
+        );
         adaptive_schema::configure_persistence(config.storage.adaptive_schema_path.clone()).await;
         api_issues::configure_persistence(
             config.storage.api_issues_path.clone(),
@@ -722,6 +732,7 @@ impl GailService {
                 trading_pool: trading_pool.clone(),
                 postgres_dsn: postgres_dsn.clone(),
                 readiness_cache: ReadinessCache::default(),
+                request_endpoints: request_endpoints.clone(),
                 #[cfg(feature = "elm")]
                 elm_runtime: elm_runtime.clone(),
             }),
@@ -758,6 +769,7 @@ impl GailService {
                 trading_pool,
                 postgres_dsn,
                 readiness_cache: ReadinessCache::default(),
+                request_endpoints,
                 #[cfg(feature = "elm")]
                 elm_runtime,
             }),
@@ -1530,25 +1542,58 @@ impl GailService {
         self.audit_logging().max_chars.max(1)
     }
 
+    /// Admit or refuse a caller-supplied `base_url` (GAIL-G01).
+    ///
+    /// Returns the endpoint to use (`None` when the caller named none). Any
+    /// other endpoint is a 400 error, raised before any outbound request.
+    /// See [`crate::request_endpoints`].
+    fn admit_request_endpoint(&self, base_url: Option<&str>) -> Result<Option<String>> {
+        self.inner.request_endpoints.admit(base_url)
+    }
+
+    /// True when `base_url` was named by a caller and is not a configured
+    /// endpoint for `provider_type`, so adapters must not attach server-held
+    /// credentials to it.
+    fn is_caller_endpoint(&self, provider_type: &str, base_url: Option<&str>) -> bool {
+        !self
+            .inner
+            .request_endpoints
+            .server_credentials_allowed(provider_type, base_url)
+    }
+
     /// Resolve a direct request back to its configured profile when possible.
     /// This reuses host budgets, endpoint identity, context limits and telemetry
     /// metadata instead of silently discarding them at the direct API boundary.
-    fn direct_provider_profile(&self, request: &ProviderCompletionRequest) -> ProviderProfile {
+    ///
+    /// The request's `base_url` is admitted first. When it is not a
+    /// configured endpoint for the requested provider type, the profile
+    /// carries only the caller's credentials and is marked
+    /// `caller_endpoint`, so the adapter never falls back to environment
+    /// keys.
+    fn direct_provider_profile(
+        &self,
+        request: &ProviderCompletionRequest,
+    ) -> Result<ProviderProfile> {
+        let admitted_base = self.admit_request_endpoint(request.base_url.as_deref())?;
+        let caller_endpoint =
+            self.is_caller_endpoint(request.provider.as_str(), admitted_base.as_deref());
         let requested_provider = normalize_provider_type(&request.provider);
         let requested_model = request.model.as_deref().unwrap_or_default().trim();
-        let requested_base = request.base_url.as_deref().unwrap_or_default().trim();
-        let mut profile = self
-            .inner
-            .config
-            .providers
-            .iter()
-            .find(|profile| {
+        let requested_base = admitted_base.as_deref().unwrap_or_default().trim();
+        let configured = if caller_endpoint {
+            None
+        } else {
+            self.inner.config.providers.iter().find(|profile| {
+                let configured_base = profile.base_url.as_deref().unwrap_or_default().trim();
                 normalize_provider_type(&profile.provider_type) == requested_provider
                     && profile.model.as_deref().unwrap_or_default().trim() == requested_model
-                    && profile.base_url.as_deref().unwrap_or_default().trim() == requested_base
+                    && (configured_base == requested_base
+                        || (!requested_base.is_empty()
+                            && !configured_base.is_empty()
+                            && same_endpoint(configured_base, requested_base)))
             })
-            .cloned()
-            .unwrap_or_default();
+        };
+        let mut profile = configured.cloned().unwrap_or_default();
         profile.name = if profile.name.trim().is_empty() {
             request.provider.clone()
         } else {
@@ -1558,7 +1603,8 @@ impl GailService {
         profile.model = request.model.clone().or(profile.model);
         profile.api_key = request.api_key.clone().or(profile.api_key);
         profile.access_token = request.access_token.clone().or(profile.access_token);
-        profile.base_url = request.base_url.clone().or(profile.base_url);
+        profile.base_url = admitted_base.or(profile.base_url);
+        profile.caller_endpoint = caller_endpoint;
         // Keep the configured source when the request names a configured
         // endpoint.  Direct callers (notably trading) still need the trained
         // model admission/readiness policy; replacing this with
@@ -1567,7 +1613,7 @@ impl GailService {
         if profile.source.is_none() {
             profile.source = Some("request_direct".to_string());
         }
-        profile
+        Ok(profile)
     }
 
     async fn trained_candidate_is_admitted(&self, profile: &ProviderProfile) -> bool {
@@ -1945,8 +1991,11 @@ impl GailService {
 
     pub async fn direct_complete(
         &self,
-        request: ProviderCompletionRequest,
+        mut request: ProviderCompletionRequest,
     ) -> Result<CompletionResponse> {
+        // Refuse a caller endpoint before governance, accounting or any
+        // outbound request (GAIL-G01).
+        request.base_url = self.admit_request_endpoint(request.base_url.as_deref())?;
         if !self.governance().checks_completion() {
             return self.direct_complete_unguarded(request).await;
         }
@@ -2051,7 +2100,7 @@ impl GailService {
         let request_id = Uuid::new_v4().to_string();
         info!(request_id = %request_id, workflow = ?effective_request.workflow, role = ?effective_request.role, request_category = ?effective_request.request_category, source = ?effective_request.source, lifecycle = "received", "GAIL_ORCHESTRATION_LIFECYCLE");
         info!(request_id = %request_id, lifecycle = "queued", "GAIL_ORCHESTRATION_LIFECYCLE");
-        let profile = self.direct_provider_profile(&effective_request);
+        let profile = self.direct_provider_profile(&effective_request)?;
         if !self.trained_candidate_is_admitted(&profile).await {
             return Err(GailError::upstream(
                 profile.provider_type.as_str(),
@@ -2420,7 +2469,11 @@ impl GailService {
         Ok(completion_response)
     }
 
-    pub async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {
+    pub async fn complete(&self, mut request: CompletionRequest) -> Result<CompletionResponse> {
+        // Refuse a caller endpoint before governance, accounting or any
+        // outbound request (GAIL-G01). Request candidates built from it are
+        // marked as caller endpoints in `request_candidate`.
+        request.base_url = self.admit_request_endpoint(request.base_url.as_deref())?;
         if !self.governance().checks_completion() {
             return self.complete_unguarded(request).await;
         }
@@ -3544,6 +3597,10 @@ impl GailService {
         base_url: Option<String>,
         input: TranscriptionInput,
     ) -> Result<TranscriptionResponse> {
+        // Same endpoint policy as completions (GAIL-G01): refuse before
+        // uploading, and keep server-held keys off caller endpoints.
+        let base_url = self.admit_request_endpoint(base_url.as_deref())?;
+        let caller_endpoint = self.is_caller_endpoint(provider.as_str(), base_url.as_deref());
         let profile = ProviderProfile {
             name: provider.clone(),
             provider_type: provider,
@@ -3556,6 +3613,7 @@ impl GailService {
             weight: 0.0,
             preferred: true,
             source: Some("request_transcribe".to_string()),
+            caller_endpoint,
             ..ProviderProfile::default()
         };
         let adapter = build_adapter(self.inner.client.clone(), &profile)?;
@@ -4413,6 +4471,9 @@ impl GailService {
         preferred: bool,
         source: &str,
     ) -> ProviderCandidate {
+        // `base_url` was admitted in `complete`. Server-held credentials may
+        // follow it only when it is a configured endpoint of this type.
+        let caller_endpoint = self.is_caller_endpoint(provider, base_url.as_deref());
         ProviderCandidate::from_profile(ProviderProfile {
             name: provider.trim().to_string(),
             provider_type: provider.trim().to_string(),
@@ -4425,6 +4486,7 @@ impl GailService {
             weight: if preferred { 0.4 } else { 0.0 },
             preferred,
             source: Some(source.to_string()),
+            caller_endpoint,
             ..ProviderProfile::default()
         })
     }
@@ -6265,8 +6327,7 @@ fn append_local_ollama_fallback_candidate(candidates: &mut Vec<ProviderCandidate
     }
     let model = env_string_any(&["GAIL_OLLAMA_MODEL", "OLLAMA_MODEL", "OLLAMA_DEFAULT_MODEL"])
         .unwrap_or_else(|| "llama3.2".to_string());
-    let base_url = env_string_any(&["GAIL_OLLAMA_BASE_URL", "OLLAMA_BASE_URL", "OLLAMA_HOST"])
-        .unwrap_or_else(|| "http://ollama.ollama.svc.cluster.local:11434".to_string());
+    let base_url = local_ollama_fallback_base_url();
     candidates.push(ProviderCandidate::from_profile(ProviderProfile {
         name: "OllamaLocalFallback".to_string(),
         provider_type: "ollama".to_string(),
@@ -6295,6 +6356,13 @@ fn append_local_ollama_fallback_candidate(candidates: &mut Vec<ProviderCandidate
         source: Some("auto_local_fallback".to_string()),
         ..ProviderProfile::default()
     }));
+}
+
+/// Endpoint of the implicit Ollama local fallback candidate. The request
+/// endpoint policy treats it as a configured `ollama` endpoint.
+fn local_ollama_fallback_base_url() -> String {
+    env_string_any(&["GAIL_OLLAMA_BASE_URL", "OLLAMA_BASE_URL", "OLLAMA_HOST"])
+        .unwrap_or_else(|| "http://ollama.ollama.svc.cluster.local:11434".to_string())
 }
 
 fn request_timeout_with_cap(request_timeout: Option<u64>, timeout_cap: Option<u64>) -> Option<u64> {
@@ -10012,7 +10080,11 @@ Return only a JSON data instance that satisfies this schema:
             .await
             .expect("service");
         let request = single_slot_direct_request(backend.uri(), 60);
-        let candidate = ProviderCandidate::from_profile(service.direct_provider_profile(&request));
+        let candidate = ProviderCandidate::from_profile(
+            service
+                .direct_provider_profile(&request)
+                .expect("configured endpoint"),
+        );
         let candidate_id = candidate.candidate_id();
 
         let in_flight = {
@@ -10067,7 +10139,11 @@ Return only a JSON data instance that satisfies this schema:
             .await
             .expect("service");
         let request = single_slot_direct_request(backend.uri(), 1);
-        let candidate = ProviderCandidate::from_profile(service.direct_provider_profile(&request));
+        let candidate = ProviderCandidate::from_profile(
+            service
+                .direct_provider_profile(&request)
+                .expect("configured endpoint"),
+        );
 
         let started = Instant::now();
         let error = service

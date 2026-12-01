@@ -106,6 +106,18 @@ pub struct SecurityConfig {
     pub api_tokens: Vec<ApiTokenConfig>,
     pub allow_unauthenticated_health: bool,
     pub allow_unauthenticated_metrics: bool,
+    /// Extra provider endpoints that API callers may name in a request
+    /// `base_url`, beyond the configured `providers[].base_url` values.
+    ///
+    /// Each entry is an `http(s)://host[:port][/path]` prefix. A request URL
+    /// matches when scheme, host and port are equal and its path equals the
+    /// entry path or sits below it on a `/` boundary. Entries must not carry
+    /// user credentials, a query or a fragment. Gail never attaches its own
+    /// provider credentials to an allow-listed endpoint; only the caller's
+    /// `api_key`/`access_token` is sent. Empty by default: callers can then
+    /// name only configured provider endpoints. See
+    /// `crate::request_endpoints`.
+    pub allowed_request_endpoints: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -345,6 +357,12 @@ pub struct ProviderProfile {
     pub host_vram_budget_mb: Option<u64>,
     pub nmc_agent_id: Option<String>,
     pub nmc_host: Option<String>,
+    /// Set by Gail, never read from configuration: `base_url` was named by an
+    /// API caller and is not a configured endpoint for this provider type.
+    /// Adapters then use only the credentials on this profile (the caller's)
+    /// and never fall back to server-held environment keys (GAIL-G01).
+    #[serde(skip)]
+    pub caller_endpoint: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -388,6 +406,7 @@ impl Default for SecurityConfig {
             api_tokens: Vec::new(),
             allow_unauthenticated_health: true,
             allow_unauthenticated_metrics: true,
+            allowed_request_endpoints: Vec::new(),
         }
     }
 }
@@ -577,6 +596,7 @@ impl Default for ProviderProfile {
             host_vram_budget_mb: None,
             nmc_agent_id: None,
             nmc_host: None,
+            caller_endpoint: false,
         }
     }
 }
@@ -967,6 +987,12 @@ impl GailConfig {
                 provider.name = provider.provider_type.clone();
             }
         }
+        self.security.allowed_request_endpoints = self
+            .security
+            .allowed_request_endpoints
+            .iter()
+            .filter_map(|entry| normalize_optional_string(Some(entry.as_str())))
+            .collect();
         for token in &mut self.security.api_tokens {
             token.token = normalize_secret_string(Some(token.token.as_str())).unwrap_or_default();
         }

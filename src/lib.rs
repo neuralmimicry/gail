@@ -27,6 +27,7 @@ pub mod prompt_budget;
 pub mod provider_admission;
 pub mod providers;
 pub mod redaction;
+pub mod request_endpoints;
 pub mod routing;
 pub mod specialists;
 pub mod trading;
