@@ -748,6 +748,29 @@ pub(super) async fn execution_block_reason(
 // Execution bookkeeping
 // ---------------------------------------------------------------------------
 
+/// Paper-qualification key for an overlay order that passed every read-only
+/// execution gate on `exchange` (the venue after routing). There is one key
+/// per kind, venue, pair and stage, so each staged order is a distinct intent.
+/// A replay of the same stage within the intent lease, such as a live-mode
+/// retry held back by a closed gate, is a duplicate. The `regime_` prefix
+/// keeps these keys apart from signal intents (`BUY|…`, `SELL|…`).
+pub(super) fn paper_intent_key(
+    intent: &RegimeOverlayIntent,
+    exchange: &str,
+    symbol: &str,
+) -> Option<String> {
+    let exchange = exchange.trim().to_ascii_uppercase();
+    let symbol = symbol.trim().to_ascii_uppercase();
+    if exchange.is_empty() || symbol.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "regime_{}|{exchange}|{symbol}|{}",
+        intent.kind.as_str(),
+        intent.stage
+    ))
+}
+
 /// Run an overlay decision through the normal execution path and book it.
 pub(super) async fn execute(
     octobot: &OctobotClient,
@@ -905,6 +928,7 @@ pub fn status_json(state: &TradingState, config: &TradingConfig) -> Value {
         "reentry": overlay.reentry.as_str(),
         "data_refresh_seconds": overlay.data_refresh_seconds,
         "live_exits_exempt_from_backtest_gate": overlay.exits_exempt_from_backtest_gate(),
+        "paper_intents_qualify": overlay.paper_intents_qualify,
         "config_errors": overlay.config_errors,
         "min_order_usd": limits.min_order_usd,
         "entry_order_max_usd": limits.entry_order_max_usd,
@@ -1051,20 +1075,38 @@ mod tests {
 
     /// OctoBot holding 0.002 BTC ($100) and 1000 USDT on binance, BTC at 50,000.
     async fn mount_octobot(server: &MockServer, expected_orders: u64) {
+        mount_octobot_book(server, expected_orders, &["BTC"]).await;
+    }
+
+    /// OctoBot holding 0.002 of each of `assets` ($100 each) and 1000 USDT on
+    /// binance. The ticker prices every pair at 50,000; only BTC/USDT has an
+    /// activated market, so only a BTC order can be placed live.
+    async fn mount_octobot_book(server: &MockServer, expected_orders: u64, assets: &[&str]) {
         Mock::given(method("POST"))
             .and(path("/api/refresh_portfolio"))
             .respond_with(ResponseTemplate::new(200).set_body_json("Portfolio(s) refreshed"))
             .mount(server)
             .await;
+        let mut portfolio = serde_json::Map::new();
+        for asset in assets {
+            portfolio.insert(
+                asset.to_string(),
+                json!({"free":0.002,"total":0.002,"value_usd":100,
+                    "exchanges":{"binance":{"free":0.002,"total":0.002,"value_usd":100}}}),
+            );
+        }
+        portfolio.insert(
+            "USDT".into(),
+            json!({"free":1000,"total":1000,"value_usd":1000,
+                "exchanges":{"binance":{"free":1000,"total":1000,"value_usd":1000}}}),
+        );
+        portfolio.insert(
+            "total_value_usd".into(),
+            json!(1000.0 + 100.0 * assets.len() as f64),
+        );
         Mock::given(method("GET"))
             .and(path("/api/portfolio"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "BTC":{"free":0.002,"total":0.002,"value_usd":100,
-                    "exchanges":{"binance":{"free":0.002,"total":0.002,"value_usd":100}}},
-                "USDT":{"free":1000,"total":1000,"value_usd":1000,
-                    "exchanges":{"binance":{"free":1000,"total":1000,"value_usd":1000}}},
-                "total_value_usd":1100
-            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(Value::Object(portfolio)))
             .mount(server)
             .await;
         Mock::given(method("GET"))
@@ -1078,7 +1120,8 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/api/exchanges"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"name":"binance","exchange_id":"binance-id","enabled":true,"symbols":["BTC/USDT"]}
+                {"name":"binance","exchange_id":"binance-id","enabled":true,
+                    "symbols": assets.iter().map(|asset| format!("{asset}/USDT")).collect::<Vec<_>>()}
             ])))
             .mount(server)
             .await;
@@ -1127,16 +1170,25 @@ mod tests {
             .count()
     }
 
-    /// Paper-qualify the fixture build so only the gates under test remain.
-    async fn qualify_paper(state: &SharedTradingState, config: &TradingConfig) {
-        let revision =
-            super::super::paper_decision_fingerprint(crate::build_info::revision(), None, config);
-        let policy = PaperQualificationPolicy {
+    /// The build fingerprint `execute_if_warranted` qualifies for `config`
+    /// (no ELM model in these fixtures).
+    fn paper_revision(config: &TradingConfig) -> String {
+        super::super::paper_decision_fingerprint(crate::build_info::revision(), None, config)
+    }
+
+    fn paper_policy(config: &TradingConfig) -> PaperQualificationPolicy {
+        PaperQualificationPolicy {
             min_evaluations: config.paper_qualification_min_evaluations,
             min_validated_intents: config.paper_qualification_min_validated_intents,
             validity_seconds: config.paper_qualification_validity_seconds as f64,
             intent_lease_seconds: config.execution_lease_seconds,
-        };
+        }
+    }
+
+    /// Paper-qualify the fixture build so only the gates under test remain.
+    async fn qualify_paper(state: &SharedTradingState, config: &TradingConfig) {
+        let revision = paper_revision(config);
+        let policy = paper_policy(config);
         let mut current = state.0.lock().await;
         for index in 0..config.paper_qualification_min_validated_intents {
             current.paper_qualification.observe_intent(
@@ -1175,48 +1227,82 @@ mod tests {
         );
     }
 
+    /// Turn `assets` off and record their pre-exit sleeves from the fixture
+    /// book, as the pruning review does before it plans exits.
+    async fn start_exits(state: &SharedTradingState, config: &TradingConfig, assets: &[&str]) {
+        for asset in assets {
+            set_signal(state, asset, RegimeSignal::Off).await;
+        }
+        let mut current = state.0.lock().await;
+        let limits = overlay_limits(&current, config);
+        current.regime_overlay.sync_exit_records(
+            &overlay_holdings(&book_portfolio(assets)),
+            &config.quantitative.regime_overlay,
+            &limits,
+            now_ts(),
+        );
+    }
+
     fn btc_portfolio() -> OctobotPortfolio {
+        book_portfolio(&["BTC"])
+    }
+
+    /// The portfolio `mount_octobot_book` serves, as Gail parses it.
+    fn book_portfolio(assets: &[&str]) -> OctobotPortfolio {
         let balance = CurrencyBalance {
             free: 0.002,
             locked: 0.0,
             total: 0.002,
             value_usd: Some(100.0),
         };
+        let balances = assets
+            .iter()
+            .map(|asset| (asset.to_string(), balance.clone()))
+            .collect::<HashMap<_, _>>();
         OctobotPortfolio {
-            currencies: HashMap::from([("BTC".to_string(), balance.clone())]),
-            total_value_usd: Some(100.0),
-            exchange_currencies: HashMap::from([(
-                "binance".to_string(),
-                HashMap::from([("BTC".to_string(), balance)]),
-            )]),
+            currencies: balances.clone(),
+            total_value_usd: Some(100.0 * assets.len() as f64),
+            exchange_currencies: HashMap::from([("binance".to_string(), balances)]),
         }
     }
 
     fn overlay_order(kind: OverlayActionKind, mode: RegimeOverlayMode) -> TradeDecision {
+        staged_overlay_order("BTC", kind, mode, 1)
+    }
+
+    /// A planned $25 overlay order for `asset` at `stage`, priced at 50,000
+    /// from a fresh binance snapshot.
+    fn staged_overlay_order(
+        asset: &str,
+        kind: OverlayActionKind,
+        mode: RegimeOverlayMode,
+        stage: u32,
+    ) -> TradeDecision {
+        let symbol = format!("{asset}/USDT");
         let snapshot = MarketSnapshot {
             exchange: "binance".into(),
-            symbol: "BTC/USDT".into(),
+            symbol: symbol.clone(),
             price: 50_000.0,
             fetched_at: now_ts(),
             ..MarketSnapshot::default()
         };
         let action = OverlayAction {
-            asset: "BTC".into(),
+            asset: asset.into(),
             exchange: "binance".into(),
-            symbol: "BTC/USDT".into(),
+            symbol,
             kind,
             amount_usd: 25.0,
             price: 50_000.0,
             remaining_usd: 100.0,
-            stage: 1,
+            stage,
             reason: "fixture".into(),
         };
         let intent = RegimeOverlayIntent {
             kind,
             mode: mode.as_str().to_string(),
             rule: "close_above_sma(50, daily)".into(),
-            asset: "BTC".into(),
-            stage: 1,
+            asset: asset.into(),
+            stage,
             remaining_usd: 100.0,
             signal_as_of: None,
             close: None,
@@ -1283,8 +1369,9 @@ mod tests {
         let current = state.0.lock().await;
         assert_eq!(current.trade_count, 0);
         assert_eq!(
-            current.paper_qualification.validated_intents, intents_before,
-            "overlay intents are not signal evidence"
+            current.paper_qualification.validated_intents,
+            intents_before + 1,
+            "a gated overlay paper intent is qualification evidence by default"
         );
         assert_eq!(current.regime_overlay.paper_intents_total, 1);
         let record = current.regime_overlay.assets["BTC"].exit.as_ref().unwrap();
@@ -1297,6 +1384,300 @@ mod tests {
                     && entry.message.contains("REGIME_OVERLAY_EXIT"))
         );
         drop(current);
+        server.verify().await;
+    }
+
+    /// Five held assets, all `off`; BTC last because it is the only pair the
+    /// fixture venue can place live.
+    const OFF_BOOK: [&str; 5] = ["ADA", "ETH", "SOL", "XRP", "BTC"];
+
+    #[tokio::test]
+    async fn gated_overlay_paper_exits_alone_paper_qualify_the_build() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = overlay_config(&server, &storage, RegimeOverlayMode::Paper);
+        assert!(config.quantitative.regime_overlay.paper_intents_qualify);
+        mount_octobot_book(&server, 0, &OFF_BOOK).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        // A long-running bridge whose signal path has held on every
+        // evaluation of this build, so no signal intent was ever observed.
+        state.0.lock().await.evaluation_count = 35_000;
+        start_exits(&state, &config, &OFF_BOOK).await;
+        let revision = paper_revision(&config);
+        let policy = paper_policy(&config);
+
+        for (index, asset) in OFF_BOOK.iter().enumerate() {
+            if index == OFF_BOOK.len() - 1 {
+                // The build completes its evaluation quota before the last exit.
+                state.0.lock().await.evaluation_count += config.paper_qualification_min_evaluations;
+            }
+            let exit =
+                staged_overlay_order(asset, OverlayActionKind::Exit, RegimeOverlayMode::Paper, 1);
+            let outcome = execute(&client, &exit, &state, &config, None).await;
+            assert!(
+                matches!(outcome, ExecutionOutcome::Paper { .. }),
+                "{asset}: {outcome:?}"
+            );
+            let current = state.0.lock().await;
+            assert_eq!(current.paper_qualification.build_revision, revision);
+            assert_eq!(
+                current.paper_qualification.validated_intents,
+                index as u64 + 1
+            );
+            assert_eq!(
+                current
+                    .paper_qualification
+                    .is_qualified(&revision, now_ts(), policy),
+                index == OFF_BOOK.len() - 1,
+                "qualified only with {} intents and {} evaluations",
+                config.paper_qualification_min_validated_intents,
+                config.paper_qualification_min_evaluations
+            );
+        }
+
+        assert_eq!(order_posts(&server).await, 0, "paper mode never orders");
+        let current = state.0.lock().await;
+        assert_eq!(current.paper_qualification.observed_evaluations, 100);
+        assert_eq!(current.paper_qualification.duplicate_intents_rejected, 0);
+        assert!(current.paper_qualification.qualified_at.is_some());
+        assert_eq!(current.regime_overlay.paper_intents_total, 5);
+        assert!(current.activity_log.iter().any(|entry| {
+            entry.category == "paper"
+                && entry.context["source"] == "regime_overlay"
+                && entry.context["intent_key"] == "regime_exit|BINANCE|SOL/USDT|1"
+        }));
+        assert!(current.activity_log.iter().any(|entry| {
+            entry.category == "regime_overlay"
+                && entry.message.contains("recorded as a paper intent")
+                && entry.context["paper_qualification"]["counted"] == true
+        }));
+        drop(current);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn overlay_orders_that_fail_a_gate_or_cannot_be_priced_never_count() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = overlay_config(&server, &storage, RegimeOverlayMode::Paper);
+        // The book holds BTC only, so an ETH exit has nothing to sell.
+        mount_octobot(&server, 0).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        start_exits(&state, &config, &["BTC"]).await;
+        set_signal(&state, "ETH", RegimeSignal::Off).await;
+
+        let exit = || overlay_order(OverlayActionKind::Exit, RegimeOverlayMode::Paper);
+        let mut unpriced = exit();
+        unpriced.reference_price = None;
+        let mut stale_snapshot = exit();
+        stale_snapshot.market_fetched_at =
+            Some(now_ts() - config.market_snapshot_ttl_seconds - 60.0);
+        let mut expired_plan = exit();
+        expired_plan.created_at = now_ts() - config.advisory_ttl_seconds - 60.0;
+        let mut below_minimum = exit();
+        below_minimum.amount_usd = config.micro_trade_min_usd / 2.0;
+        let cases = [
+            (
+                "no balance",
+                staged_overlay_order("ETH", OverlayActionKind::Exit, RegimeOverlayMode::Paper, 1),
+            ),
+            ("no reference price", unpriced),
+            ("stale snapshot", stale_snapshot),
+            ("expired plan", expired_plan),
+            ("below the minimum order", below_minimum),
+        ];
+        for (label, decision) in cases {
+            let outcome = execute(&client, &decision, &state, &config, None).await;
+            assert_eq!(outcome, ExecutionOutcome::NotExecuted, "{label}");
+        }
+        // The signal changed after the exit was planned.
+        set_signal(&state, "BTC", RegimeSignal::On).await;
+        let outcome = execute(&client, &exit(), &state, &config, None).await;
+        assert_eq!(outcome, ExecutionOutcome::NotExecuted, "signal changed");
+
+        let current = state.0.lock().await;
+        assert_eq!(current.paper_qualification.validated_intents, 0);
+        assert_eq!(current.paper_qualification.duplicate_intents_rejected, 0);
+        assert!(
+            current.paper_qualification.build_revision.is_empty(),
+            "no paper window was started"
+        );
+        assert_eq!(current.regime_overlay.paper_intents_total, 0);
+        assert_eq!(order_posts(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_overlay_stage_counts_once_within_the_intent_lease() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = overlay_config(&server, &storage, RegimeOverlayMode::Paper);
+        mount_octobot(&server, 0).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        start_exits(&state, &config, &["BTC"]).await;
+
+        let stage = |stage| {
+            staged_overlay_order(
+                "BTC",
+                OverlayActionKind::Exit,
+                RegimeOverlayMode::Paper,
+                stage,
+            )
+        };
+        for decision in [stage(1), stage(1), stage(2), stage(2), stage(1)] {
+            let outcome = execute(&client, &decision, &state, &config, None).await;
+            assert!(
+                matches!(outcome, ExecutionOutcome::Paper { .. }),
+                "{outcome:?}"
+            );
+        }
+        let current = state.0.lock().await;
+        assert_eq!(
+            current.paper_qualification.validated_intents, 2,
+            "one intent per stage"
+        );
+        assert_eq!(current.paper_qualification.duplicate_intents_rejected, 3);
+        assert!(current.activity_log.iter().any(|entry| {
+            entry.category == "paper"
+                && entry.message == "Duplicate paper intent rejected"
+                && entry.context["intent_key"] == "regime_exit|BINANCE|BTC/USDT|1"
+        }));
+    }
+
+    #[tokio::test]
+    async fn overlay_paper_intents_never_qualify_when_the_flag_is_off() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let mut config = overlay_config(&server, &storage, RegimeOverlayMode::Paper);
+        config.quantitative.regime_overlay.paper_intents_qualify = false;
+        mount_octobot_book(&server, 0, &OFF_BOOK).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        start_exits(&state, &config, &OFF_BOOK).await;
+        state.0.lock().await.evaluation_count += config.paper_qualification_min_evaluations;
+
+        for asset in OFF_BOOK {
+            let exit =
+                staged_overlay_order(asset, OverlayActionKind::Exit, RegimeOverlayMode::Paper, 1);
+            let outcome = execute(&client, &exit, &state, &config, None).await;
+            assert!(
+                matches!(outcome, ExecutionOutcome::Paper { .. }),
+                "{asset}: {outcome:?}"
+            );
+        }
+        let current = state.0.lock().await;
+        assert_eq!(current.regime_overlay.paper_intents_total, 5);
+        assert_eq!(current.paper_qualification.validated_intents, 0);
+        assert!(current.paper_qualification.build_revision.is_empty());
+        assert!(!current.paper_qualification.is_qualified(
+            &paper_revision(&config),
+            now_ts(),
+            paper_policy(&config)
+        ));
+        assert!(
+            !current
+                .activity_log
+                .iter()
+                .any(|entry| entry.category == "paper"),
+            "no qualification evidence is recorded"
+        );
+        assert!(current.activity_log.iter().any(|entry| {
+            entry.category == "regime_overlay"
+                && entry.context["paper_qualification"]["enabled"] == false
+                && entry.context["paper_qualification"]["counted"] == false
+        }));
+        drop(current);
+        server.verify().await;
+    }
+
+    /// The production deadlock: the overlay is live, the operator has not
+    /// granted permission (the auto gate is on), the backtest gate is closed,
+    /// and the signal path never produces a paper intent. Overlay exits held
+    /// back by paper qualification are the evidence that opens it.
+    #[tokio::test]
+    async fn held_back_live_overlay_exits_qualify_the_build_and_then_go_live() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let mut config = overlay_config(&server, &storage, RegimeOverlayMode::Live);
+        config.live_execution_enabled = false;
+        config.live_execution_auto_gate_enabled = true;
+        // Exactly one order reaches OctoBot: the BTC exit after qualification.
+        mount_octobot_book(&server, 1, &OFF_BOOK).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        state.0.lock().await.evaluation_count = 35_000;
+        start_exits(&state, &config, &OFF_BOOK).await;
+        let revision = paper_revision(&config);
+        let policy = paper_policy(&config);
+        let exit = |asset| {
+            staged_overlay_order(asset, OverlayActionKind::Exit, RegimeOverlayMode::Live, 1)
+        };
+
+        for asset in OFF_BOOK {
+            let outcome = execute(&client, &exit(asset), &state, &config, None).await;
+            assert!(
+                matches!(outcome, ExecutionOutcome::Paper { .. }),
+                "{asset} is held back until the build qualifies: {outcome:?}"
+            );
+        }
+        {
+            let current = state.0.lock().await;
+            assert_eq!(current.paper_qualification.validated_intents, 5);
+            assert!(
+                !current
+                    .paper_qualification
+                    .is_qualified(&revision, now_ts(), policy),
+                "no evaluations observed yet"
+            );
+            assert_eq!(current.regime_overlay.exit_orders_total, 0);
+            assert_eq!(current.trade_count, 0);
+        }
+
+        // A retry within the lease is a duplicate and does not count again.
+        execute(&client, &exit("ADA"), &state, &config, None).await;
+        assert_eq!(
+            state.0.lock().await.paper_qualification.validated_intents,
+            5
+        );
+
+        // After the evaluation quota, the next held-back retry completes the
+        // window. That order was checked before the observation, so it stays
+        // a paper intent.
+        state.0.lock().await.evaluation_count += config.paper_qualification_min_evaluations;
+        let outcome = execute(&client, &exit("ADA"), &state, &config, None).await;
+        assert!(
+            matches!(outcome, ExecutionOutcome::Paper { .. }),
+            "{outcome:?}"
+        );
+        assert!(
+            state
+                .0
+                .lock()
+                .await
+                .paper_qualification
+                .is_qualified(&revision, now_ts(), policy)
+        );
+
+        // The auto gate now opens: paper-qualified, and the exit is exempt
+        // from the closed backtest gate.
+        let outcome = execute(&client, &exit("BTC"), &state, &config, None).await;
+        assert!(
+            matches!(&outcome, ExecutionOutcome::Placed { order_id, .. } if order_id == "fixture-order"),
+            "{outcome:?}"
+        );
+        let current = state.0.lock().await;
+        assert_eq!(current.trade_count, 1);
+        assert_eq!(current.regime_overlay.exit_orders_total, 1);
+        assert!(
+            current
+                .activity_log
+                .iter()
+                .any(|entry| entry.message == "LIVE_EXECUTION_AUTO_ENABLED")
+        );
+        drop(current);
+        assert_eq!(order_posts(&server).await, 1);
         server.verify().await;
     }
 
@@ -1617,6 +1998,10 @@ mod tests {
         );
         let current = state.0.lock().await;
         assert!(current.regime_overlay.retry_after("ETH").is_some());
+        assert_eq!(
+            current.paper_qualification.validated_intents, 0,
+            "an unpriced order is never qualification evidence"
+        );
         assert!(current.activity_log.iter().any(|entry| {
             entry.category == "regime_overlay"
                 && entry.context["skipped"]
@@ -2013,6 +2398,11 @@ mod tests {
         assert_eq!(parsed.exit_order_max_usd, defaults.exit_order_max_usd);
         assert_eq!(parsed.reentry, defaults.reentry);
         assert_eq!(parsed.data_refresh_seconds, defaults.data_refresh_seconds);
+        assert_eq!(parsed.paper_intents_qualify, defaults.paper_intents_qualify);
+        assert!(
+            raw.contains("paper_intents_qualify:"),
+            "gail.yaml documents the qualification switch"
+        );
         assert!(parsed.config_errors.is_empty());
 
         // A full live configuration parses through the trading config.

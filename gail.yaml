@@ -490,6 +490,17 @@ trading:
       # Unset means true in live mode: overlay exits (never re-entries) skip
       # the backtest-profitability gate. Set false to keep exits behind it.
       # live_exits_exempt_from_backtest_gate: true
+      # An overlay order that passed every read-only execution gate and was
+      # recorded as a paper intent counts towards this build's paper
+      # qualification. Paper qualification verifies that the build's decision
+      # and execution pipeline reaches a valid order end to end, and overlay
+      # orders run the same execution gates (freshness, drift, venue,
+      # balances, minimum order) as signal orders; only the per-trade
+      # net-edge checks are skipped, live as well as paper. Orders that fail a
+      # gate or cannot be priced never count, and a repeat of the same stage
+      # within execution_lease_seconds is a duplicate. No other gate changes.
+      # Set false to count signal intents only.
+      paper_intents_qualify: true
   research_query_template: "cryptocurrency market sentiment {currency} {exchange} {date}"
   research_index_name: "crypto"
   research_site_hints: ["bloomberg.com", "reuters.com", "cnbc.com"]

@@ -4332,6 +4332,77 @@ pub(crate) enum ExecutionOutcome {
     Uncertain,
 }
 
+/// Paper-qualification state after one paper intent was observed.
+#[derive(Clone, Copy, Debug)]
+struct PaperIntentObservation {
+    is_new: bool,
+    qualified: bool,
+    validated_intents: u64,
+    observed_evaluations: u64,
+}
+
+/// Count a paper intent that passed every read-only execution gate towards the
+/// current build's paper qualification, persist the state and log the result.
+/// A repeat of `intent_key` within its lease is rejected as a duplicate and
+/// does not count again; it still advances the observed evaluation count, so
+/// a qualifying window is recognised on the next observation. `context` adds
+/// caller-specific fields (source and live blockers) to the log entry.
+async fn observe_paper_intent(
+    state: &SharedTradingState,
+    config: &TradingConfig,
+    build_revision: &str,
+    intent_key: &str,
+    paper_policy: PaperQualificationPolicy,
+    context: serde_json::Value,
+) -> PaperIntentObservation {
+    let observation = {
+        let mut current = state.0.lock().await;
+        // Execution runs before the evaluation counter is advanced, so the
+        // cycle in progress is counted.
+        let evaluation_count = current.evaluation_count.saturating_add(1);
+        let now = now_ts();
+        let is_new = current.paper_qualification.observe_intent(
+            build_revision,
+            intent_key,
+            evaluation_count,
+            now,
+            paper_policy,
+        );
+        PaperIntentObservation {
+            is_new,
+            qualified: current
+                .paper_qualification
+                .is_qualified(build_revision, now, paper_policy),
+            validated_intents: current.paper_qualification.validated_intents,
+            observed_evaluations: current.paper_qualification.observed_evaluations,
+        }
+    };
+    state.persist(&PathBuf::from(&config.data_path)).await;
+    let mut details = json!({
+        "build_revision": build_revision,
+        "intent_key": intent_key,
+        "qualified": observation.qualified,
+        "validated_intents": observation.validated_intents,
+        "observed_evaluations": observation.observed_evaluations,
+    });
+    if let (Some(details), serde_json::Value::Object(extra)) = (details.as_object_mut(), context) {
+        details.extend(extra);
+    }
+    state
+        .log(
+            if observation.is_new { "info" } else { "warn" },
+            "paper",
+            if observation.is_new {
+                "Paper intent passed every read-only execution gate"
+            } else {
+                "Duplicate paper intent rejected"
+            },
+            details,
+        )
+        .await;
+    observation
+}
+
 async fn execute_if_warranted(
     octobot: &OctobotClient,
     decision: &TradeDecision,
@@ -4898,8 +4969,47 @@ async fn execute_if_warranted(
             return ExecutionOutcome::NotExecuted;
         }
         if let Some(intent) = overlay_intent {
-            // Overlay orders are rule actions, not signal evidence: they are
-            // recorded as paper intents but never count towards qualification.
+            // This overlay order passed the same read-only execution gates as
+            // a signal intent: freshness, repricing drift, venue routing,
+            // balances and the sell cap, the minimum order, and the asset
+            // exclusions for buys. Only the per-trade net-edge checks were
+            // skipped, as they are when the overlay is live, because it has no
+            // per-trade edge estimate. Paper qualification verifies that this
+            // build's pipeline reaches a valid order end to end, so with
+            // `paper_intents_qualify` (default true) the intent counts towards
+            // it under its own stage key and the usual duplicate lease. Every
+            // other live gate is unchanged. See `docs/trading-regime-overlay.md`.
+            let priced =
+                execution_reference_price.is_some_and(|price| price.is_finite() && price > 0.0);
+            let qualification_key = (overlay_config.paper_intents_qualify && priced)
+                .then(|| {
+                    regime_overlay::paper_intent_key(intent, &execution_exchange, &decision.symbol)
+                })
+                .flatten();
+            let qualification = match &qualification_key {
+                Some(key) => Some(
+                    observe_paper_intent(
+                        state,
+                        config,
+                        &build_revision,
+                        key,
+                        paper_policy,
+                        json!({
+                            "source": "regime_overlay",
+                            "overlay_kind": intent.kind.as_str(),
+                            "overlay_stage": intent.stage,
+                            "live_blockers": {
+                                "overlay_paper_mode": overlay_paper_only,
+                                "operator_permission": !(config.live_execution_enabled || config.live_execution_auto_gate_enabled),
+                                "paper_qualification": !paper_qualified,
+                                "backtest_profitability": !profitability_gate_passed,
+                            },
+                        }),
+                    )
+                    .await,
+                ),
+                None => None,
+            };
             state
                 .log(
                     "info",
@@ -4921,6 +5031,14 @@ async fn execute_if_warranted(
                             "paper_qualification": !paper_qualified,
                             "backtest_profitability": !profitability_gate_passed,
                         },
+                        "paper_qualification": {
+                            "counted": qualification.is_some_and(|observed| observed.is_new),
+                            "enabled": overlay_config.paper_intents_qualify,
+                            "intent_key": qualification_key,
+                            "validated_intents": qualification.map(|observed| observed.validated_intents),
+                            "observed_evaluations": qualification.map(|observed| observed.observed_evaluations),
+                            "qualified": qualification.map(|observed| observed.qualified),
+                        },
                     }),
                 )
                 .await;
@@ -4929,54 +5047,24 @@ async fn execute_if_warranted(
                 price: execution_reference_price,
             };
         }
-        let (is_new, qualified, validated_intents, observed_evaluations) = {
-            let mut current = state.0.lock().await;
-            let evaluation_count = current.evaluation_count.saturating_add(1);
-            let now = now_ts();
-            let is_new = current.paper_qualification.observe_intent(
-                &build_revision,
-                &intent_key,
-                evaluation_count,
-                now,
-                paper_policy,
-            );
-            let qualified =
-                current
-                    .paper_qualification
-                    .is_qualified(&build_revision, now, paper_policy);
-            (
-                is_new,
-                qualified,
-                current.paper_qualification.validated_intents,
-                current.paper_qualification.observed_evaluations,
-            )
-        };
-        state.persist(&PathBuf::from(&config.data_path)).await;
-        state
-            .log(
-                if is_new { "info" } else { "warn" },
-                "paper",
-                if is_new {
-                    "Paper intent passed every read-only execution gate"
-                } else {
-                    "Duplicate paper intent rejected"
+        observe_paper_intent(
+            state,
+            config,
+            &build_revision,
+            &intent_key,
+            paper_policy,
+            json!({
+                "source": "signal",
+                "live_permission": config.live_execution_enabled,
+                "profitability_qualified": profitability_qualified,
+                "live_blockers": {
+                    "operator_permission": !(config.live_execution_enabled || config.live_execution_auto_gate_enabled),
+                    "paper_qualification": !paper_qualified,
+                    "backtest_profitability": !profitability_qualified,
                 },
-                json!({
-                    "build_revision": build_revision,
-                    "intent_key": intent_key,
-                    "qualified": qualified,
-                    "live_permission": config.live_execution_enabled,
-                    "profitability_qualified": profitability_qualified,
-                    "live_blockers": {
-                        "operator_permission": !(config.live_execution_enabled || config.live_execution_auto_gate_enabled),
-                        "paper_qualification": !paper_qualified,
-                        "backtest_profitability": !profitability_qualified,
-                    },
-                    "validated_intents": validated_intents,
-                    "observed_evaluations": observed_evaluations,
-                }),
-            )
-            .await;
+            }),
+        )
+        .await;
         return ExecutionOutcome::Paper {
             amount_usd: execution_amount_usd,
             price: execution_reference_price,

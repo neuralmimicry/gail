@@ -2,6 +2,11 @@
 //!
 //! Paper mode runs every read-only freshness, balance, economics, repricing,
 //! and target-selection gate. Only the external OctoBot mutation is omitted.
+//! Regime-overlay orders recorded as paper intents count too, under their own
+//! `regime_<kind>|<venue>|<pair>|<stage>` keys, unless
+//! `trading.quantitative.regime_overlay.paper_intents_qualify` is false. They
+//! pass the same execution gates except the per-trade net-edge checks, which
+//! overlay orders never face live either.
 //! Qualification belongs to the running build revision, so deploying new code
 //! deliberately requires a fresh paper observation window.
 
