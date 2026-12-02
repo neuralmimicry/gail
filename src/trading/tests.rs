@@ -27,6 +27,8 @@ mod tests {
         ExecutedTrade, ExecutionIntentClaim, SharedTradingState, StateRestoreOutcome, TradeAction,
         TradeOverride, TradeRecordSource,
     };
+    use crate::trading::venue_assets::AssetExclusions;
+    use crate::trading::venue_tickers::DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE;
 
     // -----------------------------------------------------------------------
     // Helpers
@@ -3210,6 +3212,7 @@ mod tests {
             10,
             12.0,
             &HashMap::new(),
+            &AssetExclusions::default(),
         );
 
         assert!(
@@ -3323,6 +3326,7 @@ mod tests {
             20,
             12.0,
             &HashMap::new(),
+            &AssetExclusions::default(),
         );
         let symbols = selected
             .iter()
@@ -3370,6 +3374,7 @@ mod tests {
             20,
             12.0,
             &HashMap::new(),
+            &AssetExclusions::default(),
         );
         let symbols = selected
             .iter()
@@ -8610,13 +8615,17 @@ mod tests {
             Some(224.0),
         );
 
-        let ranked = crate::trading::rank_discovery_universe(
+        let (ranked, _) = crate::trading::rank_discovery_universe(
             &exchanges,
             &books,
             &portfolio,
             &[],
             6,
             DEC_1_NOW,
+            crate::trading::DiscoveryUniverseRules {
+                exclusions: &AssetExclusions::default(),
+                max_quote_volume_btc_multiple: DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE,
+            },
         );
         let picked = ranked
             .iter()
@@ -8636,13 +8645,17 @@ mod tests {
              listing and the lower-volume duplicate venues are all excluded"
         );
 
-        let restricted = crate::trading::rank_discovery_universe(
+        let (restricted, _) = crate::trading::rank_discovery_universe(
             &exchanges,
             &books,
             &portfolio,
             &["TAO/USDT".to_string()],
             6,
             DEC_1_NOW,
+            crate::trading::DiscoveryUniverseRules {
+                exclusions: &AssetExclusions::default(),
+                max_quote_volume_btc_multiple: DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE,
+            },
         );
         assert_eq!(
             restricted.len(),
@@ -8699,6 +8712,7 @@ mod tests {
             1,
             12.0,
             &HashMap::new(),
+            &AssetExclusions::default(),
         );
         assert_eq!(
             one.iter().map(|s| s.symbol.as_str()).collect::<Vec<_>>(),
@@ -8711,6 +8725,7 @@ mod tests {
             3,
             12.0,
             &HashMap::new(),
+            &AssetExclusions::default(),
         );
         assert_eq!(
             three.iter().map(|s| s.symbol.as_str()).collect::<Vec<_>>(),
@@ -8790,6 +8805,7 @@ mod tests {
             &HashMap::from([("binance".to_string(), server.uri())]),
             120.0,
             5.0,
+            DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE,
         );
         let config = TradingConfig {
             token_discovery_snapshot_limit: 2,
@@ -8797,13 +8813,14 @@ mod tests {
         };
         let portfolio = make_portfolio(224.0); // holds BTC
 
-        let (snapshots, source) = crate::trading::fetch_discovery_snapshots(
+        let (snapshots, source, _) = crate::trading::fetch_discovery_snapshots(
             &config,
             &octobot,
             &venue,
             &portfolio,
             &[],
             &[],
+            &AssetExclusions::default(),
         )
         .await;
         let mut symbols = snapshots
@@ -8838,13 +8855,14 @@ mod tests {
             token_discovery_snapshot_limit: 10,
             ..default_config()
         };
-        let (snapshots, source) = crate::trading::fetch_discovery_snapshots(
+        let (snapshots, source, _) = crate::trading::fetch_discovery_snapshots(
             &config,
             &octobot,
             &VenueTickerClient::disabled(),
             &OctobotPortfolio::default(),
             &[],
             &[],
+            &AssetExclusions::default(),
         )
         .await;
         assert_eq!(source, crate::trading::DiscoveryUniverseSource::RollingScan);
@@ -8923,5 +8941,561 @@ mod tests {
             ..btc.clone()
         };
         assert!((inputs(&surging).volume_ratio - 1.5).abs() < 1e-9);
+    }
+    // =======================================================================
+    // Tokenized stocks and ETFs, from the 2 Dec 2026 production logs: the
+    // first venue-ranked discovery review put Bitget's RSOXL, RAMD, RANT, RMU,
+    // RAVGO and RNVDA (tokenized stocks, RSOXL a 3x ETF) at the top with
+    // $5.7-21.8 billion of reported 24h volume, and quant-shadow targets had
+    // included Binance's TQQQB and the stablecoins TUSD and RLUSD.
+    // =======================================================================
+
+    use crate::trading::venue_assets::fixtures::{
+        DEC_2_NOW, binance_products_payload, binance_tickers_payload, bitget_symbols_payload,
+        bitget_tickers_payload,
+    };
+    use crate::trading::venue_assets::{
+        AssetExclusionReason, ExclusionCounts, parse_binance_products, parse_bitget_symbols,
+    };
+    use crate::trading::venue_tickers::{parse_binance_tickers, parse_bitget_tickers};
+
+    /// The six top-ranked discovery candidates of 2 Dec, by reported volume.
+    const DEC_2_TOP_STOCKS: [&str; 6] = [
+        "RNVDA/USDT",
+        "RMU/USDT",
+        "RANT/USDT",
+        "RAMD/USDT",
+        "RAVGO/USDT",
+        "RSOXL/USDT",
+    ];
+
+    fn dec_2_exclusions(denylist: &[&str]) -> AssetExclusions {
+        let denylist = denylist
+            .iter()
+            .map(|asset| asset.to_string())
+            .collect::<Vec<_>>();
+        let mut exclusions = AssetExclusions::from_denylist(&denylist);
+        exclusions.add_venue_book(
+            "bitget",
+            &parse_bitget_symbols(&bitget_symbols_payload(), DEC_2_NOW).unwrap(),
+        );
+        exclusions.add_venue_book(
+            "binance",
+            &parse_binance_products(&binance_products_payload(), DEC_2_NOW).unwrap(),
+        );
+        exclusions
+    }
+
+    fn dec_2_books() -> HashMap<String, std::sync::Arc<VenueTickerBook>> {
+        HashMap::from([
+            (
+                "bitget".to_string(),
+                std::sync::Arc::new(
+                    parse_bitget_tickers(&bitget_tickers_payload(), DEC_2_NOW).unwrap(),
+                ),
+            ),
+            (
+                "binance".to_string(),
+                std::sync::Arc::new(
+                    parse_binance_tickers(&binance_tickers_payload(), DEC_2_NOW).unwrap(),
+                ),
+            ),
+        ])
+    }
+
+    /// OctoBot's (ccxt's) upper-case view of the same listings.
+    fn dec_2_exchanges() -> Vec<OctobotExchange> {
+        vec![
+            listed_exchange(
+                "bitget",
+                &[
+                    "RSOXL/USDT",
+                    "RAMD/USDT",
+                    "RANT/USDT",
+                    "RMU/USDT",
+                    "RAVGO/USDT",
+                    "RNVDA/USDT",
+                    "PRESPCX/USDT",
+                    "PI/USDT",
+                    "USDGO/USDT",
+                    "RSR/USDT",
+                    "BTC/USDT",
+                    "ETH/USDT",
+                ],
+            ),
+            listed_exchange(
+                "binance",
+                &[
+                    "NVDAB/USDT",
+                    "SOXLB/USDT",
+                    "TQQQB/USDT",
+                    "BTC/USDT",
+                    "BNB/USDT",
+                    "ARB/USDT",
+                    "FRAX/USDT",
+                ],
+            ),
+        ]
+    }
+
+    fn ranked_labels(ranked: &[(String, String, f64)]) -> Vec<String> {
+        ranked
+            .iter()
+            .map(|(exchange, symbol, _)| format!("{exchange}:{symbol}"))
+            .collect()
+    }
+
+    #[test]
+    fn discovery_never_ranks_tokenized_stocks_from_real_venue_payloads() {
+        let portfolio =
+            make_portfolio_with_balances(&[("USDT", 50.0, 50.0, Some(50.0))], Some(50.0));
+        let exchanges = dec_2_exchanges();
+        let books = dec_2_books();
+
+        // Without either defence the six tokenized stocks take the top six
+        // slots, exactly as in production.
+        let (unfiltered, _) = crate::trading::rank_discovery_universe(
+            &exchanges,
+            &books,
+            &portfolio,
+            &[],
+            20,
+            DEC_2_NOW,
+            crate::trading::DiscoveryUniverseRules {
+                exclusions: &AssetExclusions::default(),
+                max_quote_volume_btc_multiple: 0.0,
+            },
+        );
+        let unfiltered = ranked_labels(&unfiltered);
+        assert_eq!(
+            unfiltered[..6],
+            DEC_2_TOP_STOCKS.map(|symbol| format!("bitget:{symbol}")),
+            "the fixture reproduces the 2 Dec ranking"
+        );
+
+        // With venue metadata and the volume bound only crypto remains.
+        let (ranked, filter) = crate::trading::rank_discovery_universe(
+            &exchanges,
+            &books,
+            &portfolio,
+            &[],
+            20,
+            DEC_2_NOW,
+            crate::trading::DiscoveryUniverseRules {
+                exclusions: &dec_2_exclusions(&[]),
+                max_quote_volume_btc_multiple: DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE,
+            },
+        );
+        assert_eq!(
+            ranked_labels(&ranked),
+            vec![
+                "binance:BTC/USDT",
+                "bitget:ETH/USDT",
+                "binance:BNB/USDT",
+                "binance:ARB/USDT",
+                "bitget:PI/USDT",
+                "binance:FRAX/USDT",
+                "bitget:RSR/USDT",
+            ],
+            "Bitget's rStocks and pre-IPO token, Binance's bStocks and the USDGO \
+             stablecoin are out; PI (area-flagged crypto), RSR, BNB and ARB stay"
+        );
+        assert_eq!(
+            filter.excluded,
+            ExclusionCounts {
+                tokenized_equity: 10,
+                ..Default::default()
+            }
+        );
+        assert_eq!(filter.implausible_volume, 0);
+
+        // The volume bound alone rejects Bitget's six (22-84x BTC) ...
+        let (volume_only, filter) = crate::trading::rank_discovery_universe(
+            &exchanges,
+            &books,
+            &portfolio,
+            &[],
+            20,
+            DEC_2_NOW,
+            crate::trading::DiscoveryUniverseRules {
+                exclusions: &AssetExclusions::default(),
+                max_quote_volume_btc_multiple: DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE,
+            },
+        );
+        let volume_only = ranked_labels(&volume_only);
+        assert_eq!(filter.implausible_volume, 6);
+        assert!(
+            DEC_2_TOP_STOCKS
+                .iter()
+                .all(|symbol| !volume_only.contains(&format!("bitget:{symbol}")))
+        );
+        // ... but Binance's stocks report plausible volume, so only the venue
+        // metadata keeps them out.
+        assert!(volume_only.contains(&"binance:NVDAB/USDT".to_string()));
+    }
+
+    #[test]
+    fn discovery_skips_a_venue_whose_listing_metadata_never_loaded() {
+        let mut exclusions = AssetExclusions::default();
+        exclusions.add_venue_book(
+            "binance",
+            &parse_binance_products(&binance_products_payload(), DEC_2_NOW).unwrap(),
+        );
+        exclusions.mark_venue_unavailable("bitget");
+        let (ranked, filter) = crate::trading::rank_discovery_universe(
+            &dec_2_exchanges(),
+            &dec_2_books(),
+            &OctobotPortfolio::default(),
+            &[],
+            20,
+            DEC_2_NOW,
+            crate::trading::DiscoveryUniverseRules {
+                exclusions: &exclusions,
+                max_quote_volume_btc_multiple: DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE,
+            },
+        );
+        assert!(
+            ranked.iter().all(|(exchange, _, _)| exchange == "binance"),
+            "{:?}",
+            ranked_labels(&ranked)
+        );
+        assert_eq!(filter.excluded.venue_metadata_unavailable, 12);
+        assert_eq!(filter.excluded.tokenized_equity, 3);
+    }
+
+    #[test]
+    fn discovery_candidates_drop_excluded_rolling_scan_rows_and_dust() {
+        // A rolling-scan fallback or a held dust balance reaches candidate
+        // selection without the ranking filter.
+        let portfolio = make_portfolio_with_balances(
+            &[
+                ("RNVDA", 0.001, 0.001, Some(0.15)),
+                ("USDT", 50.0, 50.0, Some(50.0)),
+            ],
+            Some(50.15),
+        );
+        let snapshots = vec![
+            make_snapshot("bitget", "RNVDA/USDT", 156.46, 2.7, 1.4e8),
+            make_snapshot("bitget", "RSOXL/USDT", 43.55, 7.7, 1.3e8),
+            make_snapshot("binance", "TQQQB/USDT", 52.39, 2.9, 1.3e5),
+            make_snapshot("binance", "FRAX/USDT", 0.19, -1.8, 4.0e5),
+            make_snapshot("bitget", "ETH/USDT", 1_663.0, 0.1, 1.2e5),
+        ];
+        let selected = crate::trading::select_non_portfolio_candidates_with_evidence(
+            &snapshots,
+            &portfolio,
+            20,
+            12.0,
+            &HashMap::new(),
+            &dec_2_exclusions(&["frax"]),
+        );
+        assert_eq!(
+            selected
+                .iter()
+                .map(|snapshot| snapshot.symbol.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ETH/USDT"]
+        );
+        assert_eq!(
+            crate::trading::count_unbuyable_markets(&snapshots, &dec_2_exclusions(&["frax"])),
+            ExclusionCounts {
+                denylisted: 1,
+                tokenized_equity: 3,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn evaluation_universe_drops_markets_gail_must_not_buy() {
+        let mut snapshots = vec![
+            make_snapshot("bitget", "RNVDA/USDT", 156.46, 2.7, 1.4e8),
+            make_snapshot("binance", "TQQQB/USDT", 52.39, 2.9, 1.3e5),
+            make_snapshot("binance", "ETH3L/USDT", 1.0, 5.0, 1.0e6),
+            make_snapshot("binance", "FRAX/USDT", 0.19, -1.8, 4.0e5),
+            make_snapshot("kraken", "SOL/USDT", 72.0, 1.0, 1.0e5),
+            make_snapshot("bitget", "ETH/USDT", 1_663.0, 0.1, 1.2e5),
+            make_snapshot("binance", "BTC/USDT", 59_756.0, -0.3, 2.3e4),
+        ];
+        let mut exclusions = dec_2_exclusions(&["FRAX"]);
+        exclusions.mark_venue_unavailable("kraken");
+        let counts = crate::trading::exclude_unbuyable_markets(&mut snapshots, &exclusions);
+        assert_eq!(
+            counts,
+            ExclusionCounts {
+                denylisted: 1,
+                tokenized_equity: 2,
+                leveraged_token: 1,
+                venue_metadata_unavailable: 1,
+            }
+        );
+        assert_eq!(
+            snapshots
+                .iter()
+                .map(|snapshot| format!("{}:{}", snapshot.exchange, snapshot.symbol))
+                .collect::<Vec<_>>(),
+            vec!["bitget:ETH/USDT", "binance:BTC/USDT"]
+        );
+    }
+
+    fn operator_buy_or_sell(exchange: &str, symbol: &str, action: TradeAction) -> TradeDecision {
+        let market = make_snapshot(exchange, symbol, 100.0, 5.0, 2_000_000.0);
+        let mut decision = DecisionEngine::new(0.4).decide(
+            &FuzzyEngine::new().evaluate(&bullish_inputs()),
+            &make_strong_bullish_consensus(),
+            Some(&market),
+            &make_default_state(),
+            &default_config(),
+        );
+        decision.action = action;
+        decision.exchange = exchange.to_string();
+        decision.symbol = symbol.to_string();
+        decision.amount_usd = 5.0;
+        // An operator override skips the advisory freshness and edge gates,
+        // so this reaches the asset gate whatever the signal economics.
+        decision.override_applied = true;
+        decision
+    }
+
+    async fn octobot_requests(server: &MockServer) -> usize {
+        server.received_requests().await.unwrap_or_default().len()
+    }
+
+    async fn blocked_buy_logged(state: &SharedTradingState, needle: &str) -> bool {
+        state
+            .0
+            .lock()
+            .await
+            .activity_log
+            .iter()
+            .any(|entry| entry.category == "execute" && entry.message.contains(needle))
+    }
+
+    #[tokio::test]
+    async fn no_path_buys_an_excluded_asset_but_a_held_one_can_be_sold() {
+        // OctoBot has no routes: the gate must refuse before any request.
+        let server = MockServer::start().await;
+        let client = OctobotClient::new(&server.uri(), None, 5.0);
+        let config = TradingConfig {
+            octobot_base_url: server.uri(),
+            ..default_config()
+        };
+        let state = SharedTradingState::new(100, 100);
+        let mut exclusions = dec_2_exclusions(&["FRAX"]);
+        exclusions.mark_venue_unavailable("kraken");
+        state.0.lock().await.asset_exclusions = Some(std::sync::Arc::new(exclusions));
+
+        for (exchange, symbol, reason) in [
+            (
+                "bitget",
+                "RNVDA/USDT",
+                AssetExclusionReason::TokenizedEquity,
+            ),
+            (
+                "bitget",
+                "RSOXL/USDT",
+                AssetExclusionReason::TokenizedEquity,
+            ),
+            (
+                "binance",
+                "TQQQB/USDT",
+                AssetExclusionReason::TokenizedEquity,
+            ),
+            (
+                "binance",
+                "ETH3L/USDT",
+                AssetExclusionReason::LeveragedToken,
+            ),
+            ("binance", "FRAX/USDT", AssetExclusionReason::Denylisted),
+            (
+                "kraken",
+                "BTC/USDT",
+                AssetExclusionReason::VenueMetadataUnavailable,
+            ),
+        ] {
+            for action in [TradeAction::Buy, TradeAction::StrongBuy] {
+                let outcome = super::super::execute_if_warranted(
+                    &client,
+                    &operator_buy_or_sell(exchange, symbol, action),
+                    &state,
+                    &config,
+                    None,
+                )
+                .await;
+                assert_eq!(outcome, crate::trading::ExecutionOutcome::NotExecuted);
+            }
+            assert!(
+                blocked_buy_logged(
+                    &state,
+                    &format!("Buy of {symbol} on {exchange} blocked: {reason}")
+                )
+                .await,
+                "{symbol} on {exchange}"
+            );
+        }
+        assert_eq!(
+            octobot_requests(&server).await,
+            0,
+            "no excluded buy reached OctoBot, not even for a balance check"
+        );
+
+        // Control: a crypto buy passes the gate and goes on to OctoBot.
+        let _ = super::super::execute_if_warranted(
+            &client,
+            &operator_buy_or_sell("binance", "BTC/USDT", TradeAction::Buy),
+            &state,
+            &config,
+            None,
+        )
+        .await;
+        assert!(!blocked_buy_logged(&state, "Buy of BTC/USDT on binance blocked").await);
+        let after_crypto_buy = octobot_requests(&server).await;
+        assert!(after_crypto_buy > 0, "the crypto buy went on to OctoBot");
+
+        // A held tokenized stock may still be sold.
+        let _ = super::super::execute_if_warranted(
+            &client,
+            &operator_buy_or_sell("bitget", "RNVDA/USDT", TradeAction::Sell),
+            &state,
+            &config,
+            None,
+        )
+        .await;
+        assert!(
+            octobot_requests(&server).await > after_crypto_buy,
+            "the sell went on to OctoBot's balance checks"
+        );
+        assert!(
+            !state
+                .0
+                .lock()
+                .await
+                .activity_log
+                .iter()
+                .any(|entry| entry.message.contains("Sell") && entry.message.contains("blocked:")),
+        );
+    }
+
+    #[tokio::test]
+    async fn execution_gate_applies_the_denylist_before_venue_metadata_is_installed() {
+        let server = MockServer::start().await;
+        let client = OctobotClient::new(&server.uri(), None, 5.0);
+        let mut config = TradingConfig {
+            octobot_base_url: server.uri(),
+            excluded_base_assets: vec![" rnvda ".to_string()],
+            ..default_config()
+        };
+        config.normalize();
+        let state = SharedTradingState::new(100, 100);
+        assert!(state.0.lock().await.asset_exclusions.is_none());
+        for (symbol, reason) in [
+            ("RNVDA/USDT", AssetExclusionReason::Denylisted),
+            ("BTC3L/USDT", AssetExclusionReason::LeveragedToken),
+        ] {
+            let outcome = super::super::execute_if_warranted(
+                &client,
+                &operator_buy_or_sell("bitget", symbol, TradeAction::Buy),
+                &state,
+                &config,
+                None,
+            )
+            .await;
+            assert_eq!(outcome, crate::trading::ExecutionOutcome::NotExecuted);
+            assert!(
+                blocked_buy_logged(
+                    &state,
+                    &format!("Buy of {symbol} on bitget blocked: {reason}")
+                )
+                .await
+            );
+        }
+        assert_eq!(octobot_requests(&server).await, 0);
+    }
+
+    #[test]
+    fn exclusion_and_volume_bound_settings_are_validated() {
+        let defaults = TradingConfig::default();
+        assert!(defaults.excluded_base_assets.is_empty());
+        assert_eq!(
+            defaults.venue_max_quote_volume_btc_multiple,
+            DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE
+        );
+        assert_eq!(
+            defaults
+                .venue_asset_metadata_endpoints
+                .get("bitget")
+                .map(String::as_str),
+            Some("https://api.bitget.com")
+        );
+        assert_eq!(
+            defaults
+                .venue_asset_metadata_endpoints
+                .get("binance")
+                .map(String::as_str),
+            Some("https://www.binance.com")
+        );
+
+        let mut cfg = TradingConfig {
+            excluded_base_assets: vec![
+                " rnvda ".to_string(),
+                "RNVDA".to_string(),
+                "RSOXL/USDT".to_string(),
+                String::new(),
+                "tqqqb".to_string(),
+            ],
+            venue_max_quote_volume_btc_multiple: f64::NAN,
+            ..TradingConfig::default()
+        };
+        cfg.normalize();
+        assert_eq!(cfg.excluded_base_assets, vec!["RNVDA", "TQQQB"]);
+        assert_eq!(
+            cfg.venue_max_quote_volume_btc_multiple,
+            DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE
+        );
+        for (configured, normalised) in [
+            (0.5, 1.0),
+            (0.0, 0.0),
+            (-3.0, 0.0),
+            (3.0, 3.0),
+            (5_000.0, 1_000.0),
+            (f64::INFINITY, DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE),
+        ] {
+            let mut cfg = TradingConfig {
+                venue_max_quote_volume_btc_multiple: configured,
+                ..TradingConfig::default()
+            };
+            cfg.normalize();
+            assert_eq!(
+                cfg.venue_max_quote_volume_btc_multiple, normalised,
+                "{configured}"
+            );
+        }
+
+        // The shipped gail.yaml documents the keys with the code defaults.
+        let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/gail.yaml"))
+            .expect("gail.yaml");
+        let document: serde_yaml::Value = serde_yaml::from_str(&raw).unwrap();
+        let mut section = serde_yaml::Mapping::new();
+        for key in [
+            "excluded_base_assets",
+            "venue_max_quote_volume_btc_multiple",
+            "venue_asset_metadata_endpoints",
+        ] {
+            let value = document["trading"][key].clone();
+            assert!(!value.is_null(), "gail.yaml documents trading.{key}");
+            section.insert(key.into(), value);
+        }
+        let mut shipped: TradingConfig =
+            serde_yaml::from_value(serde_yaml::Value::Mapping(section)).unwrap();
+        shipped.normalize();
+        assert_eq!(shipped.excluded_base_assets, defaults.excluded_base_assets);
+        assert_eq!(
+            shipped.venue_max_quote_volume_btc_multiple,
+            defaults.venue_max_quote_volume_btc_multiple
+        );
+        assert_eq!(
+            shipped.venue_asset_metadata_endpoints,
+            defaults.venue_asset_metadata_endpoints
+        );
     }
 }

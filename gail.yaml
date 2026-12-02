@@ -309,6 +309,27 @@ trading:
     bitget: "https://api.bitget.com"
   venue_ticker_refresh_seconds: 300
   venue_ticker_timeout_seconds: 10
+  # Gail trades crypto spot only. Bitget and Binance also list tokenized stocks
+  # and ETFs as /USDT spot pairs that look like crypto to OctoBot (Bitget rNVDA
+  # is RNVDA/USDT; Binance's NVIDIA bStock is NVDAB/USDT). No path may buy one:
+  # each venue's public listing metadata identifies them (Bitget spot symbols:
+  # lower-case-prefixed baseCoin with areaSymbol "yes"; Binance product
+  # listing: tag "bStocks"). Until a configured venue's metadata has loaded
+  # once, nothing on that venue may be bought. Held excluded assets can still
+  # be sold. Remove a venue here, or set its URL to "", to trade it without
+  # metadata (denylist and leveraged-token rule only).
+  venue_asset_metadata_endpoints:
+    binance: "https://www.binance.com"
+    bitget: "https://api.bitget.com"
+  # Further base assets no path may buy, on any venue or quote, e.g. [RNVDA].
+  # Asset codes only (1-32 letters/digits); a pair such as RNVDA/USDT is
+  # rejected with a warning.
+  excluded_base_assets: []
+  # A ticker whose 24h quote volume exceeds this multiple of the same venue's
+  # BTC/USDT quote volume is not ranked by discovery and its volume is not
+  # used (on 2 Dec 2026 Bitget's top-ranked tokenized stocks reported 22-84x).
+  # Clamped 1-1000; 0 disables.
+  venue_max_quote_volume_btc_multiple: 2.0
   portfolio_pruning_enabled: true
   portfolio_pruning_interval_seconds: 1800
   portfolio_pruning_min_holding_usd: 0

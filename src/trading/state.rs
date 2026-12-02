@@ -23,6 +23,7 @@ use super::quantitative::calibration::MultiHorizonCalibrationState;
 use super::quantitative::regime::{OverlayActionKind, RegimeOverlayState};
 use super::quantitative::sleeves::{AlphaSleevesState, LlmRiskOverlayState};
 use super::quantitative::telemetry::ExecutionTelemetryState;
+use super::venue_assets::AssetExclusions;
 use crate::{adaptive_schema, adaptive_schema::AdaptiveApiSchema, api_issues};
 
 /// Reads of an existing state file attempted before an I/O error is treated
@@ -410,6 +411,13 @@ pub struct TradingState {
     /// replaces state Gail was unable to read. Runtime-only.
     #[serde(skip)]
     unmoved_unreadable_state: Option<PathBuf>,
+    /// Assets no path may buy (configured denylist, venue-identified tokenized
+    /// equities, leveraged tokens, venues whose metadata has not loaded). The
+    /// evaluation loop installs a fail-closed set at startup and refreshes it
+    /// at every evaluation and review; the execution gate reads it.
+    /// Runtime-only.
+    #[serde(skip)]
+    pub asset_exclusions: Option<Arc<AssetExclusions>>,
 }
 
 impl TradingState {
@@ -474,6 +482,7 @@ impl TradingState {
             regime_overlay: RegimeOverlayState::default(),
             state_restore_failure: None,
             unmoved_unreadable_state: None,
+            asset_exclusions: None,
         }
     }
 

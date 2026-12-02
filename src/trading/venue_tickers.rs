@@ -42,6 +42,15 @@ pub const VENUE_TICKER_MAX_PRICE_DIVERGENCE: f64 = 0.05;
 /// After a failed refresh, wait this long before asking the venue again.
 const VENUE_TICKER_RETRY_SECONDS: f64 = 60.0;
 
+/// Default largest plausible 24h quote volume of one pair, as a multiple of
+/// the same venue's BTC/USDT quote volume (`trading.venue_max_quote_volume_btc_multiple`).
+/// BTC/USDT is the most liquid crypto pair on every supported venue: on
+/// 2 Dec 2026 no other non-stablecoin pair on Binance or Bitget exceeded its
+/// quote volume (ETH/USDT came closest at 0.81x on Bitget; Binance's
+/// USDC/USDT stablecoin pair reached 1.28x). On Bitget, 250 of the 3,093
+/// tokenized-stock pairs reported more than 2x, up to 91x (RQQQ/USDT).
+pub const DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE: f64 = 2.0;
+
 fn now_ts() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -86,6 +95,26 @@ impl VenueTickerBook {
 
     pub fn is_empty(&self) -> bool {
         self.tickers.is_empty()
+    }
+
+    /// The venue's BTC/USDT 24h quote volume, or BTC/USDC's when it lists no
+    /// BTC/USDT: the scale against which other pairs' volume is judged.
+    pub fn btc_quote_volume(&self) -> Option<f64> {
+        ["BTC/USDT", "BTC/USDC"].iter().find_map(|symbol| {
+            self.get(symbol)?
+                .quote_volume_24h
+                .filter(|volume| volume.is_finite() && *volume > 0.0)
+        })
+    }
+
+    /// Largest plausible 24h quote volume on this venue: `multiple` times
+    /// BTC's. `None` when the check is disabled (`multiple <= 0`) or the venue
+    /// has no BTC reference, in which case no volume is rejected.
+    pub fn quote_volume_cap(&self, multiple: f64) -> Option<f64> {
+        if !(multiple.is_finite() && multiple > 0.0) {
+            return None;
+        }
+        self.btc_quote_volume().map(|btc| btc * multiple)
     }
 
     #[cfg(test)]
@@ -262,10 +291,19 @@ pub fn default_venue_ticker_endpoints() -> HashMap<String, String> {
     ])
 }
 
+/// Whether a quote volume is within `cap` (see
+/// [`VenueTickerBook::quote_volume_cap`]); always true without a cap.
+pub fn quote_volume_is_plausible(quote_volume: f64, cap: Option<f64>) -> bool {
+    cap.is_none_or(|cap| quote_volume <= cap)
+}
+
 /// Why a ticker did or did not fill a snapshot's missing statistics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VenueEnrichment {
     Filled,
+    /// Price statistics were filled, but the quote volume exceeded the venue's
+    /// plausibility cap, so neither volume was copied.
+    FilledWithoutVolume,
     /// The ticker is older than [`VENUE_TICKER_MAX_AGE_SECONDS`] or in the future.
     Stale,
     /// The ticker's last price is not this market's price, or the snapshot has
@@ -281,10 +319,13 @@ pub enum VenueEnrichment {
 /// mismatched pair or old price cannot leak another market's statistics into
 /// this row. Bid, ask and depth are deliberately not copied: they feed the
 /// execution cost model, which stays on OctoBot data and its fallbacks.
+/// A quote volume above `quote_volume_cap` is not copied (nor the base volume
+/// it came with), so an implausible figure cannot inflate a liquidity score.
 pub fn enrich_snapshot_with_ticker(
     snapshot: &mut MarketSnapshot,
     ticker: &VenueTicker,
     now: f64,
+    quote_volume_cap: Option<f64>,
 ) -> VenueEnrichment {
     let age = now - ticker.observed_at;
     if !(-60.0..=VENUE_TICKER_MAX_AGE_SECONDS).contains(&age) {
@@ -304,9 +345,15 @@ pub fn enrich_snapshot_with_ticker(
     snapshot.price_change_pct_24h = snapshot
         .price_change_pct_24h
         .or(ticker.price_change_pct_24h);
-    snapshot.volume_24h = snapshot.volume_24h.or(ticker.base_volume_24h);
     snapshot.high_24h = snapshot.high_24h.or(ticker.high_24h);
     snapshot.low_24h = snapshot.low_24h.or(ticker.low_24h);
+    let volume_plausible = ticker
+        .quote_volume_24h
+        .is_none_or(|volume| quote_volume_is_plausible(volume, quote_volume_cap));
+    if !volume_plausible {
+        return VenueEnrichment::FilledWithoutVolume;
+    }
+    snapshot.volume_24h = snapshot.volume_24h.or(ticker.base_volume_24h);
     snapshot.microstructure.quote_volume_24h = snapshot
         .microstructure
         .quote_volume_24h
@@ -319,6 +366,9 @@ pub fn enrich_snapshot_with_ticker(
 pub struct VenueEnrichmentSummary {
     pub snapshots: usize,
     pub filled: usize,
+    /// Filled rows whose venue quote volume exceeded the plausibility cap
+    /// and was therefore not copied (also counted in `filled`).
+    pub implausible_volume: usize,
     pub unsupported_venue: usize,
     /// The venue's ticker list could not be fetched (or is too old).
     pub venue_unavailable: usize,
@@ -339,6 +389,8 @@ pub struct VenueTickerClient {
     client: Client,
     endpoints: Arc<HashMap<String, (VenueApi, String)>>,
     ttl_seconds: f64,
+    /// See [`DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE`]; `0` disables the check.
+    max_quote_volume_btc_multiple: f64,
     /// One lock per venue: concurrent callers share a single refresh instead of
     /// each downloading the full ticker list.
     cache: Arc<HashMap<String, Arc<Mutex<VenueCacheEntry>>>>,
@@ -352,6 +404,7 @@ impl VenueTickerClient {
         endpoints: &HashMap<String, String>,
         ttl_seconds: f64,
         timeout_seconds: f64,
+        max_quote_volume_btc_multiple: f64,
     ) -> Self {
         let endpoints = if enabled {
             endpoints
@@ -383,12 +436,13 @@ impl VenueTickerClient {
             client,
             endpoints: Arc::new(endpoints),
             ttl_seconds: ttl_seconds.max(1.0),
+            max_quote_volume_btc_multiple,
             cache: Arc::new(cache),
         }
     }
 
     pub fn disabled() -> Self {
-        Self::new(false, &HashMap::new(), 1.0, 1.0)
+        Self::new(false, &HashMap::new(), 1.0, 1.0, 0.0)
     }
 
     pub fn supports(&self, exchange: &str) -> bool {
@@ -480,8 +534,13 @@ impl VenueTickerClient {
                 summary.not_listed += 1;
                 continue;
             };
-            match enrich_snapshot_with_ticker(snapshot, ticker, now) {
+            let cap = book.quote_volume_cap(self.max_quote_volume_btc_multiple);
+            match enrich_snapshot_with_ticker(snapshot, ticker, now, cap) {
                 VenueEnrichment::Filled => summary.filled += 1,
+                VenueEnrichment::FilledWithoutVolume => {
+                    summary.filled += 1;
+                    summary.implausible_volume += 1;
+                }
                 VenueEnrichment::Stale => summary.stale += 1,
                 VenueEnrichment::PriceMismatch => summary.price_mismatch += 1,
             }
@@ -570,7 +629,8 @@ mod tests {
     fn enrichment_fills_only_gaps_and_never_execution_inputs() {
         let mut row = snapshot("BTC/USDT", 60_280.0);
         row.price_change_pct_24h = Some(3.7);
-        let outcome = enrich_snapshot_with_ticker(&mut row, &ticker(60_289.0, 1_000.0), 1_030.0);
+        let outcome =
+            enrich_snapshot_with_ticker(&mut row, &ticker(60_289.0, 1_000.0), 1_030.0, None);
         assert_eq!(outcome, VenueEnrichment::Filled);
         assert_eq!(
             row.price_change_pct_24h,
@@ -598,7 +658,7 @@ mod tests {
         // A ticker priced 35 % away is another market or an old price; its
         // statistics must not be attributed to this pair.
         let mut row = snapshot("XRP/USDT", 0.95);
-        let outcome = enrich_snapshot_with_ticker(&mut row, &ticker(1.47, 1_000.0), 1_030.0);
+        let outcome = enrich_snapshot_with_ticker(&mut row, &ticker(1.47, 1_000.0), 1_030.0, None);
         assert_eq!(outcome, VenueEnrichment::PriceMismatch);
         assert_eq!(row.volume_24h, None);
         assert_eq!(row.price_change_pct_24h, None);
@@ -608,16 +668,79 @@ mod tests {
             &mut row,
             &ticker(60_289.0, 1_000.0),
             1_000.0 + VENUE_TICKER_MAX_AGE_SECONDS + 1.0,
+            None,
         );
         assert_eq!(outcome, VenueEnrichment::Stale);
         assert_eq!(row.microstructure.quote_volume_24h, None);
 
         let mut unpriced = snapshot("BTC/USDT", 0.0);
         assert_eq!(
-            enrich_snapshot_with_ticker(&mut unpriced, &ticker(60_289.0, 1_000.0), 1_030.0),
+            enrich_snapshot_with_ticker(&mut unpriced, &ticker(60_289.0, 1_000.0), 1_030.0, None),
             VenueEnrichment::PriceMismatch,
             "without a reference price the ticker cannot be checked"
         );
+    }
+
+    /// Regression: on 2 Dec 2026 Bitget reported $21.8 billion of 24h volume
+    /// for its tokenized NVIDIA stock (rNVDA) against $0.26 billion for
+    /// BTC/USDT. Such a figure must not reach a snapshot's liquidity inputs.
+    #[test]
+    fn enrichment_withholds_volume_above_the_btc_multiple_cap() {
+        use crate::trading::venue_assets::fixtures::{DEC_2_NOW, bitget_tickers_payload};
+
+        let book = parse_bitget_tickers(&bitget_tickers_payload(), DEC_2_NOW).unwrap();
+        assert_eq!(book.btc_quote_volume(), Some(260_184_651.199971));
+        let cap = book.quote_volume_cap(DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE);
+        assert_eq!(cap, Some(2.0 * 260_184_651.199971));
+        assert_eq!(book.quote_volume_cap(0.0), None, "0 disables the check");
+        assert_eq!(book.quote_volume_cap(f64::NAN), None);
+
+        let mut stock = MarketSnapshot {
+            fetched_at: DEC_2_NOW,
+            ..snapshot("RNVDA/USDT", 156.4)
+        };
+        let ticker = book.get("RNVDA/USDT").unwrap();
+        assert_eq!(
+            enrich_snapshot_with_ticker(&mut stock, ticker, DEC_2_NOW, cap),
+            VenueEnrichment::FilledWithoutVolume
+        );
+        assert_eq!(stock.microstructure.quote_volume_24h, None);
+        assert_eq!(stock.volume_24h, None, "the base volume is withheld too");
+        assert!(
+            stock.price_change_pct_24h.is_some(),
+            "price statistics are still filled"
+        );
+
+        let mut eth = MarketSnapshot {
+            fetched_at: DEC_2_NOW,
+            ..snapshot("ETH/USDT", 1_663.0)
+        };
+        assert_eq!(
+            enrich_snapshot_with_ticker(&mut eth, book.get("ETH/USDT").unwrap(), DEC_2_NOW, cap),
+            VenueEnrichment::Filled
+        );
+        assert_eq!(eth.microstructure.quote_volume_24h, Some(211_369_697.345_8));
+    }
+
+    #[test]
+    fn btc_reference_falls_back_to_usdc_and_is_optional() {
+        let usdc_only = VenueTickerBook::from_entries(
+            1_000.0,
+            [("BTC/USDC".to_string(), ticker(60_000.0, 1_000.0))],
+        );
+        assert_eq!(usdc_only.btc_quote_volume(), Some(289_305_747.1));
+        let no_btc = VenueTickerBook::from_entries(
+            1_000.0,
+            [("ETH/USDT".to_string(), ticker(1_600.0, 1_000.0))],
+        );
+        assert_eq!(no_btc.btc_quote_volume(), None);
+        assert_eq!(
+            no_btc.quote_volume_cap(DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE),
+            None,
+            "without a reference no volume is rejected"
+        );
+        assert!(quote_volume_is_plausible(9.0e12, None));
+        assert!(!quote_volume_is_plausible(3.0, Some(2.0)));
     }
 
     #[tokio::test]
@@ -637,6 +760,7 @@ mod tests {
             ]),
             120.0,
             1.0,
+            DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE,
         );
         assert!(client.supports("binance"));
         assert!(
@@ -684,6 +808,7 @@ mod tests {
             &HashMap::from([("binance".to_string(), server.uri())]),
             120.0,
             5.0,
+            DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE,
         );
         let mut rows = vec![
             MarketSnapshot {

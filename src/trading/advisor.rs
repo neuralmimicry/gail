@@ -1554,6 +1554,84 @@ fn signal_to_action(signal: f64) -> String {
     .to_string()
 }
 
+/// An adviser buy recommendation rejected because its target is an asset
+/// Gail must never buy.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RejectedAdvisoryTarget {
+    pub provider: String,
+    pub model: Option<String>,
+    pub action: String,
+    pub target_symbol: String,
+    pub reason: String,
+}
+
+/// Turn every buy recommendation whose `target_symbol` names an excluded asset
+/// (`excluded` returns why) into a hold, and re-aggregate the consensus.
+///
+/// The advisory prompt lists only buyable markets, but an adviser can still
+/// name a tokenized stock from its own knowledge. Dropping only the target
+/// would let that buy signal drive a buy of some other market; as a hold it
+/// adds no buy pressure and cannot lock the decision market. Sell and hold
+/// advice is left alone, so a held excluded asset can still be sold.
+pub fn neutralise_excluded_buy_targets<F, R>(
+    consensus: AiConsensus,
+    excluded: F,
+) -> (AiConsensus, Vec<RejectedAdvisoryTarget>)
+where
+    F: Fn(&str) -> Option<R>,
+    R: std::fmt::Display,
+{
+    let mut advices = consensus.advices.clone();
+    let mut rejected = Vec::new();
+    for advice in advices.iter_mut().filter(|advice| advice.parsed_ok) {
+        if action_to_signal(&advice.action) <= 0.0 {
+            continue;
+        }
+        let Some(target) = advice
+            .target_symbol
+            .as_deref()
+            .map(str::trim)
+            .filter(|target| !target.is_empty())
+        else {
+            continue;
+        };
+        let Some(reason) = excluded(target) else {
+            continue;
+        };
+        rejected.push(RejectedAdvisoryTarget {
+            provider: advice.provider.clone(),
+            model: advice.model.clone(),
+            action: advice.action.clone(),
+            target_symbol: target.to_string(),
+            reason: reason.to_string(),
+        });
+        advice.risk_flags.push(format!("excluded_target:{reason}"));
+        advice.reasoning = format!(
+            "[Gail: {} of {target} rejected, {reason}; treated as hold] {}",
+            advice.action, advice.reasoning
+        );
+        advice.action = "hold".to_string();
+    }
+    if rejected.is_empty() {
+        return (consensus, rejected);
+    }
+    let inferred = consensus
+        .vote_distribution
+        .get("single_market_target_inferred")
+        .cloned();
+    let mut neutralised = aggregate_consensus(advices, consensus.failures);
+    if let Some(object) = neutralised.vote_distribution.as_object_mut() {
+        if let Some(inferred) = inferred {
+            object.insert("single_market_target_inferred".to_string(), inferred);
+        }
+        object.insert(
+            "excluded_targets_rejected".to_string(),
+            json!(rejected.len()),
+        );
+    }
+    (neutralised, rejected)
+}
+
 fn aggregate_consensus(advices: Vec<AiAdvice>, failures: usize) -> AiConsensus {
     let responders = advices.iter().filter(|a| a.parsed_ok).count();
     if responders == 0 {
@@ -1885,6 +1963,60 @@ mod tests {
             explicit_null.parsed_ok,
             "an explicit null keeps its meaning"
         );
+    }
+
+    /// Regression: an adviser can name a tokenized stock (Bitget `rNVDA`,
+    /// unified `RNVDA/USDT`) from its own knowledge. That buy must not add buy
+    /// pressure or lock the decision market; a sell of it is left alone.
+    #[test]
+    fn excluded_buy_targets_become_holds_and_sells_are_kept() {
+        let mut stock_buy = advice("strong_buy", 0.9, 1.0, 0.2);
+        stock_buy.target_symbol = Some("RNVDA/USDT".to_string());
+        let mut stock_sell = advice("sell", 0.8, 1.0, 0.2);
+        stock_sell.target_symbol = Some("RSOXL/USDT".to_string());
+        let coin_buy = advice("buy", 0.8, 1.0, 0.2);
+        let excluded = |target: &str| {
+            let target = target.to_ascii_uppercase();
+            (target.starts_with("RNVDA") || target.starts_with("RSOXL"))
+                .then_some("tokenized_equity")
+        };
+        let original = aggregate_consensus(vec![stock_buy, stock_sell, coin_buy], 0);
+
+        let (neutralised, rejected) = neutralise_excluded_buy_targets(original.clone(), excluded);
+        assert_eq!(
+            rejected,
+            vec![RejectedAdvisoryTarget {
+                provider: "test".to_string(),
+                model: Some("model".to_string()),
+                action: "strong_buy".to_string(),
+                target_symbol: "RNVDA/USDT".to_string(),
+                reason: "tokenized_equity".to_string(),
+            }]
+        );
+        let stock = &neutralised.advices[0];
+        assert_eq!(stock.action, "hold");
+        assert!(
+            stock
+                .risk_flags
+                .contains(&"excluded_target:tokenized_equity".to_string())
+        );
+        assert_eq!(neutralised.advices[1].action, "sell", "a sell is kept");
+        assert_eq!(neutralised.advices[2].action, "buy");
+        assert!(
+            neutralised.signal < original.signal,
+            "the stock buy no longer adds buy pressure ({} vs {})",
+            neutralised.signal,
+            original.signal
+        );
+        assert_eq!(
+            neutralised.vote_distribution["excluded_targets_rejected"],
+            1
+        );
+
+        let (untouched, none) =
+            neutralise_excluded_buy_targets(original.clone(), |_: &str| None::<&str>);
+        assert!(none.is_empty());
+        assert_eq!(untouched.signal, original.signal);
     }
 
     #[test]

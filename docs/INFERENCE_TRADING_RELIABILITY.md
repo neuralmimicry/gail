@@ -267,7 +267,10 @@ and a matching in-progress count.
 | `trading.venue_tickers_enabled` | `true` | Read public venue bulk 24h tickers for missing statistics and discovery ranking. |
 | `trading.venue_ticker_endpoints` | binance, bitget | Exchange name to public market-data API base URL. |
 | `trading.venue_ticker_refresh_seconds` | `300` | Reuse a venue ticker list this long (clamped 10-300). |
-| `trading.venue_ticker_timeout_seconds` | `10` | HTTP timeout for one bulk ticker request. |
+| `trading.venue_ticker_timeout_seconds` | `10` | HTTP timeout for one bulk ticker request (also used for listing metadata). |
+| `trading.venue_max_quote_volume_btc_multiple` | `2` | Reject a ticker's 24h quote volume above this multiple of the venue's BTC/USDT volume from discovery ranking and snapshot volumes (clamped 1-1,000; `0` disables). |
+| `trading.venue_asset_metadata_endpoints` | binance (www.binance.com), bitget (api.bitget.com) | Public listing metadata that identifies tokenized stocks and ETFs. Nothing on a listed venue may be bought until its metadata has loaded; `""` disables a venue. See [Crypto-only universe](trading-history-validation.md#crypto-only-universe-tokenized-stocks-and-etfs). |
+| `trading.excluded_base_assets` | `[]` | Further base assets no path may buy, on any venue (1-32 letters or digits; pairs are rejected). Held ones can still be sold. |
 | `trading.min_trade_interval_seconds` | `120` | Recent equivalent-fill cooldown. |
 | `trading.quantitative.regime_overlay.enabled` | `false` | Book-level trend overlay; see [Trading regime overlay](trading-regime-overlay.md). |
 | `trading.quantitative.regime_overlay.rule` | `close_above_sma` | `close_above_sma` or `tsmom`. |

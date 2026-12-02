@@ -5,8 +5,13 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use tracing::warn;
+
 use super::quantitative::QuantitativeConfig;
-use super::venue_tickers::default_venue_ticker_endpoints;
+use super::venue_assets::{
+    MAX_EXCLUDED_BASE_ASSETS, default_venue_asset_endpoints, normalize_excluded_base_assets,
+};
+use super::venue_tickers::{DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE, default_venue_ticker_endpoints};
 
 /// Configuration for the Gail crypto-trading bridge.
 ///
@@ -111,6 +116,30 @@ pub struct TradingConfig {
 
     /// HTTP timeout for one bulk venue ticker request.
     pub venue_ticker_timeout_seconds: f64,
+
+    /// Largest plausible 24h quote volume of one pair, as a multiple of the
+    /// same venue's BTC/USDT quote volume. A ticker above it is not ranked by
+    /// discovery and its volume is not copied into a snapshot. On 2 Dec 2026
+    /// Bitget reported $5.7-21.8 billion for its tokenized stocks against
+    /// $0.26 billion for BTC/USDT, and they took the top discovery slots.
+    /// Clamped to 1-1,000; `0` disables the check.
+    pub venue_max_quote_volume_btc_multiple: f64,
+
+    /// Base assets no path may buy, on any venue or quote (case-insensitive
+    /// codes such as `RNVDA`). They can still be sold when held. Venue listing
+    /// metadata already excludes tokenized stocks and ETFs, and leveraged
+    /// tokens are excluded by pattern; this list is for anything else.
+    /// Entries that are not 1-32 alphanumeric characters, such as a pair
+    /// `RNVDA/USDT`, are rejected with a warning.
+    pub excluded_base_assets: Vec<String>,
+
+    /// OctoBot exchange name -> public listing-metadata API base URL, used to
+    /// identify tokenized stocks and ETFs. Only venues with a parser
+    /// (`binance`: www.binance.com product listing, `bitget`: api.bitget.com
+    /// spot symbols) are used. Until a configured venue's metadata has loaded
+    /// once, nothing on that venue may be bought. Remove a venue, or set its
+    /// URL to "", to trade it without metadata (denylist only).
+    pub venue_asset_metadata_endpoints: HashMap<String, String>,
 
     /// Enable periodic pruning review of currently held non-stable assets.
     pub portfolio_pruning_enabled: bool,
@@ -453,6 +482,9 @@ impl Default for TradingConfig {
             venue_ticker_endpoints: default_venue_ticker_endpoints(),
             venue_ticker_refresh_seconds: 300.0,
             venue_ticker_timeout_seconds: 10.0,
+            venue_max_quote_volume_btc_multiple: DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE,
+            excluded_base_assets: Vec::new(),
+            venue_asset_metadata_endpoints: default_venue_asset_endpoints(),
             portfolio_pruning_enabled: true,
             portfolio_pruning_interval_seconds: 1_800,
             portfolio_pruning_min_holding_usd: 0.0,
@@ -608,6 +640,25 @@ impl TradingConfig {
         } else {
             10.0
         };
+        self.venue_max_quote_volume_btc_multiple =
+            if !self.venue_max_quote_volume_btc_multiple.is_finite() {
+                DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE
+            } else if self.venue_max_quote_volume_btc_multiple <= 0.0 {
+                0.0
+            } else {
+                self.venue_max_quote_volume_btc_multiple.clamp(1.0, 1_000.0)
+            };
+        let (excluded_base_assets, rejected) =
+            normalize_excluded_base_assets(&self.excluded_base_assets);
+        if !rejected.is_empty() {
+            warn!(
+                ?rejected,
+                "trading.excluded_base_assets: ignored entries that are not 1-32 alphanumeric \
+                 base-asset codes (name the asset, e.g. RNVDA, not a pair), or beyond {} entries",
+                MAX_EXCLUDED_BASE_ASSETS
+            );
+        }
+        self.excluded_base_assets = excluded_base_assets;
         self.portfolio_pruning_interval_seconds = self.portfolio_pruning_interval_seconds.max(60);
         self.portfolio_pruning_min_holding_usd = self.portfolio_pruning_min_holding_usd.max(0.0);
         self.portfolio_pruning_candidate_pool_size =
