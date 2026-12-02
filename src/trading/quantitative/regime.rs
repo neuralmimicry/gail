@@ -1,0 +1,1714 @@
+//! Book-level trend/regime overlay: hold a coin only while its own daily trend
+//! is up, otherwise hold USDT.
+//!
+//! Research on public Bitget daily bars from 2019 to November 2026 found that
+//! per-trade signals have no edge after costs, while a simple per-coin trend
+//! filter evaluated on the daily close improved both return and drawdown for
+//! most coins and for Gail's own book (see `docs/trading-regime-overlay.md`).
+//! This module holds the parts of that rule that need no I/O:
+//!
+//! * [`evaluate_regime`]: completed daily bars to `on`, `off` or `unknown`.
+//!   It mirrors `regime.py` from the research: `close_above_sma` compares the
+//!   latest completed close with the simple mean of the last `lookback` closes
+//!   (that close included, strict `>`), `tsmom` compares it with the close
+//!   `lookback` bars earlier (strict `> 0`). There is no hysteresis, because
+//!   the research rule had none.
+//! * [`RegimeOverlayConfig`]: the `trading.quantitative.regime_overlay`
+//!   section, validated and clamped like the rest of the trading config.
+//! * [`RegimeOverlayState`]: per-asset signals, switch history and the
+//!   recorded pre-exit sleeve size, persisted in `TradingState`.
+//! * [`RegimeOverlayState::plan_actions`]: staged exits of `off` holdings and
+//!   staged re-entries of assets that turned back `on`.
+//!
+//! An `unknown` signal never causes an action. It is the state whenever the
+//! data cannot support a decision: fewer completed bars than the rule needs,
+//! a gap in the daily series, a newest bar that is older than the venue should
+//! have published, or a failed fetch.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// Seconds in one daily bar.
+pub const DAY_SECONDS: f64 = 86_400.0;
+
+/// The newest completed bar may close this long before the next bar should
+/// have completed, to allow for venue publication lag. Older data is stale.
+pub const MAX_BAR_PUBLICATION_LAG_SECONDS: f64 = 6.0 * 3_600.0;
+
+/// Completed daily bars requested for every evaluation, even when the rule
+/// needs fewer. Fifty-bar lookbacks keep ten bars of slack for gaps.
+pub const MIN_FETCHED_DAILY_BARS: usize = 60;
+
+/// Two bars whose open times differ by more than this from one day are not
+/// consecutive.
+const BAR_SPACING_TOLERANCE_SECONDS: f64 = 1.0;
+
+/// The weekly cadence acts on the bar that closes on this UTC weekday
+/// (0 = Monday).
+const WEEKLY_ANCHOR_WEEKDAY: i64 = 0;
+
+/// After an overlay order made no progress (an execution gate stopped it, or
+/// a live-mode order was held back as a paper intent), that asset's next
+/// order waits this long. A closed live gate therefore produces one log line
+/// per asset every half hour, not one per evaluation tick.
+pub const NO_PROGRESS_RETRY_SECONDS: f64 = 1_800.0;
+
+/// Default per-order cap for overlay exits. The largest holding on 1 Dec 2026
+/// was about $57, so one or two orders leave any current position.
+pub const DEFAULT_EXIT_ORDER_MAX_USD: f64 = 60.0;
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+macro_rules! string_enum {
+    (
+        $(#[$meta:meta])*
+        $name:ident { $($variant:ident => $text:literal),+ $(,)? }
+    ) => {
+        $(#[$meta])*
+        ///
+        /// Deserialised from a string. An unrecognised value is kept as
+        /// `Unrecognised` so [`RegimeOverlayConfig::normalise`] can fail safe and
+        /// report it, instead of the whole Gail configuration failing to load.
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(from = "String", into = "String")]
+        pub enum $name {
+            $($variant,)+
+            Unrecognised(String),
+        }
+
+        impl $name {
+            pub fn as_str(&self) -> &str {
+                match self {
+                    $(Self::$variant => $text,)+
+                    Self::Unrecognised(value) => value.as_str(),
+                }
+            }
+        }
+
+        impl From<String> for $name {
+            fn from(value: String) -> Self {
+                match value.trim().to_ascii_lowercase().as_str() {
+                    $($text => Self::$variant,)+
+                    _ => Self::Unrecognised(value),
+                }
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(value: $name) -> Self {
+                value.as_str().to_string()
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
+}
+
+string_enum! {
+    /// Trend rule that decides whether a coin is held.
+    RegimeRule {
+        CloseAboveSma => "close_above_sma",
+        Tsmom => "tsmom",
+    }
+}
+
+string_enum! {
+    /// How often the signal may change. `daily` acts on every completed daily
+    /// bar; `weekly` acts only on the bar that closes on a Monday (UTC).
+    RegimeCadence {
+        Daily => "daily",
+        Weekly => "weekly",
+    }
+}
+
+string_enum! {
+    /// Whether overlay exits and re-entries may place real orders.
+    RegimeOverlayMode {
+        Paper => "paper",
+        Live => "live",
+    }
+}
+
+string_enum! {
+    /// What happens when an exited asset turns back `on`. `restore` re-buys up
+    /// to the recorded pre-exit sleeve size; `off` leaves re-buying to the
+    /// normal discovery path.
+    RegimeReentry {
+        Restore => "restore",
+        Off => "off",
+    }
+}
+
+/// `trading.quantitative.regime_overlay`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RegimeOverlayConfig {
+    /// Off by default. When on, buys of `off` assets are blocked in both
+    /// modes; `mode` decides whether the overlay's own orders go live.
+    pub enabled: bool,
+    pub rule: RegimeRule,
+    /// SMA length or momentum lookback, in completed daily bars.
+    pub lookback_days: usize,
+    pub cadence: RegimeCadence,
+    pub mode: RegimeOverlayMode,
+    /// Largest single exit order. Exits are staged in orders of at most this
+    /// size; `micro_trade_max_usd` still caps every re-entry order.
+    pub exit_order_max_usd: f64,
+    pub reentry: RegimeReentry,
+    /// How often daily bars are re-checked. A series is downloaded again only
+    /// after a new daily bar has completed or a fetch failed.
+    pub data_refresh_seconds: u64,
+    /// In live mode, overlay exits skip the backtest-profitability gate that
+    /// blocks entries. Unset means true in live mode; it never applies in
+    /// paper mode or to re-entries.
+    pub live_exits_exempt_from_backtest_gate: Option<bool>,
+    /// Problems found by [`Self::normalise`]. Read-only: it is reported, never
+    /// read from configuration.
+    #[serde(skip_deserializing)]
+    pub config_errors: Vec<String>,
+}
+
+impl Default for RegimeOverlayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rule: RegimeRule::CloseAboveSma,
+            lookback_days: 50,
+            cadence: RegimeCadence::Daily,
+            mode: RegimeOverlayMode::Paper,
+            exit_order_max_usd: DEFAULT_EXIT_ORDER_MAX_USD,
+            reentry: RegimeReentry::Restore,
+            data_refresh_seconds: 900,
+            live_exits_exempt_from_backtest_gate: None,
+            config_errors: Vec::new(),
+        }
+    }
+}
+
+impl RegimeOverlayConfig {
+    /// Clamp numbers and fail safe on unrecognised names: an unknown rule or
+    /// cadence disables the overlay, an unknown mode becomes `paper` and an
+    /// unknown re-entry policy becomes `off`.
+    pub fn normalise(&mut self) {
+        self.config_errors.clear();
+        if let RegimeRule::Unrecognised(value) = &self.rule {
+            self.config_errors.push(format!(
+                "unknown rule {value:?} (expected close_above_sma or tsmom); overlay disabled"
+            ));
+            self.enabled = false;
+        }
+        if let RegimeCadence::Unrecognised(value) = &self.cadence {
+            self.config_errors.push(format!(
+                "unknown cadence {value:?} (expected daily or weekly); overlay disabled"
+            ));
+            self.enabled = false;
+        }
+        if let RegimeOverlayMode::Unrecognised(value) = &self.mode {
+            self.config_errors.push(format!(
+                "unknown mode {value:?} (expected paper or live); using paper"
+            ));
+            self.mode = RegimeOverlayMode::Paper;
+        }
+        if let RegimeReentry::Unrecognised(value) = &self.reentry {
+            self.config_errors.push(format!(
+                "unknown reentry {value:?} (expected restore or off); using off"
+            ));
+            self.reentry = RegimeReentry::Off;
+        }
+        self.lookback_days = self.lookback_days.clamp(2, 365);
+        self.exit_order_max_usd = if self.exit_order_max_usd.is_finite() {
+            self.exit_order_max_usd.clamp(1.0, 10_000.0)
+        } else {
+            DEFAULT_EXIT_ORDER_MAX_USD
+        };
+        self.data_refresh_seconds = self.data_refresh_seconds.clamp(60, 21_600);
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.mode == RegimeOverlayMode::Live
+    }
+
+    /// Whether a live overlay exit may skip the backtest-profitability gate.
+    pub fn exits_exempt_from_backtest_gate(&self) -> bool {
+        self.is_live() && self.live_exits_exempt_from_backtest_gate.unwrap_or(true)
+    }
+
+    pub fn reentry_enabled(&self) -> bool {
+        self.reentry == RegimeReentry::Restore
+    }
+
+    /// Completed bars the rule needs before it can say `on` or `off`.
+    pub fn required_bars(&self) -> usize {
+        required_bars(&self.rule, self.lookback_days)
+    }
+
+    /// Daily bars to request from a venue, including the in-progress bar.
+    pub fn bars_to_fetch(&self) -> usize {
+        let weekly_slack = if self.cadence == RegimeCadence::Weekly {
+            7
+        } else {
+            0
+        };
+        self.required_bars().max(MIN_FETCHED_DAILY_BARS) + weekly_slack + 2
+    }
+
+    /// Short description used in decisions, logs and status.
+    pub fn rule_label(&self) -> String {
+        format!("{}({}, {})", self.rule, self.lookback_days, self.cadence)
+    }
+}
+
+fn required_bars(rule: &RegimeRule, lookback: usize) -> usize {
+    match rule {
+        RegimeRule::Tsmom => lookback + 1,
+        _ => lookback,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Daily bars and the rule
+// ---------------------------------------------------------------------------
+
+/// One daily candle, reduced to what the rule needs. Times are Unix seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DailyBar {
+    pub open_time: f64,
+    pub close_time: f64,
+    pub close: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegimeSignal {
+    /// Trend up: hold the coin.
+    On,
+    /// Trend down: hold USDT.
+    Off,
+    /// Not enough trustworthy data: take no overlay action.
+    #[default]
+    Unknown,
+}
+
+impl RegimeSignal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// The rule's verdict for one asset and the numbers behind it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RegimeEvaluation {
+    pub signal: RegimeSignal,
+    /// Close of the bar the signal was computed on.
+    pub close: Option<f64>,
+    /// Simple moving average for `close_above_sma`.
+    pub sma: Option<f64>,
+    /// Fractional return over the lookback for `tsmom`.
+    pub trailing_return: Option<f64>,
+    /// Close time of the bar the signal was computed on.
+    pub as_of: Option<f64>,
+    /// Consecutive completed bars available, ending at the newest one.
+    pub completed_bars: usize,
+    pub reason: String,
+}
+
+impl RegimeEvaluation {
+    pub fn unknown(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Bars that had fully closed at `now`, oldest first, one per open time.
+///
+/// A venue's newest daily candle is the day in progress. Its "close" is the
+/// latest trade, so using it would act on a price the rule has not seen at a
+/// daily close; it is dropped here and never reaches the rule.
+pub fn completed_daily_bars(bars: &[DailyBar], now: f64) -> Vec<DailyBar> {
+    let mut completed = bars
+        .iter()
+        .copied()
+        .filter(|bar| {
+            bar.open_time.is_finite()
+                && bar.close_time.is_finite()
+                && bar.close.is_finite()
+                && bar.close > 0.0
+                && bar.close_time > bar.open_time
+                && bar.close_time <= now
+        })
+        .collect::<Vec<_>>();
+    completed.sort_by(|left, right| left.open_time.total_cmp(&right.open_time));
+    // One bar per open time; a later duplicate in the response wins.
+    let mut unique: Vec<DailyBar> = Vec::with_capacity(completed.len());
+    for bar in completed {
+        match unique.last_mut() {
+            Some(last)
+                if (last.open_time - bar.open_time).abs() < BAR_SPACING_TOLERANCE_SECONDS =>
+            {
+                *last = bar;
+            }
+            _ => unique.push(bar),
+        }
+    }
+    unique
+}
+
+/// The newest run of consecutive daily bars. A missing day restarts the run,
+/// as the research code restarted its moving average after a gap.
+fn trailing_contiguous_run(bars: &[DailyBar]) -> &[DailyBar] {
+    let mut start = bars.len().saturating_sub(1);
+    while start > 0 {
+        let spacing = bars[start].open_time - bars[start - 1].open_time;
+        if (spacing - DAY_SECONDS).abs() > BAR_SPACING_TOLERANCE_SECONDS {
+            break;
+        }
+        start -= 1;
+    }
+    &bars[start..]
+}
+
+/// Monday = 0 for a Unix time, in UTC.
+fn utc_weekday(unix_seconds: f64) -> i64 {
+    let days = (unix_seconds / DAY_SECONDS).floor() as i64;
+    // 1970-01-01 was a Thursday.
+    (days + 3).rem_euclid(7)
+}
+
+/// Apply the rule to completed daily bars as of `now`.
+///
+/// Bars may include the in-progress candle and arrive in any order; only bars
+/// closed at `now` are used. The result is `unknown` when there are fewer
+/// consecutive completed bars than the rule needs, or when the newest
+/// completed bar is older than the venue should have published.
+pub fn evaluate_regime(
+    bars: &[DailyBar],
+    now: f64,
+    rule: &RegimeRule,
+    lookback: usize,
+    cadence: &RegimeCadence,
+) -> RegimeEvaluation {
+    if matches!(rule, RegimeRule::Unrecognised(_))
+        || matches!(cadence, RegimeCadence::Unrecognised(_))
+    {
+        return RegimeEvaluation::unknown("unrecognised rule or cadence");
+    }
+    let lookback = lookback.max(1);
+    let completed = completed_daily_bars(bars, now);
+    let run = trailing_contiguous_run(&completed);
+    let Some(newest) = run.last() else {
+        return RegimeEvaluation::unknown("no completed daily bars");
+    };
+    let mut evaluation = RegimeEvaluation {
+        completed_bars: run.len(),
+        ..RegimeEvaluation::default()
+    };
+    // The newest bar should have closed within the last day; allow for
+    // publication lag, then treat the series as stale.
+    if now - newest.close_time > DAY_SECONDS + MAX_BAR_PUBLICATION_LAG_SECONDS {
+        evaluation.reason = format!(
+            "stale: newest completed bar closed {:.1} h ago",
+            (now - newest.close_time) / 3_600.0
+        );
+        return evaluation;
+    }
+    let index = match cadence {
+        RegimeCadence::Weekly => {
+            match run
+                .iter()
+                .rposition(|bar| utc_weekday(bar.close_time) == WEEKLY_ANCHOR_WEEKDAY)
+            {
+                Some(index) => index,
+                None => {
+                    evaluation.reason = "no weekly anchor bar in the series".to_string();
+                    return evaluation;
+                }
+            }
+        }
+        _ => run.len() - 1,
+    };
+    let needed = required_bars(rule, lookback);
+    if index + 1 < needed {
+        evaluation.reason = format!(
+            "insufficient history: {} consecutive completed daily bars, rule needs {needed}",
+            index + 1
+        );
+        return evaluation;
+    }
+    let bar = run[index];
+    evaluation.close = Some(bar.close);
+    evaluation.as_of = Some(bar.close_time);
+    match rule {
+        RegimeRule::Tsmom => {
+            let base = run[index - lookback].close;
+            let trailing_return = bar.close / base - 1.0;
+            evaluation.trailing_return = Some(trailing_return);
+            evaluation.signal = if trailing_return > 0.0 {
+                RegimeSignal::On
+            } else {
+                RegimeSignal::Off
+            };
+            evaluation.reason = format!(
+                "{lookback}-day return {:+.2}% {} 0",
+                trailing_return * 100.0,
+                if trailing_return > 0.0 { ">" } else { "<=" }
+            );
+        }
+        _ => {
+            let window = &run[index + 1 - lookback..=index];
+            let sma = window.iter().map(|bar| bar.close).sum::<f64>() / lookback as f64;
+            evaluation.sma = Some(sma);
+            evaluation.signal = if bar.close > sma {
+                RegimeSignal::On
+            } else {
+                RegimeSignal::Off
+            };
+            evaluation.reason = format!(
+                "close {} {lookback}-day SMA {}",
+                if bar.close > sma {
+                    "above"
+                } else {
+                    "at or below"
+                },
+                format_price(sma)
+            );
+        }
+    }
+    evaluation
+}
+
+fn format_price(value: f64) -> String {
+    if value >= 100.0 {
+        format!("{value:.2}")
+    } else if value >= 1.0 {
+        format!("{value:.4}")
+    } else {
+        format!("{value:.8}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persisted overlay state
+// ---------------------------------------------------------------------------
+
+/// What Gail was holding when an asset turned `off`, and the overlay orders
+/// since. In paper mode the quantities are simulated: they let the overlay
+/// stage a paper exit to completion while the real holding is unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RegimeExitRecord {
+    /// Mode the record was made in. A record from the other mode is discarded,
+    /// because paper quantities say nothing about live holdings.
+    pub mode: String,
+    pub started_at: f64,
+    /// Exchange that held the asset when the exit was recorded.
+    pub exchange: String,
+    pub pre_exit_quantity: f64,
+    /// Recorded pre-exit sleeve size; re-entry never buys back more.
+    pub pre_exit_value_usd: f64,
+    pub pre_exit_price: f64,
+    pub exited_quantity: f64,
+    pub exited_usd: f64,
+    pub reentered_quantity: f64,
+    pub reentered_usd: f64,
+    pub exit_orders: u32,
+    pub reentry_orders: u32,
+    pub last_order_at: Option<f64>,
+    /// Last time an overlay order for this asset went to execution, and
+    /// whether it made progress (placed live, or a paper intent in paper mode).
+    pub last_attempt_at: Option<f64>,
+    pub last_attempt_progressed: bool,
+}
+
+/// Overlay view of one asset.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RegimeAssetState {
+    /// `ASSET/USDT`.
+    pub symbol: String,
+    /// Venue whose public candles produced the evaluation.
+    pub data_exchange: Option<String>,
+    pub evaluation: RegimeEvaluation,
+    pub evaluated_at: Option<f64>,
+    /// Last `on`/`off` seen. `unknown` never overwrites it, so a data outage
+    /// does not count as a switch.
+    pub last_known_signal: RegimeSignal,
+    pub last_switch_at: Option<f64>,
+    pub data_error: Option<String>,
+    pub exit: Option<RegimeExitRecord>,
+}
+
+impl RegimeAssetState {
+    pub fn signal(&self) -> RegimeSignal {
+        self.evaluation.signal
+    }
+}
+
+/// A change between `on` and `off` for one asset.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RegimeSwitch {
+    pub asset: String,
+    pub from: RegimeSignal,
+    pub to: RegimeSignal,
+    pub evaluation: RegimeEvaluation,
+}
+
+/// One held (or recently held) asset, priced in USD.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverlayHolding {
+    pub asset: String,
+    /// Exchange holding most of the asset; empty when unknown.
+    pub exchange: String,
+    pub quantity: f64,
+    pub price: f64,
+}
+
+impl OverlayHolding {
+    pub fn value_usd(&self) -> f64 {
+        let value = self.quantity * self.price;
+        if value.is_finite() {
+            value.max(0.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Order-size limits applied to overlay plans.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayLimits {
+    /// Effective minimum order (`micro_trade_min_usd`); smaller is dust.
+    pub min_order_usd: f64,
+    /// Exit cap (`exit_order_max_usd`).
+    pub exit_order_max_usd: f64,
+    /// Re-entry cap (`micro_trade_max_usd`).
+    pub entry_order_max_usd: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayActionKind {
+    Exit,
+    Reentry,
+}
+
+impl OverlayActionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exit => "exit",
+            Self::Reentry => "reentry",
+        }
+    }
+}
+
+/// One staged overlay order.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OverlayAction {
+    pub asset: String,
+    pub exchange: String,
+    pub symbol: String,
+    pub kind: OverlayActionKind,
+    pub amount_usd: f64,
+    /// Price the plan was sized at.
+    pub price: f64,
+    /// Exit: remaining (paper-adjusted) holding value. Re-entry: remaining
+    /// amount to restore.
+    pub remaining_usd: f64,
+    pub stage: u32,
+    pub reason: String,
+}
+
+/// Size the next staged order for `remaining_usd`.
+///
+/// Orders never exceed `cap_usd` (raised to the minimum order if it is
+/// smaller). If a full-size order would leave less than the minimum, the order
+/// is reduced so the remainder can still be traded. Nothing below the minimum
+/// is ever planned: that is dust.
+pub fn stage_order_usd(remaining_usd: f64, cap_usd: f64, min_order_usd: f64) -> Option<f64> {
+    if !(remaining_usd.is_finite() && cap_usd.is_finite() && min_order_usd.is_finite()) {
+        return None;
+    }
+    let floor = min_order_usd.max(0.01);
+    let cap = cap_usd.max(floor);
+    if remaining_usd + f64::EPSILON < floor {
+        return None;
+    }
+    if remaining_usd <= cap {
+        return Some(remaining_usd);
+    }
+    let mut order = cap;
+    if remaining_usd - order < floor {
+        order = remaining_usd - floor;
+        if order < floor {
+            order = cap;
+        }
+    }
+    Some(order)
+}
+
+/// Persisted overlay state (`TradingState::regime_overlay`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RegimeOverlayState {
+    pub assets: BTreeMap<String, RegimeAssetState>,
+    pub last_refresh_at: Option<f64>,
+    pub last_refresh_error: Option<String>,
+    pub switches_total: u64,
+    pub exit_orders_total: u64,
+    pub reentry_orders_total: u64,
+    pub paper_intents_total: u64,
+}
+
+fn asset_key(asset: &str) -> String {
+    asset.trim().to_ascii_uppercase()
+}
+
+impl RegimeOverlayState {
+    /// Signal used for actions and buy gates; `unknown` for untracked assets.
+    pub fn signal_for(&self, asset: &str) -> RegimeSignal {
+        self.assets
+            .get(&asset_key(asset))
+            .map(RegimeAssetState::signal)
+            .unwrap_or_default()
+    }
+
+    /// Store a fresh evaluation and report a switch between `on` and `off`.
+    pub fn apply_evaluation(
+        &mut self,
+        asset: &str,
+        data_exchange: Option<String>,
+        evaluation: RegimeEvaluation,
+        data_error: Option<String>,
+        now: f64,
+    ) -> Option<RegimeSwitch> {
+        let key = asset_key(asset);
+        let entry = self.assets.entry(key.clone()).or_default();
+        entry.symbol = format!("{key}/USDT");
+        if data_exchange.is_some() {
+            entry.data_exchange = data_exchange;
+        }
+        entry.data_error = data_error;
+        entry.evaluated_at = Some(now);
+        let signal = evaluation.signal;
+        entry.evaluation = evaluation;
+        if signal == RegimeSignal::Unknown {
+            return None;
+        }
+        let previous = entry.last_known_signal;
+        entry.last_known_signal = signal;
+        if previous == signal {
+            return None;
+        }
+        // The first known signal for an asset is an observation, not a switch.
+        if previous != RegimeSignal::Unknown {
+            entry.last_switch_at = Some(now);
+            self.switches_total = self.switches_total.saturating_add(1);
+        }
+        Some(RegimeSwitch {
+            asset: key,
+            from: previous,
+            to: signal,
+            evaluation: entry.evaluation.clone(),
+        })
+    }
+
+    /// Holding quantity as the overlay sees it: the real quantity in live
+    /// mode, adjusted by simulated paper orders in paper mode.
+    pub fn effective_quantity(
+        &self,
+        asset: &str,
+        actual_quantity: f64,
+        config: &RegimeOverlayConfig,
+    ) -> f64 {
+        let actual = if actual_quantity.is_finite() {
+            actual_quantity.max(0.0)
+        } else {
+            0.0
+        };
+        if config.is_live() {
+            return actual;
+        }
+        match self
+            .assets
+            .get(&asset_key(asset))
+            .and_then(|entry| entry.exit.as_ref())
+            .filter(|record| record.mode == config.mode.as_str())
+        {
+            Some(record) => (actual - record.exited_quantity + record.reentered_quantity).max(0.0),
+            None => actual,
+        }
+    }
+
+    /// Create, keep or retire exit records after a refresh. Returns log lines.
+    ///
+    /// * `off` with a holding of at least the minimum order and no record:
+    ///   record the pre-exit sleeve size.
+    /// * A record made in the other mode is discarded.
+    /// * `on` with a record: the record is retired once re-entry is complete,
+    ///   or straight away when re-entry is off.
+    pub fn sync_exit_records(
+        &mut self,
+        holdings: &[OverlayHolding],
+        config: &RegimeOverlayConfig,
+        limits: &OverlayLimits,
+        now: f64,
+    ) -> Vec<String> {
+        let mut events = Vec::new();
+        let holdings_by_asset = holdings
+            .iter()
+            .map(|holding| (asset_key(&holding.asset), holding))
+            .collect::<BTreeMap<_, _>>();
+        let floor = limits.min_order_usd.max(0.01);
+        let mode = config.mode.as_str().to_string();
+        let keys = self.assets.keys().cloned().collect::<Vec<_>>();
+        for key in keys {
+            let holding = holdings_by_asset.get(&key).copied();
+            let effective_value = holding
+                .map(|holding| {
+                    self.effective_quantity(&key, holding.quantity, config) * holding.price
+                })
+                .filter(|value| value.is_finite())
+                .unwrap_or(0.0);
+            let Some(entry) = self.assets.get_mut(&key) else {
+                continue;
+            };
+            if entry
+                .exit
+                .as_ref()
+                .is_some_and(|record| record.mode != mode)
+            {
+                entry.exit = None;
+                events.push(format!(
+                    "{key}: discarded exit record from another overlay mode"
+                ));
+            }
+            match entry.signal() {
+                RegimeSignal::Off => {
+                    if entry.exit.is_none()
+                        && let Some(holding) = holding
+                        && holding.value_usd() + f64::EPSILON >= floor
+                    {
+                        entry.exit = Some(RegimeExitRecord {
+                            mode: mode.clone(),
+                            started_at: now,
+                            exchange: holding.exchange.clone(),
+                            pre_exit_quantity: holding.quantity,
+                            pre_exit_value_usd: holding.value_usd(),
+                            pre_exit_price: holding.price,
+                            ..RegimeExitRecord::default()
+                        });
+                        events.push(format!(
+                            "{key}: recorded pre-exit sleeve ${:.2} ({} units)",
+                            holding.value_usd(),
+                            holding.quantity
+                        ));
+                    }
+                }
+                RegimeSignal::On => {
+                    let Some(record) = entry.exit.as_ref() else {
+                        continue;
+                    };
+                    let retire = if !config.reentry_enabled() {
+                        Some("re-entry is off")
+                    } else if reentry_remaining_usd(record, effective_value) + f64::EPSILON < floor
+                    {
+                        Some("re-entry complete")
+                    } else {
+                        None
+                    };
+                    if let Some(why) = retire {
+                        events.push(format!(
+                            "{key}: retired exit record ({why}; pre-exit ${:.2}, re-entered ${:.2})",
+                            record.pre_exit_value_usd, record.reentered_usd
+                        ));
+                        entry.exit = None;
+                    }
+                }
+                RegimeSignal::Unknown => {}
+            }
+        }
+        events
+    }
+
+    /// Staged overlay orders for the current holdings. Pure: it reads state
+    /// and never changes it. An `unknown` asset gets no action.
+    pub fn plan_actions(
+        &self,
+        holdings: &[OverlayHolding],
+        config: &RegimeOverlayConfig,
+        limits: &OverlayLimits,
+    ) -> Vec<OverlayAction> {
+        if !config.enabled {
+            return Vec::new();
+        }
+        let holdings_by_asset = holdings
+            .iter()
+            .map(|holding| (asset_key(&holding.asset), holding))
+            .collect::<BTreeMap<_, _>>();
+        let mut actions = Vec::new();
+        for (key, entry) in &self.assets {
+            let holding = holdings_by_asset.get(key).copied();
+            match entry.signal() {
+                RegimeSignal::Off => {
+                    let Some(holding) = holding else {
+                        continue;
+                    };
+                    if !(holding.price.is_finite() && holding.price > 0.0) {
+                        continue;
+                    }
+                    let quantity = self.effective_quantity(key, holding.quantity, config);
+                    let remaining = quantity * holding.price;
+                    let Some(amount) =
+                        stage_order_usd(remaining, limits.exit_order_max_usd, limits.min_order_usd)
+                    else {
+                        continue;
+                    };
+                    let stage = entry
+                        .exit
+                        .as_ref()
+                        .map(|record| record.exit_orders + 1)
+                        .unwrap_or(1);
+                    actions.push(OverlayAction {
+                        asset: key.clone(),
+                        exchange: preferred_exchange(holding, entry),
+                        symbol: format!("{key}/USDT"),
+                        kind: OverlayActionKind::Exit,
+                        amount_usd: amount,
+                        price: holding.price,
+                        remaining_usd: remaining,
+                        stage,
+                        reason: format!(
+                            "regime off ({}): {}; exit stage {stage}, ${amount:.2} of ${remaining:.2}",
+                            config.rule_label(),
+                            entry.evaluation.reason
+                        ),
+                    });
+                }
+                RegimeSignal::On => {
+                    if !config.reentry_enabled() {
+                        continue;
+                    }
+                    let Some(record) = entry
+                        .exit
+                        .as_ref()
+                        .filter(|record| record.mode == config.mode.as_str())
+                    else {
+                        continue;
+                    };
+                    let price = holding
+                        .map(|holding| holding.price)
+                        .filter(|price| price.is_finite() && *price > 0.0)
+                        .or_else(|| entry.evaluation.close.filter(|price| *price > 0.0));
+                    let Some(price) = price else {
+                        continue;
+                    };
+                    let actual_quantity = holding.map(|holding| holding.quantity).unwrap_or(0.0);
+                    let current_value =
+                        self.effective_quantity(key, actual_quantity, config) * price;
+                    let remaining = reentry_remaining_usd(record, current_value);
+                    let Some(amount) = stage_order_usd(
+                        remaining,
+                        limits.entry_order_max_usd,
+                        limits.min_order_usd,
+                    ) else {
+                        continue;
+                    };
+                    let stage = record.reentry_orders + 1;
+                    let exchange = holding
+                        .map(|holding| preferred_exchange(holding, entry))
+                        .filter(|exchange| !exchange.is_empty())
+                        .unwrap_or_else(|| record.exchange.clone());
+                    actions.push(OverlayAction {
+                        asset: key.clone(),
+                        exchange,
+                        symbol: format!("{key}/USDT"),
+                        kind: OverlayActionKind::Reentry,
+                        amount_usd: amount,
+                        price,
+                        remaining_usd: remaining,
+                        stage,
+                        reason: format!(
+                            "regime back on ({}): {}; re-entry stage {stage}, ${amount:.2} of ${remaining:.2} toward the pre-exit ${:.2}",
+                            config.rule_label(),
+                            entry.evaluation.reason,
+                            record.pre_exit_value_usd
+                        ),
+                    });
+                }
+                RegimeSignal::Unknown => {}
+            }
+        }
+        // Exits first (they reduce risk and fund re-entries), largest first.
+        actions.sort_by(|left, right| {
+            (left.kind == OverlayActionKind::Reentry)
+                .cmp(&(right.kind == OverlayActionKind::Reentry))
+                .then_with(|| right.amount_usd.total_cmp(&left.amount_usd))
+                .then_with(|| left.asset.cmp(&right.asset))
+        });
+        actions
+    }
+
+    /// [`Self::plan_actions`] without assets whose last order made no
+    /// progress less than [`NO_PROGRESS_RETRY_SECONDS`] ago.
+    pub fn plan_actions_at(
+        &self,
+        holdings: &[OverlayHolding],
+        config: &RegimeOverlayConfig,
+        limits: &OverlayLimits,
+        now: f64,
+    ) -> Vec<OverlayAction> {
+        let mut actions = self.plan_actions(holdings, config, limits);
+        actions.retain(|action| self.retry_after(&action.asset).is_none_or(|at| now >= at));
+        actions
+    }
+
+    /// When an asset whose last overlay order made no progress may try again.
+    pub fn retry_after(&self, asset: &str) -> Option<f64> {
+        let record = self.assets.get(&asset_key(asset))?.exit.as_ref()?;
+        if record.last_attempt_progressed {
+            return None;
+        }
+        record
+            .last_attempt_at
+            .map(|at| at + NO_PROGRESS_RETRY_SECONDS)
+    }
+
+    /// Note an execution attempt. `progressed` is true for a live fill, or a
+    /// paper intent in paper mode.
+    pub fn record_attempt(&mut self, asset: &str, progressed: bool, now: f64) {
+        if let Some(record) = self
+            .assets
+            .get_mut(&asset_key(asset))
+            .and_then(|entry| entry.exit.as_mut())
+        {
+            record.last_attempt_at = Some(now);
+            record.last_attempt_progressed = progressed;
+        }
+    }
+
+    /// Count a live-mode overlay order that the global live gates held back
+    /// as a paper intent. It does not move any quantity.
+    pub fn record_gated_paper_intent(&mut self) {
+        self.paper_intents_total = self.paper_intents_total.saturating_add(1);
+    }
+
+    /// Book an overlay order that was placed live or accepted as a paper
+    /// intent. Paper orders move the simulated quantities; live orders are
+    /// counted, and the real holding is read from the portfolio next time.
+    pub fn record_execution(
+        &mut self,
+        asset: &str,
+        kind: OverlayActionKind,
+        amount_usd: f64,
+        price: f64,
+        paper: bool,
+        now: f64,
+    ) {
+        let quantity = if price.is_finite() && price > 0.0 && amount_usd.is_finite() {
+            (amount_usd / price).max(0.0)
+        } else {
+            0.0
+        };
+        if paper {
+            self.paper_intents_total = self.paper_intents_total.saturating_add(1);
+        }
+        match kind {
+            OverlayActionKind::Exit => {
+                self.exit_orders_total = self.exit_orders_total.saturating_add(1)
+            }
+            OverlayActionKind::Reentry => {
+                self.reentry_orders_total = self.reentry_orders_total.saturating_add(1)
+            }
+        }
+        let Some(record) = self
+            .assets
+            .get_mut(&asset_key(asset))
+            .and_then(|entry| entry.exit.as_mut())
+        else {
+            return;
+        };
+        match kind {
+            OverlayActionKind::Exit => {
+                record.exited_quantity += quantity;
+                record.exited_usd += amount_usd.max(0.0);
+                record.exit_orders = record.exit_orders.saturating_add(1);
+            }
+            OverlayActionKind::Reentry => {
+                record.reentered_quantity += quantity;
+                record.reentered_usd += amount_usd.max(0.0);
+                record.reentry_orders = record.reentry_orders.saturating_add(1);
+            }
+        }
+        record.last_order_at = Some(now);
+    }
+
+    /// Forget assets that are neither held, being exited or re-entered, nor in
+    /// `keep`, once their evaluation is older than `max_age_seconds`.
+    pub fn prune_untracked(&mut self, keep: &[String], now: f64, max_age_seconds: f64) {
+        self.assets.retain(|key, entry| {
+            entry.exit.is_some()
+                || keep.iter().any(|asset| asset_key(asset) == *key)
+                || entry
+                    .evaluated_at
+                    .is_some_and(|at| now - at <= max_age_seconds)
+        });
+    }
+}
+
+/// Amount still to buy back: the gap to the recorded sleeve, and never more
+/// than the sleeve in total across re-entry orders.
+fn reentry_remaining_usd(record: &RegimeExitRecord, current_value_usd: f64) -> f64 {
+    let to_target = record.pre_exit_value_usd - current_value_usd.max(0.0);
+    let budget = record.pre_exit_value_usd - record.reentered_usd;
+    to_target.min(budget).max(0.0)
+}
+
+fn preferred_exchange(holding: &OverlayHolding, entry: &RegimeAssetState) -> String {
+    if !holding.exchange.trim().is_empty() {
+        return holding.exchange.clone();
+    }
+    entry
+        .exit
+        .as_ref()
+        .map(|record| record.exchange.clone())
+        .filter(|exchange| !exchange.is_empty())
+        .or_else(|| entry.data_exchange.clone())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T0: f64 = 1_790_000_000.0;
+
+    /// Consecutive daily bars closing at T0 + DAY, T0 + 2 DAY, ...
+    fn bars(closes: &[f64]) -> Vec<DailyBar> {
+        closes
+            .iter()
+            .enumerate()
+            .map(|(index, close)| DailyBar {
+                open_time: T0 + index as f64 * DAY_SECONDS,
+                close_time: T0 + (index + 1) as f64 * DAY_SECONDS,
+                close: *close,
+            })
+            .collect()
+    }
+
+    /// Just after the last bar in `series` closed.
+    fn after_close(series: &[DailyBar]) -> f64 {
+        series.last().unwrap().close_time + 60.0
+    }
+
+    fn sma(series: &[DailyBar], now: f64, lookback: usize) -> RegimeEvaluation {
+        evaluate_regime(
+            series,
+            now,
+            &RegimeRule::CloseAboveSma,
+            lookback,
+            &RegimeCadence::Daily,
+        )
+    }
+
+    #[test]
+    fn close_above_sma_matches_hand_computed_cases() {
+        // 3-day SMA of 10, 11, 15 = 12; 15 > 12 -> on.
+        let series = bars(&[10.0, 11.0, 15.0]);
+        let evaluation = sma(&series, after_close(&series), 3);
+        assert_eq!(evaluation.signal, RegimeSignal::On);
+        assert!((evaluation.sma.unwrap() - 12.0).abs() < 1e-12);
+        assert_eq!(evaluation.close, Some(15.0));
+        assert_eq!(evaluation.as_of, Some(series[2].close_time));
+
+        // SMA of 11, 15, 7 = 11; 7 < 11 -> off. Only the last 3 closes count.
+        let series = bars(&[100.0, 11.0, 15.0, 7.0]);
+        let evaluation = sma(&series, after_close(&series), 3);
+        assert_eq!(evaluation.signal, RegimeSignal::Off);
+        assert!((evaluation.sma.unwrap() - 11.0).abs() < 1e-12);
+
+        // Equal to the SMA is not above it (strict, as in regime.py).
+        let series = bars(&[12.0, 12.0, 12.0]);
+        assert_eq!(
+            sma(&series, after_close(&series), 3).signal,
+            RegimeSignal::Off
+        );
+
+        // 50-day: 49 closes of 100, then 101 -> SMA 100.02, on; then 99 -> off.
+        let mut closes = vec![100.0; 49];
+        closes.push(101.0);
+        let series = bars(&closes);
+        let evaluation = sma(&series, after_close(&series), 50);
+        assert_eq!(evaluation.signal, RegimeSignal::On);
+        assert!((evaluation.sma.unwrap() - 100.02).abs() < 1e-9);
+        closes.push(99.0);
+        let series = bars(&closes);
+        let evaluation = sma(&series, after_close(&series), 50);
+        // Window 100 x 48, 101, 99 -> 100.0.
+        assert!((evaluation.sma.unwrap() - 100.0).abs() < 1e-9);
+        assert_eq!(evaluation.signal, RegimeSignal::Off);
+    }
+
+    #[test]
+    fn insufficient_bars_are_unknown() {
+        let series = bars(&[1.0; 49]);
+        let evaluation = sma(&series, after_close(&series), 50);
+        assert_eq!(evaluation.signal, RegimeSignal::Unknown);
+        assert_eq!(evaluation.completed_bars, 49);
+        assert!(evaluation.reason.contains("insufficient history"));
+        assert_eq!(evaluation.sma, None);
+
+        // tsmom needs lookback + 1 closes.
+        let series = bars(&[1.0, 2.0, 3.0]);
+        let now = after_close(&series);
+        let tsmom = |lookback| {
+            evaluate_regime(
+                &series,
+                now,
+                &RegimeRule::Tsmom,
+                lookback,
+                &RegimeCadence::Daily,
+            )
+        };
+        assert_eq!(tsmom(3).signal, RegimeSignal::Unknown);
+        let evaluation = tsmom(2);
+        assert_eq!(evaluation.signal, RegimeSignal::On);
+        assert!((evaluation.trailing_return.unwrap() - 2.0).abs() < 1e-12);
+
+        assert_eq!(
+            sma(&[], T0, 50).signal,
+            RegimeSignal::Unknown,
+            "no data is unknown"
+        );
+    }
+
+    #[test]
+    fn tsmom_is_strictly_positive_return() {
+        let series = bars(&[10.0, 30.0, 10.0]);
+        let evaluation = evaluate_regime(
+            &series,
+            after_close(&series),
+            &RegimeRule::Tsmom,
+            2,
+            &RegimeCadence::Daily,
+        );
+        assert_eq!(evaluation.trailing_return, Some(0.0));
+        assert_eq!(evaluation.signal, RegimeSignal::Off);
+    }
+
+    #[test]
+    fn the_in_progress_bar_is_never_used() {
+        // Three completed bars, SMA(3) of 10, 10, 10 = 10, close 10 -> off.
+        // The venue also returns today's candle, trading at 1000 so far.
+        let mut series = bars(&[10.0, 10.0, 10.0, 1_000.0]);
+        let in_progress = series[3];
+        let now = in_progress.open_time + 3_600.0;
+        let evaluation = sma(&series, now, 3);
+        assert_eq!(evaluation.signal, RegimeSignal::Off);
+        assert_eq!(evaluation.close, Some(10.0));
+        assert_eq!(evaluation.as_of, Some(series[2].close_time));
+        assert_eq!(evaluation.completed_bars, 3);
+
+        // Order does not matter, and the in-progress bar does not count
+        // towards the history requirement either.
+        series.reverse();
+        let evaluation = sma(&series, now, 4);
+        assert_eq!(evaluation.signal, RegimeSignal::Unknown);
+
+        // Once that bar has closed it is used.
+        series.reverse();
+        let evaluation = sma(&series, in_progress.close_time, 3);
+        assert_eq!(evaluation.close, Some(1_000.0));
+        assert_eq!(evaluation.signal, RegimeSignal::On);
+    }
+
+    #[test]
+    fn gaps_and_stale_series_are_unknown() {
+        // A missing day restarts the run: only the 2 bars after the gap count.
+        let mut series = bars(&[10.0, 10.0, 10.0, 10.0, 20.0, 30.0]);
+        series.remove(3);
+        let evaluation = sma(&series, after_close(&series), 3);
+        assert_eq!(evaluation.signal, RegimeSignal::Unknown);
+        assert_eq!(evaluation.completed_bars, 2);
+
+        // The newest completed bar closed more than a day plus the publication
+        // allowance ago: the venue stopped publishing or the data is old.
+        let series = bars(&[10.0, 11.0, 15.0]);
+        let late = series[2].close_time + DAY_SECONDS + MAX_BAR_PUBLICATION_LAG_SECONDS + 1.0;
+        let evaluation = sma(&series, late, 3);
+        assert_eq!(evaluation.signal, RegimeSignal::Unknown);
+        assert!(evaluation.reason.starts_with("stale"));
+        // Within the allowance it is still current.
+        let on_time = series[2].close_time + DAY_SECONDS + 60.0;
+        assert_eq!(sma(&series, on_time, 3).signal, RegimeSignal::On);
+    }
+
+    #[test]
+    fn weekly_cadence_acts_on_the_monday_close_only() {
+        // Find a T0-based bar index whose close falls on a Monday.
+        let series = bars(&[10.0; 20]);
+        let monday = series
+            .iter()
+            .rposition(|bar| utc_weekday(bar.close_time) == 0)
+            .unwrap();
+        assert!(
+            monday + 1 < series.len(),
+            "the fixture needs bars after a Monday close"
+        );
+        let mut closes = vec![10.0; 20];
+        // After the Monday close the price rises, but weekly cadence keeps
+        // the Monday verdict (close 10 = SMA 10 -> off).
+        for (offset, close) in closes.iter_mut().skip(monday + 1).enumerate() {
+            *close = 50.0 + offset as f64;
+        }
+        let series = bars(&closes);
+        let now = after_close(&series);
+        let weekly = evaluate_regime(
+            &series,
+            now,
+            &RegimeRule::CloseAboveSma,
+            3,
+            &RegimeCadence::Weekly,
+        );
+        let daily = evaluate_regime(
+            &series,
+            now,
+            &RegimeRule::CloseAboveSma,
+            3,
+            &RegimeCadence::Daily,
+        );
+        assert_eq!(weekly.as_of, Some(series[monday].close_time));
+        assert_eq!(weekly.signal, RegimeSignal::Off);
+        assert_eq!(daily.signal, RegimeSignal::On);
+        assert_eq!(utc_weekday(1_796_169_600.0), 2, "2026-12-02 is a Wednesday");
+    }
+
+    #[test]
+    fn config_defaults_and_validation() {
+        let config = RegimeOverlayConfig::default();
+        assert!(!config.enabled, "the overlay is opt-in");
+        assert_eq!(config.rule, RegimeRule::CloseAboveSma);
+        assert_eq!(config.lookback_days, 50);
+        assert_eq!(config.cadence, RegimeCadence::Daily);
+        assert_eq!(config.mode, RegimeOverlayMode::Paper);
+        assert_eq!(config.reentry, RegimeReentry::Restore);
+        assert_eq!(config.exit_order_max_usd, 60.0);
+        assert_eq!(config.data_refresh_seconds, 900);
+        assert!(
+            !config.exits_exempt_from_backtest_gate(),
+            "never in paper mode"
+        );
+        assert!(config.bars_to_fetch() >= MIN_FETCHED_DAILY_BARS);
+
+        let mut live = RegimeOverlayConfig {
+            mode: RegimeOverlayMode::Live,
+            ..RegimeOverlayConfig::default()
+        };
+        assert!(
+            live.exits_exempt_from_backtest_gate(),
+            "default true when live"
+        );
+        live.live_exits_exempt_from_backtest_gate = Some(false);
+        assert!(!live.exits_exempt_from_backtest_gate());
+
+        let mut parsed: RegimeOverlayConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "rule": "TSMOM",
+            "lookback_days": 10_000,
+            "mode": "LIVE",
+            "exit_order_max_usd": -5.0,
+            "data_refresh_seconds": 1,
+            "config_errors": ["injected"],
+        }))
+        .unwrap();
+        parsed.normalise();
+        assert_eq!(parsed.rule, RegimeRule::Tsmom);
+        assert_eq!(parsed.mode, RegimeOverlayMode::Live);
+        assert_eq!(parsed.lookback_days, 365);
+        assert_eq!(parsed.exit_order_max_usd, 1.0);
+        assert_eq!(parsed.data_refresh_seconds, 60);
+        assert!(parsed.enabled);
+        assert!(parsed.config_errors.is_empty(), "errors cannot be injected");
+
+        // A typo fails safe and is reported, without breaking config loading.
+        let mut typo: RegimeOverlayConfig =
+            serde_yaml::from_str("enabled: true\nrule: sma\nmode: lvie\nreentry: always\n")
+                .expect("an unknown name must not break config loading");
+        typo.normalise();
+        assert!(!typo.enabled, "an unknown rule disables the overlay");
+        assert_eq!(
+            typo.mode,
+            RegimeOverlayMode::Paper,
+            "an unknown mode is paper"
+        );
+        assert_eq!(
+            typo.reentry,
+            RegimeReentry::Off,
+            "an unknown re-entry never buys"
+        );
+        assert_eq!(typo.config_errors.len(), 3);
+        let mut not_a_number = RegimeOverlayConfig {
+            exit_order_max_usd: f64::NAN,
+            ..RegimeOverlayConfig::default()
+        };
+        not_a_number.normalise();
+        assert_eq!(not_a_number.exit_order_max_usd, DEFAULT_EXIT_ORDER_MAX_USD);
+        let mut unknown_cadence = RegimeOverlayConfig {
+            enabled: true,
+            cadence: RegimeCadence::from("hourly".to_string()),
+            ..RegimeOverlayConfig::default()
+        };
+        unknown_cadence.normalise();
+        assert!(!unknown_cadence.enabled);
+
+        // Round trip through YAML keeps the documented spelling.
+        let yaml = serde_yaml::to_string(&RegimeOverlayConfig::default()).unwrap();
+        assert!(yaml.contains("rule: close_above_sma"));
+        assert!(yaml.contains("mode: paper"));
+    }
+
+    #[test]
+    fn staged_orders_respect_the_cap_and_the_minimum() {
+        // $57 position, $25 cap, $1 minimum: 25, 25, then 7.
+        let mut remaining = 57.0;
+        let mut orders = Vec::new();
+        while let Some(order) = stage_order_usd(remaining, 25.0, 1.0) {
+            assert!(order <= 25.0 + 1e-9);
+            orders.push(order);
+            remaining -= order;
+        }
+        assert_eq!(orders, vec![25.0, 25.0, 7.0]);
+        // $25.50 with a $25 cap would leave $0.50 of dust: sell $24.50 first.
+        assert_eq!(stage_order_usd(25.5, 25.0, 1.0), Some(24.5));
+        assert_eq!(stage_order_usd(1.0, 25.0, 1.0), Some(1.0));
+        assert_eq!(
+            stage_order_usd(0.99, 25.0, 1.0),
+            None,
+            "dust is never planned"
+        );
+        // A cap below the minimum is raised to the minimum.
+        assert_eq!(stage_order_usd(10.0, 0.5, 2.0), Some(2.0));
+        assert_eq!(stage_order_usd(f64::NAN, 25.0, 1.0), None);
+    }
+
+    fn off_evaluation() -> RegimeEvaluation {
+        RegimeEvaluation {
+            signal: RegimeSignal::Off,
+            close: Some(70.0),
+            sma: Some(75.0),
+            as_of: Some(T0),
+            completed_bars: 60,
+            reason: "close at or below 50-day SMA 75.0000".into(),
+            ..RegimeEvaluation::default()
+        }
+    }
+
+    fn on_evaluation() -> RegimeEvaluation {
+        RegimeEvaluation {
+            signal: RegimeSignal::On,
+            close: Some(80.0),
+            sma: Some(75.0),
+            ..off_evaluation()
+        }
+    }
+
+    fn limits() -> OverlayLimits {
+        OverlayLimits {
+            min_order_usd: 1.0,
+            exit_order_max_usd: 25.0,
+            entry_order_max_usd: 25.0,
+        }
+    }
+
+    fn enabled(mode: RegimeOverlayMode) -> RegimeOverlayConfig {
+        RegimeOverlayConfig {
+            enabled: true,
+            mode,
+            ..RegimeOverlayConfig::default()
+        }
+    }
+
+    fn sol(quantity: f64, price: f64) -> OverlayHolding {
+        OverlayHolding {
+            asset: "SOL".into(),
+            exchange: "bitget".into(),
+            quantity,
+            price,
+        }
+    }
+
+    #[test]
+    fn switches_are_counted_only_between_known_signals() {
+        let mut state = RegimeOverlayState::default();
+        let first = state.apply_evaluation("sol", Some("bitget".into()), on_evaluation(), None, T0);
+        assert_eq!(
+            first.as_ref().map(|switch| switch.to),
+            Some(RegimeSignal::On)
+        );
+        assert_eq!(state.switches_total, 0, "first observation is not a switch");
+        assert!(
+            state
+                .apply_evaluation(
+                    "SOL",
+                    None,
+                    RegimeEvaluation::unknown("fetch failed"),
+                    Some("timeout".into()),
+                    T0 + 1.0
+                )
+                .is_none()
+        );
+        assert_eq!(state.signal_for("SOL"), RegimeSignal::Unknown);
+        assert_eq!(state.assets["SOL"].data_exchange.as_deref(), Some("bitget"));
+        let switch = state
+            .apply_evaluation("SOL", None, off_evaluation(), None, T0 + 2.0)
+            .unwrap();
+        assert_eq!(
+            (switch.from, switch.to),
+            (RegimeSignal::On, RegimeSignal::Off)
+        );
+        assert_eq!(state.switches_total, 1);
+        assert_eq!(state.assets["SOL"].last_switch_at, Some(T0 + 2.0));
+        assert_eq!(state.signal_for("unheld"), RegimeSignal::Unknown);
+    }
+
+    #[test]
+    fn live_exit_is_staged_by_cap_and_reentry_restores_the_recorded_sleeve() {
+        let config = enabled(RegimeOverlayMode::Live);
+        let mut state = RegimeOverlayState::default();
+        state.apply_evaluation("SOL", Some("bitget".into()), off_evaluation(), None, T0);
+        let holdings = vec![sol(0.8, 71.25)]; // $57
+        let events = state.sync_exit_records(&holdings, &config, &limits(), T0);
+        assert_eq!(events.len(), 1);
+        let record = state.assets["SOL"].exit.clone().unwrap();
+        assert!((record.pre_exit_value_usd - 57.0).abs() < 1e-9);
+
+        let actions = state.plan_actions(&holdings, &config, &limits());
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].kind, OverlayActionKind::Exit);
+        assert_eq!(actions[0].amount_usd, 25.0);
+        assert_eq!(actions[0].symbol, "SOL/USDT");
+        assert_eq!(actions[0].exchange, "bitget");
+        state.record_execution("SOL", OverlayActionKind::Exit, 25.0, 71.25, false, T0);
+
+        // Live mode reads the real holding: after the fills, $32 then $7 left.
+        let actions = state.plan_actions(&[sol(32.0 / 71.25, 71.25)], &config, &limits());
+        assert!((actions[0].amount_usd - 25.0).abs() < 1e-9);
+        let actions = state.plan_actions(&[sol(7.0 / 71.25, 71.25)], &config, &limits());
+        assert!((actions[0].amount_usd - 7.0).abs() < 1e-9);
+        assert_eq!(actions[0].stage, 2);
+        // Dust below the minimum order is never planned.
+        assert!(
+            state
+                .plan_actions(&[sol(0.005, 71.25)], &config, &limits())
+                .is_empty()
+        );
+
+        // Back on: re-buy up to the recorded $57 in trade-cap stages.
+        state.apply_evaluation("SOL", None, on_evaluation(), None, T0 + DAY_SECONDS);
+        let dust = [sol(0.005, 80.0)]; // $0.40 left
+        assert!(
+            state
+                .sync_exit_records(&dust, &config, &limits(), T0)
+                .is_empty()
+        );
+        let actions = state.plan_actions(&dust, &config, &limits());
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].kind, OverlayActionKind::Reentry);
+        assert_eq!(actions[0].amount_usd, 25.0);
+        assert!((actions[0].remaining_usd - 56.6).abs() < 1e-9);
+        state.record_execution("SOL", OverlayActionKind::Reentry, 25.0, 80.0, false, T0);
+        state.record_execution("SOL", OverlayActionKind::Reentry, 25.0, 80.0, false, T0);
+        // Total re-entry never exceeds the recorded sleeve, whatever the holding.
+        let actions = state.plan_actions(&dust, &config, &limits());
+        assert!((actions[0].amount_usd - 7.0).abs() < 1e-9);
+        state.record_execution("SOL", OverlayActionKind::Reentry, 7.0, 80.0, false, T0);
+        assert!(state.plan_actions(&dust, &config, &limits()).is_empty());
+        let events = state.sync_exit_records(&dust, &config, &limits(), T0);
+        assert!(events[0].contains("re-entry complete"));
+        assert!(state.assets["SOL"].exit.is_none());
+        assert_eq!(state.exit_orders_total, 1);
+        assert_eq!(state.reentry_orders_total, 3);
+    }
+
+    #[test]
+    fn paper_mode_simulates_the_exit_without_changing_the_real_holding() {
+        let config = enabled(RegimeOverlayMode::Paper);
+        let mut state = RegimeOverlayState::default();
+        state.apply_evaluation("SOL", None, off_evaluation(), None, T0);
+        let holdings = vec![sol(0.8, 71.25)];
+        state.sync_exit_records(&holdings, &config, &limits(), T0);
+        let mut amounts = Vec::new();
+        for _ in 0..5 {
+            let actions = state.plan_actions(&holdings, &config, &limits());
+            let Some(action) = actions.first() else { break };
+            amounts.push((action.amount_usd * 100.0).round() / 100.0);
+            state.record_execution(
+                "SOL",
+                action.kind,
+                action.amount_usd,
+                action.price,
+                true,
+                T0,
+            );
+        }
+        assert_eq!(
+            amounts,
+            vec![25.0, 25.0, 7.0],
+            "paper exit runs to completion"
+        );
+        assert_eq!(state.paper_intents_total, 3);
+        assert!(state.effective_quantity("SOL", 0.8, &config) < 1e-9);
+
+        // Switching to live discards the simulated record; the real holding
+        // is exited from scratch.
+        let live = enabled(RegimeOverlayMode::Live);
+        let events = state.sync_exit_records(&holdings, &live, &limits(), T0);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.contains("another overlay mode"))
+        );
+        let record = state.assets["SOL"].exit.as_ref().unwrap();
+        assert_eq!(record.mode, "live");
+        assert_eq!(record.exited_quantity, 0.0);
+        assert_eq!(
+            state.plan_actions(&holdings, &live, &limits())[0].amount_usd,
+            25.0
+        );
+    }
+
+    #[test]
+    fn unknown_or_disabled_takes_no_action_and_reentry_off_retires_records() {
+        let mut state = RegimeOverlayState::default();
+        state.apply_evaluation("SOL", None, off_evaluation(), None, T0);
+        let holdings = vec![sol(0.8, 71.25)];
+        let config = enabled(RegimeOverlayMode::Live);
+        state.sync_exit_records(&holdings, &config, &limits(), T0);
+        let disabled = RegimeOverlayConfig::default();
+        assert!(
+            state
+                .plan_actions(&holdings, &disabled, &limits())
+                .is_empty()
+        );
+        state.apply_evaluation("SOL", None, RegimeEvaluation::unknown("timeout"), None, T0);
+        assert!(state.plan_actions(&holdings, &config, &limits()).is_empty());
+        assert!(
+            state.assets["SOL"].exit.is_some(),
+            "unknown keeps the record"
+        );
+
+        let no_reentry = RegimeOverlayConfig {
+            reentry: RegimeReentry::Off,
+            ..config.clone()
+        };
+        state.apply_evaluation("SOL", None, on_evaluation(), None, T0);
+        assert!(state.plan_actions(&[], &no_reentry, &limits()).is_empty());
+        state.sync_exit_records(&[], &no_reentry, &limits(), T0);
+        assert!(state.assets["SOL"].exit.is_none());
+    }
+
+    #[test]
+    fn an_order_without_progress_waits_before_retrying() {
+        let config = enabled(RegimeOverlayMode::Live);
+        let mut state = RegimeOverlayState::default();
+        state.apply_evaluation("SOL", None, off_evaluation(), None, T0);
+        let holdings = vec![sol(0.8, 71.25)];
+        state.sync_exit_records(&holdings, &config, &limits(), T0);
+        assert_eq!(
+            state
+                .plan_actions_at(&holdings, &config, &limits(), T0)
+                .len(),
+            1
+        );
+        state.record_attempt("SOL", false, T0);
+        state.record_gated_paper_intent();
+        assert!(
+            state
+                .plan_actions_at(&holdings, &config, &limits(), T0 + 60.0)
+                .is_empty()
+        );
+        assert_eq!(
+            state.retry_after("SOL"),
+            Some(T0 + NO_PROGRESS_RETRY_SECONDS)
+        );
+        assert_eq!(
+            state.plan_actions(&holdings, &config, &limits()).len(),
+            1,
+            "status still shows the pending exit"
+        );
+        assert_eq!(
+            state
+                .plan_actions_at(
+                    &holdings,
+                    &config,
+                    &limits(),
+                    T0 + NO_PROGRESS_RETRY_SECONDS
+                )
+                .len(),
+            1
+        );
+        state.record_attempt("SOL", true, T0 + 1.0);
+        assert!(state.retry_after("SOL").is_none());
+        assert_eq!(state.paper_intents_total, 1);
+        assert_eq!(
+            state.exit_orders_total, 0,
+            "a held-back order is not an exit order"
+        );
+    }
+
+    #[test]
+    fn state_round_trips_through_json() {
+        let mut state = RegimeOverlayState::default();
+        state.apply_evaluation("SOL", Some("bitget".into()), on_evaluation(), None, T0);
+        state.apply_evaluation("SOL", None, off_evaluation(), None, T0 + 1.0);
+        state.sync_exit_records(
+            &[sol(0.8, 71.25)],
+            &enabled(RegimeOverlayMode::Live),
+            &limits(),
+            T0,
+        );
+        state.record_execution("SOL", OverlayActionKind::Exit, 25.0, 71.25, false, T0 + 2.0);
+        state.last_refresh_at = Some(T0 + 3.0);
+        let json = serde_json::to_string(&state).unwrap();
+        let restored: RegimeOverlayState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, state);
+        // Older state files without the section restore to the default.
+        let empty: RegimeOverlayState = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, RegimeOverlayState::default());
+    }
+
+    #[test]
+    fn prune_keeps_held_tracked_and_recent_assets() {
+        let mut state = RegimeOverlayState::default();
+        state.apply_evaluation("OLD", None, on_evaluation(), None, T0);
+        state.apply_evaluation("BTC", None, on_evaluation(), None, T0);
+        state.apply_evaluation("SOL", None, off_evaluation(), None, T0);
+        state.sync_exit_records(
+            &[sol(0.8, 71.25)],
+            &enabled(RegimeOverlayMode::Live),
+            &limits(),
+            T0,
+        );
+        state.prune_untracked(
+            &["btc".to_string()],
+            T0 + 3.0 * DAY_SECONDS,
+            2.0 * DAY_SECONDS,
+        );
+        assert_eq!(
+            state.assets.keys().cloned().collect::<Vec<_>>(),
+            vec!["BTC", "SOL"]
+        );
+    }
+}

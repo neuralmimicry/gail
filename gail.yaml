@@ -451,6 +451,24 @@ trading:
       dampening_risk_score: 0.55
       veto_risk_score: 0.85
       minimum_multiplier: 0.25
+    # Book-level trend overlay (docs/trading-regime-overlay.md): hold a coin
+    # only while its last completed daily close is above its own 50-day SMA,
+    # otherwise sell it to USDT in staged orders and re-buy it when the trend
+    # turns back up. Off by default. When enabled, buys of an "off" coin are
+    # blocked in both modes; in paper mode the overlay's own exits and
+    # re-entries are recorded as paper intents and never reach OctoBot.
+    regime_overlay:
+      enabled: false
+      rule: close_above_sma          # or tsmom: trailing lookback return > 0
+      lookback_days: 50
+      cadence: daily                 # or weekly: act on the Monday close only
+      mode: paper                    # live: overlay orders may reach OctoBot
+      exit_order_max_usd: 60         # largest single exit order
+      reentry: restore               # re-buy up to the pre-exit size; or off
+      data_refresh_seconds: 900
+      # Unset means true in live mode: overlay exits (never re-entries) skip
+      # the backtest-profitability gate. Set false to keep exits behind it.
+      # live_exits_exempt_from_backtest_gate: true
   research_query_template: "cryptocurrency market sentiment {currency} {exchange} {date}"
   research_index_name: "crypto"
   research_site_hints: ["bloomberg.com", "reuters.com", "cnbc.com"]

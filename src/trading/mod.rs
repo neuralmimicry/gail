@@ -27,8 +27,10 @@ pub mod qualification;
 pub mod quant;
 pub mod quantitative;
 pub mod refiner;
+pub mod regime_overlay;
 mod review_worker;
 pub mod state;
+pub mod venue_candles;
 pub mod venue_tickers;
 
 #[cfg(test)]
@@ -70,6 +72,7 @@ use outcomes::TradeMarkout;
 use qualification::PaperQualificationPolicy;
 use quant::{QuantMode, evaluate_symbol as evaluate_quant_symbol, evaluate_universe};
 use quantitative::backtest::NativeBacktestReport;
+use quantitative::regime::OverlayActionKind;
 use quantitative::sleeves::{evaluate_sleeves_async, market_key as sleeve_market_key};
 use quantitative::telemetry::reprice_net_edge;
 use refiner::RefinerClient;
@@ -77,6 +80,7 @@ use state::{
     ExecutedTrade, ExecutionIntentClaim, SharedTradingState, TradeAction, TradeOverride,
     TradeRecordSource, TradingState,
 };
+use venue_candles::VenueCandleClient;
 use venue_tickers::{
     VENUE_TICKER_MAX_AGE_SECONDS, VenueEnrichmentSummary, VenueTickerBook, VenueTickerClient,
 };
@@ -167,6 +171,7 @@ fn imported_trade_from_octobot(trade: OctobotTrade) -> Option<ExecutedTrade> {
         fuzzy_confidence: 0.0,
         ai_confidence: 0.0,
         source: TradeRecordSource::OctobotImported,
+        regime_overlay: None,
     })
 }
 
@@ -339,6 +344,13 @@ async fn run_evaluation_loop(
         config.venue_tickers_enabled,
         &config.venue_ticker_endpoints,
         config.venue_ticker_refresh_seconds,
+        config.venue_ticker_timeout_seconds,
+    );
+    // Public daily candles for the regime overlay, from the same venue API
+    // endpoints. Disabled (no endpoints, no requests) unless the overlay is on.
+    let venue_candles = VenueCandleClient::new(
+        config.quantitative.regime_overlay.enabled,
+        &config.venue_ticker_endpoints,
         config.venue_ticker_timeout_seconds,
     );
     let refiner = RefinerClient::new(
@@ -542,9 +554,20 @@ async fn run_evaluation_loop(
     } else {
         None
     };
+    // Signals are refreshed off the evaluation loop, so candle downloads never
+    // delay an evaluation; plans read the stored signals.
+    let _regime_overlay_refresh_task = regime_overlay::spawn_refresh_loop(
+        config.clone(),
+        state.clone(),
+        venue_candles.clone(),
+        data_path.clone(),
+        shutdown.clone(),
+    );
     let mut maintenance_review = review_worker::ReadOnlyReview::new();
     let mut last_discovery_ts: f64 = 0.0;
     let mut last_pruning_ts: f64 = 0.0;
+    let mut last_overlay_review_ts: f64 = 0.0;
+    let mut last_review_was_overlay_only = false;
     info!(
         interval_seconds = config.evaluation_interval_seconds,
         backtesting_enabled = config.backtesting_enabled,
@@ -639,6 +662,7 @@ async fn run_evaluation_loop(
                     EvaluationServices {
                         octobot: &octobot,
                         venue_tickers: &venue_tickers,
+                        venue_candles: &venue_candles,
                         refiner: &refiner,
                         fuzzy_engine: &fuzzy_engine,
                         advisor: &advisor,
@@ -670,13 +694,27 @@ async fn run_evaluation_loop(
                             >= config.portfolio_pruning_interval_seconds as f64;
                     // Oldest due review wins, so neither kind monopolises the
                     // single worker when both intervals have elapsed.
+                    let signal_review = MaintenanceKind::Pruning {
+                        signal_review: true,
+                    };
                     let kind = match (discovery_due, pruning_due) {
-                        (true, true) if last_pruning_ts < last_discovery_ts => {
-                            Some(MaintenanceKind::Pruning)
-                        }
+                        (true, true) if last_pruning_ts < last_discovery_ts => Some(signal_review),
                         (true, _) => Some(MaintenanceKind::Discovery),
-                        (_, true) => Some(MaintenanceKind::Pruning),
+                        (_, true) => Some(signal_review),
                         _ => None,
+                    };
+                    // A staged regime-overlay order needs no advisory round, so
+                    // it runs alone and finishes in seconds. It alternates with
+                    // a due signal review, so neither can starve the other.
+                    let overlay_due = now - last_overlay_review_ts
+                        >= REGIME_OVERLAY_MIN_REVIEW_SPACING_SECONDS
+                        && regime_overlay::actions_pending(&config, &state).await;
+                    let kind = if overlay_due && (kind.is_none() || !last_review_was_overlay_only) {
+                        Some(MaintenanceKind::Pruning {
+                            signal_review: false,
+                        })
+                    } else {
+                        kind
                     };
                     if let Some(kind) = kind {
                         state
@@ -687,12 +725,24 @@ async fn run_evaluation_loop(
                             .await;
                         match kind {
                             MaintenanceKind::Discovery => last_discovery_ts = now,
-                            MaintenanceKind::Pruning => last_pruning_ts = now,
+                            MaintenanceKind::Pruning {
+                                signal_review: true,
+                            } => last_pruning_ts = now,
+                            MaintenanceKind::Pruning {
+                                signal_review: false,
+                            } => last_overlay_review_ts = now,
                         }
+                        last_review_was_overlay_only = matches!(
+                            kind,
+                            MaintenanceKind::Pruning {
+                                signal_review: false
+                            }
+                        );
                         let config = config.clone();
                         let state = state.clone();
                         let octobot = octobot.clone();
                         let venue_tickers = venue_tickers.clone();
+                        let venue_candles = venue_candles.clone();
                         let refiner = refiner.clone();
                         let advisor = advisor.clone();
                         let lake = market_data_lake.clone();
@@ -703,24 +753,33 @@ async fn run_evaluation_loop(
                             let services = MaintenanceServices {
                                 octobot: &octobot,
                                 venue_tickers: &venue_tickers,
+                                venue_candles: &venue_candles,
                                 refiner: &refiner,
                                 fuzzy_engine: &fuzzy,
                                 advisor: &advisor,
                                 decision_engine: &engine,
                                 market_data_lake: lake.as_ref(),
                             };
-                            let decision = match kind {
+                            let decisions = match kind {
                                 MaintenanceKind::Discovery => {
                                     plan_non_portfolio_discovery_cycle(&config, &state, services)
                                         .await
+                                        .into_iter()
+                                        .collect()
                                 }
-                                MaintenanceKind::Pruning => {
-                                    plan_portfolio_pruning_cycle(&config, &state, services).await
+                                MaintenanceKind::Pruning { signal_review } => {
+                                    plan_portfolio_pruning_cycle(
+                                        &config,
+                                        &state,
+                                        services,
+                                        signal_review,
+                                    )
+                                    .await
                                 }
                             };
                             MaintenanceReviewResult {
                                 kind,
-                                decision,
+                                decisions,
                                 model_fingerprint: fingerprint,
                             }
                         });
@@ -735,12 +794,21 @@ async fn run_evaluation_loop(
 #[derive(Clone, Copy, Debug)]
 enum MaintenanceKind {
     Discovery,
-    Pruning,
+    /// `signal_review: false` stages regime-overlay orders only, without the
+    /// advisory scoring of held symbols.
+    Pruning {
+        signal_review: bool,
+    },
 }
+
+/// Least time between two overlay-only reviews. Staged overlay orders are at
+/// most one per asset per review, so a large exit completes over a few
+/// evaluation ticks rather than in one burst.
+const REGIME_OVERLAY_MIN_REVIEW_SPACING_SECONDS: f64 = 60.0;
 
 struct MaintenanceReviewResult {
     kind: MaintenanceKind,
-    decision: Option<TradeDecision>,
+    decisions: Vec<TradeDecision>,
     model_fingerprint: Option<String>,
 }
 
@@ -756,21 +824,31 @@ async fn complete_maintenance_review(
     match result {
         Ok(MaintenanceReviewResult {
             kind,
-            decision,
+            decisions,
             model_fingerprint,
         }) => {
             state.log_info("maintenance", format!(
                 "Completed independent {kind:?} review; returning plan for serial execution checks"
             )).await;
-            let permitted = {
+            let permitted = || async {
                 let current = state.0.lock().await;
                 !current.paused && current.pending_override.is_none()
             };
-            if permitted && model_fingerprint == advisor.qualification_fingerprint() {
-                if let Some(decision) = decision {
-                    execute_if_warranted(
+            if permitted().await && model_fingerprint == advisor.qualification_fingerprint() {
+                for decision in decisions.iter().take(MAX_EXECUTIONS_PER_EVALUATION) {
+                    // A pause or override issued mid-batch stops the rest.
+                    if !permitted().await {
+                        state
+                            .log_warn(
+                                "maintenance",
+                                format!("Stopped {kind:?} plan after pause or override"),
+                            )
+                            .await;
+                        break;
+                    }
+                    regime_overlay::execute(
                         octobot,
-                        &decision,
+                        decision,
                         state,
                         config,
                         model_fingerprint.as_deref(),
@@ -870,6 +948,7 @@ fn native_backtest_summary(
 struct EvaluationServices<'a> {
     octobot: &'a OctobotClient,
     venue_tickers: &'a VenueTickerClient,
+    venue_candles: &'a VenueCandleClient,
     refiner: &'a RefinerClient,
     fuzzy_engine: &'a FuzzyEngine,
     advisor: &'a TradingAdvisor,
@@ -887,6 +966,7 @@ async fn run_single_evaluation(
     let EvaluationServices {
         octobot,
         venue_tickers,
+        venue_candles,
         refiner,
         fuzzy_engine,
         advisor,
@@ -1623,6 +1703,25 @@ async fn run_single_evaluation(
             .iter()
             .take(MAX_EXECUTIONS_PER_EVALUATION)
         {
+            // A coin the regime overlay has never tracked is checked before
+            // it is bought; a tracked `off` coin is also refused at execution.
+            if let Some(reason) =
+                regime_overlay::buy_block_reason(config, state, venue_candles, &candidate.decision)
+                    .await
+            {
+                state
+                    .log(
+                        "info",
+                        "regime_overlay",
+                        format!("Trade skipped: {reason}"),
+                        json!({
+                            "exchange": candidate.decision.exchange,
+                            "symbol": candidate.decision.symbol,
+                        }),
+                    )
+                    .await;
+                continue;
+            }
             let elm_fingerprint = advisor.qualification_fingerprint();
             execute_if_warranted(
                 octobot,
@@ -2220,9 +2319,11 @@ fn sort_decision_candidates_for_execution(candidates: &mut [DecisionCandidate]) 
 }
 
 /// Services a read-only discovery or pruning review needs.
+#[derive(Clone, Copy)]
 struct MaintenanceServices<'a> {
     octobot: &'a OctobotClient,
     venue_tickers: &'a VenueTickerClient,
+    venue_candles: &'a VenueCandleClient,
     refiner: &'a RefinerClient,
     fuzzy_engine: &'a FuzzyEngine,
     advisor: &'a TradingAdvisor,
@@ -2238,6 +2339,7 @@ async fn plan_non_portfolio_discovery_cycle(
     let MaintenanceServices {
         octobot,
         venue_tickers,
+        venue_candles,
         refiner,
         fuzzy_engine,
         advisor,
@@ -2317,13 +2419,34 @@ async fn plan_non_portfolio_discovery_cycle(
     // discovery candidate: Gail may decide to top it up after evaluating the
     // same market evidence used for a new portfolio entry.
     let dust_investment_threshold_usd = effective_micro_trade_floor_usd(state, config).await;
-    let candidates = select_non_portfolio_candidates_with_evidence(
+    let mut candidates = select_non_portfolio_candidates_with_evidence(
         &snapshots,
         &portfolio,
         config.token_discovery_candidate_pool_size,
         dust_investment_threshold_usd,
         &historical_features,
     );
+    // Assets the regime overlay has off cannot be bought, so they are not
+    // worth an advisory round.
+    let overlay_off = regime_overlay::overlay_managed_assets(config, state).await;
+    if !overlay_off.is_empty() {
+        let before = candidates.len();
+        candidates.retain(|snapshot| {
+            symbol_base_asset(&snapshot.symbol)
+                .is_none_or(|asset| !overlay_off.contains(&asset.to_ascii_uppercase()))
+        });
+        if candidates.len() < before {
+            state
+                .log_info(
+                    "discovery",
+                    format!(
+                        "Regime overlay excluded {} discovery candidate(s) whose trend is off",
+                        before - candidates.len()
+                    ),
+                )
+                .await;
+        }
+    }
     if candidates.is_empty() {
         state
             .log_info(
@@ -2429,6 +2552,23 @@ async fn plan_non_portfolio_discovery_cycle(
         return None;
     }
 
+    if let Some(reason) =
+        regime_overlay::buy_block_reason(config, state, venue_candles, &decision).await
+    {
+        state
+            .log(
+                "info",
+                "discovery",
+                format!(
+                    "Discovery top candidate {} blocked: {reason}",
+                    scorecard.symbol
+                ),
+                json!({ "scorecard": scorecard }),
+            )
+            .await;
+        return None;
+    }
+
     info!(
         "trading: discovery selected {} (score {:.3}) for automatic entry",
         scorecard.symbol, scorecard.composite_score
@@ -2447,25 +2587,67 @@ async fn plan_non_portfolio_discovery_cycle(
     Some(decision)
 }
 
+/// Pruning review: staged regime-overlay exits and re-entries, plus (when
+/// `signal_review` is set and signal pruning is enabled) the advisory-scored
+/// sell of the most bearish held symbol.
+///
+/// Overlay exits do not need a bearish composite score: the trend rule alone
+/// decides them, and their size is staged by `exit_order_max_usd`. The overlay
+/// is planned after the advisory round so its prices and timestamps are fresh
+/// when the plan returns to the execution owner. A held symbol the overlay is
+/// exiting is left out of the advisory round.
 async fn plan_portfolio_pruning_cycle(
     config: &TradingConfig,
     state: &SharedTradingState,
     services: MaintenanceServices<'_>,
+    signal_review: bool,
+) -> Vec<TradeDecision> {
+    let octobot = services.octobot;
+    let override_pending = state.0.lock().await.pending_override.is_some();
+    if override_pending {
+        debug!("trading: pruning review skipped due to pending operator override");
+        return Vec::new();
+    }
+    let mut decisions = Vec::new();
+    if signal_review && config.portfolio_pruning_enabled {
+        let overlay_managed = regime_overlay::overlay_managed_assets(config, state).await;
+        decisions.extend(plan_signal_pruning(config, state, services, &overlay_managed).await);
+    }
+    if config.quantitative.regime_overlay.enabled {
+        let Some(portfolio) = load_current_portfolio_snapshot(state, octobot).await else {
+            return decisions;
+        };
+        let overlay = regime_overlay::plan_decisions(config, state, octobot, &portfolio).await;
+        // The overlay owns the exit of an `off` asset; never sell it twice.
+        decisions.retain(|decision| {
+            !overlay.iter().any(|planned| {
+                planned.symbol.eq_ignore_ascii_case(&decision.symbol)
+                    && trade_action_side(&planned.action) == trade_action_side(&decision.action)
+            })
+        });
+        decisions.splice(0..0, overlay);
+    }
+    decisions
+}
+
+/// Advisory-scored pruning: sell the most bearish held symbol when its
+/// composite score clears `portfolio_pruning_min_composite_score`.
+async fn plan_signal_pruning(
+    config: &TradingConfig,
+    state: &SharedTradingState,
+    services: MaintenanceServices<'_>,
+    overlay_managed: &HashSet<String>,
 ) -> Option<TradeDecision> {
     let MaintenanceServices {
         octobot,
         venue_tickers,
+        venue_candles: _,
         refiner,
         fuzzy_engine,
         advisor,
         decision_engine,
         market_data_lake,
     } = services;
-    let override_pending = state.0.lock().await.pending_override.is_some();
-    if override_pending {
-        debug!("trading: pruning review skipped due to pending operator override");
-        return None;
-    }
 
     let Some(portfolio) = load_current_portfolio_snapshot(state, octobot).await else {
         warn!("trading: pruning review skipped because portfolio is unavailable");
@@ -2531,6 +2713,7 @@ async fn plan_portfolio_pruning_cycle(
         config.portfolio_pruning_min_holding_usd,
         config.portfolio_pruning_candidate_pool_size,
         config.portfolio_pruning_include_dust,
+        overlay_managed,
     );
     if candidates.is_empty() {
         state
@@ -3172,12 +3355,14 @@ fn select_portfolio_pruning_candidates(
     min_holding_usd: f64,
     pool_size: usize,
     include_dust: bool,
+    excluded_assets: &HashSet<String>,
 ) -> Vec<MarketSnapshot> {
     let held_assets = portfolio
         .currencies
         .iter()
         .filter(|(asset, balance)| {
             !is_stablecoin(asset)
+                && !excluded_assets.contains(&asset.to_ascii_uppercase())
                 && (balance.free > 0.0 || balance.total > 0.0)
                 && (include_dust
                     || balance
@@ -4008,13 +4193,31 @@ fn backtest_profitability_qualified(config: &TradingConfig, state: &TradingState
         })
 }
 
+/// What `execute_if_warranted` did with a decision.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ExecutionOutcome {
+    /// A gate stopped it; the log says which.
+    NotExecuted,
+    /// Every read-only gate passed and it was recorded as a paper intent.
+    Paper { amount_usd: f64, price: Option<f64> },
+    /// The order was placed and recorded.
+    Placed {
+        amount_usd: f64,
+        price: Option<f64>,
+        order_id: String,
+    },
+    /// The order failed or its acknowledgement was lost; the intent lease is
+    /// retained until expiry.
+    Uncertain,
+}
+
 async fn execute_if_warranted(
     octobot: &OctobotClient,
     decision: &TradeDecision,
     state: &SharedTradingState,
     config: &TradingConfig,
     elm_model_fingerprint: Option<&str>,
-) {
+) -> ExecutionOutcome {
     let mut execution_amount_usd = decision.amount_usd;
     let mut execution_exchange = decision.exchange.clone();
     let mut execution_reference_price = decision.reference_price;
@@ -4024,13 +4227,13 @@ async fn execute_if_warranted(
     match &decision.action {
         TradeAction::Hold => {
             debug!("trading: hold — no trade placed");
-            return;
+            return ExecutionOutcome::NotExecuted;
         }
         TradeAction::Cancel => {
             // Nothing to submit. A Cancel override is cleared by
             // `attempt_operator_override`, like every other override.
             debug!("trading: cancel action — no new order to place");
-            return;
+            return ExecutionOutcome::NotExecuted;
         }
         _ => {}
     }
@@ -4038,7 +4241,7 @@ async fn execute_if_warranted(
     let side = match &decision.action {
         TradeAction::Buy | TradeAction::StrongBuy => "buy",
         TradeAction::Sell | TradeAction::StrongSell => "sell",
-        _ => return,
+        _ => return ExecutionOutcome::NotExecuted,
     };
 
     if decision.exchange.is_empty() || decision.symbol.is_empty() {
@@ -4046,7 +4249,31 @@ async fn execute_if_warranted(
         state
             .log_warn("execute", "No target exchange/symbol — trade skipped")
             .await;
-        return;
+        return ExecutionOutcome::NotExecuted;
+    }
+
+    // Regime overlay: no buy of an `off` asset from any path, and an overlay
+    // order is dropped if its signal changed since it was planned.
+    let overlay_config = &config.quantitative.regime_overlay;
+    let overlay_intent = decision.regime_overlay.as_ref();
+    if let Some(reason) =
+        regime_overlay::execution_block_reason(config, state, decision, side).await
+    {
+        info!("trading: {reason}");
+        state
+            .log(
+                "warn",
+                "regime_overlay",
+                format!("Trade skipped: {reason}"),
+                json!({
+                    "exchange": decision.exchange,
+                    "symbol": decision.symbol,
+                    "side": side,
+                    "regime_overlay": overlay_intent,
+                }),
+            )
+            .await;
+        return ExecutionOutcome::NotExecuted;
     }
 
     if !decision.override_applied {
@@ -4062,13 +4289,13 @@ async fn execute_if_warranted(
                     ),
                 )
                 .await;
-            return;
+            return ExecutionOutcome::NotExecuted;
         }
         let Some(market_fetched_at) = decision.market_fetched_at else {
             state
                 .log_warn("execute", "Trade skipped: decision has no market timestamp")
                 .await;
-            return;
+            return ExecutionOutcome::NotExecuted;
         };
         let market_age = (now - market_fetched_at).max(0.0);
         if market_age > config.market_snapshot_ttl_seconds {
@@ -4081,9 +4308,11 @@ async fn execute_if_warranted(
                     ),
                 )
                 .await;
-            return;
+            return ExecutionOutcome::NotExecuted;
         }
-        if !decision.economics.is_worthwhile() {
+        // Overlay orders are book-level rule actions with no per-trade edge
+        // estimate; the net-edge gate applies to per-trade signals only.
+        if overlay_intent.is_none() && !decision.economics.is_worthwhile() {
             state
                 .log_warn(
                     "execute",
@@ -4094,7 +4323,7 @@ async fn execute_if_warranted(
                     ),
                 )
                 .await;
-            return;
+            return ExecutionOutcome::NotExecuted;
         }
     }
 
@@ -4143,7 +4372,7 @@ async fn execute_if_warranted(
                     ),
                 )
                 .await;
-            return;
+            return ExecutionOutcome::NotExecuted;
         };
 
         if max_buy_amount_usd <= 0.0 {
@@ -4160,7 +4389,7 @@ async fn execute_if_warranted(
                     ),
                 )
                 .await;
-            return;
+            return ExecutionOutcome::NotExecuted;
         }
 
         if execution_amount_usd > max_buy_amount_usd + f64::EPSILON {
@@ -4277,7 +4506,7 @@ async fn execute_if_warranted(
                                     ),
                                 )
                                 .await;
-                            return;
+                            return ExecutionOutcome::NotExecuted;
                         }
 
                         if execution_amount_usd > max_sell_amount_usd + f64::EPSILON {
@@ -4317,7 +4546,7 @@ async fn execute_if_warranted(
                             ),
                         )
                         .await;
-                    return;
+                    return ExecutionOutcome::NotExecuted;
                 }
                 SellBalanceAvailability::Missing => {
                     warn!(
@@ -4333,7 +4562,7 @@ async fn execute_if_warranted(
                             ),
                         )
                         .await;
-                    return;
+                    return ExecutionOutcome::NotExecuted;
                 }
             }
         }
@@ -4356,7 +4585,7 @@ async fn execute_if_warranted(
                 ),
             )
             .await;
-        return;
+        return ExecutionOutcome::NotExecuted;
     }
 
     // Reprice only after venue routing and balance-based amount capping. This
@@ -4375,7 +4604,7 @@ async fn execute_if_warranted(
                         format!("Trade skipped: immediate repricing failed: {error}"),
                     )
                     .await;
-                return;
+                return ExecutionOutcome::NotExecuted;
             }
         };
         let fresh_age = (now_ts() - fresh_snapshot.fetched_at).max(0.0);
@@ -4386,13 +4615,13 @@ async fn execute_if_warranted(
                     format!("Trade skipped: repricing snapshot is {fresh_age:.1}s old"),
                 )
                 .await;
-            return;
+            return ExecutionOutcome::NotExecuted;
         }
         let Some(reference_price) = decision.reference_price else {
             state
                 .log_warn("execute", "Trade skipped: decision has no reference price")
                 .await;
-            return;
+            return ExecutionOutcome::NotExecuted;
         };
         let adverse_drift_bps =
             adverse_reprice_drift_bps(side, reference_price, fresh_snapshot.price);
@@ -4415,9 +4644,9 @@ async fn execute_if_warranted(
             adverse_drift_bps,
         );
         let repriced_net_edge_bps = repriced.net_edge_bps;
-        if adverse_drift_bps > config.max_reprice_drift_bps
-            || repriced_net_edge_bps + f64::EPSILON < decision.economics.required_net_edge_bps
-        {
+        let edge_below_requirement = overlay_intent.is_none()
+            && repriced_net_edge_bps + f64::EPSILON < decision.economics.required_net_edge_bps;
+        if adverse_drift_bps > config.max_reprice_drift_bps || edge_below_requirement {
             state
                 .log(
                     "warn",
@@ -4443,7 +4672,7 @@ async fn execute_if_warranted(
                     }),
                 )
                 .await;
-            return;
+            return ExecutionOutcome::NotExecuted;
         }
         execution_reference_price = Some(fresh_snapshot.price);
     }
@@ -4452,7 +4681,7 @@ async fn execute_if_warranted(
         state
             .log_warn("execute", "Unable to derive order intent — trade skipped")
             .await;
-        return;
+        return ExecutionOutcome::NotExecuted;
     };
     let paper_policy = PaperQualificationPolicy {
         min_evaluations: config.paper_qualification_min_evaluations,
@@ -4472,16 +4701,29 @@ async fn execute_if_warranted(
         let current = state.0.lock().await;
         backtest_profitability_qualified(config, &current)
     };
+    // A live-mode overlay exit may skip the backtest-profitability gate (see
+    // `docs/trading-regime-overlay.md`): it only sells a holding into USDT,
+    // so it can reduce exposure but never add any, and the gate exists to stop
+    // an unprofitable signal strategy from opening positions. Re-entries and
+    // every other decision still need the gate. Operator permission, paper
+    // qualification, freshness, balance, venue and lease checks all still apply.
+    let overlay_exit_exempt = overlay_intent
+        .is_some_and(|intent| intent.kind == OverlayActionKind::Exit)
+        && overlay_config.exits_exempt_from_backtest_gate();
+    let profitability_gate_passed = profitability_qualified || overlay_exit_exempt;
+    // Paper-mode overlay orders never go live, whatever the global setting.
+    let overlay_paper_only = overlay_intent.is_some() && !overlay_config.is_live();
     let auto_live_ready =
-        config.live_execution_auto_gate_enabled && paper_qualified && profitability_qualified;
+        config.live_execution_auto_gate_enabled && paper_qualified && profitability_gate_passed;
     // `live_execution_enabled` is an operator permission, not a bypass of
     // qualification.  In particular, a deployment with that flag set must
     // still remain in paper-observation mode until the current build has
     // qualified.  This allows a clean paper window to accumulate instead of
     // entering the live path and silently starving qualification evidence.
-    let effective_live_execution = (config.live_execution_enabled || auto_live_ready)
+    let effective_live_execution = !overlay_paper_only
+        && (config.live_execution_enabled || auto_live_ready)
         && paper_qualified
-        && profitability_qualified;
+        && profitability_gate_passed;
 
     if !effective_live_execution {
         if decision.override_applied {
@@ -4491,7 +4733,39 @@ async fn execute_if_warranted(
                     "Operator overrides are not counted as paper qualification evidence",
                 )
                 .await;
-            return;
+            return ExecutionOutcome::NotExecuted;
+        }
+        if let Some(intent) = overlay_intent {
+            // Overlay orders are rule actions, not signal evidence: they are
+            // recorded as paper intents but never count towards qualification.
+            state
+                .log(
+                    "info",
+                    "regime_overlay",
+                    format!(
+                        "Regime overlay {} recorded as a paper intent: {}/{} ${:.2}",
+                        intent.kind.as_str(),
+                        execution_exchange,
+                        decision.symbol,
+                        execution_amount_usd
+                    ),
+                    json!({
+                        "intent": intent,
+                        "overlay_mode": overlay_config.mode.as_str(),
+                        "reference_price": execution_reference_price,
+                        "live_blockers": {
+                            "overlay_paper_mode": overlay_paper_only,
+                            "operator_permission": !(config.live_execution_enabled || config.live_execution_auto_gate_enabled),
+                            "paper_qualification": !paper_qualified,
+                            "backtest_profitability": !profitability_gate_passed,
+                        },
+                    }),
+                )
+                .await;
+            return ExecutionOutcome::Paper {
+                amount_usd: execution_amount_usd,
+                price: execution_reference_price,
+            };
         }
         let (is_new, qualified, validated_intents, observed_evaluations) = {
             let mut current = state.0.lock().await;
@@ -4541,7 +4815,10 @@ async fn execute_if_warranted(
                 }),
             )
             .await;
-        return;
+        return ExecutionOutcome::Paper {
+            amount_usd: execution_amount_usd,
+            price: execution_reference_price,
+        };
     }
     if auto_live_ready && !config.live_execution_enabled {
         state
@@ -4552,6 +4829,7 @@ async fn execute_if_warranted(
                 json!({
                     "paper_qualified": paper_qualified,
                     "profitability_qualified": profitability_qualified,
+                    "regime_overlay_exit_exempt": overlay_exit_exempt,
                     "backtest_profitability_threshold": config.backtest_profitability_threshold,
                 }),
             )
@@ -4571,10 +4849,10 @@ async fn execute_if_warranted(
                     }),
                 )
                 .await;
-            return;
+            return ExecutionOutcome::NotExecuted;
         }
     }
-    if config.backtesting_enabled && !profitability_qualified {
+    if config.backtesting_enabled && !profitability_gate_passed {
         state
             .log(
                 "warn",
@@ -4585,7 +4863,20 @@ async fn execute_if_warranted(
                 }),
             )
             .await;
-        return;
+        return ExecutionOutcome::NotExecuted;
+    }
+    if overlay_exit_exempt && config.backtesting_enabled && !profitability_qualified {
+        state
+            .log(
+                "warn",
+                "regime_overlay",
+                "Live overlay exit proceeding under the backtest-gate exemption",
+                json!({
+                    "intent": overlay_intent,
+                    "required_profitability_pct": config.backtest_profitability_threshold,
+                }),
+            )
+            .await;
     }
     if let Err(reason) =
         claim_execution_intent(state, &intent_key, config, decision.override_applied).await
@@ -4603,7 +4894,7 @@ async fn execute_if_warranted(
                 json!({ "intent_key": intent_key }),
             )
             .await;
-        return;
+        return ExecutionOutcome::NotExecuted;
     }
     // The lease must be durable before any mutating OctoBot endpoint is called.
     if let Err(err) = state
@@ -4617,7 +4908,7 @@ async fn execute_if_warranted(
                 format!("Trade skipped: unable to persist execution intent lease: {err}"),
             )
             .await;
-        return;
+        return ExecutionOutcome::NotExecuted;
     }
 
     let pair_activation = match octobot
@@ -4642,7 +4933,7 @@ async fn execute_if_warranted(
                     ),
                 )
                 .await;
-            return;
+            return ExecutionOutcome::NotExecuted;
         }
     };
 
@@ -4664,7 +4955,7 @@ async fn execute_if_warranted(
                 ),
             )
             .await;
-        return;
+        return ExecutionOutcome::NotExecuted;
     }
 
     let result = if side == "buy" {
@@ -4698,6 +4989,7 @@ async fn execute_if_warranted(
                 fuzzy_confidence: decision.fuzzy_confidence,
                 ai_confidence: decision.ai_confidence,
                 source: TradeRecordSource::Gail,
+                regime_overlay: overlay_intent.map(|intent| intent.kind),
             };
             {
                 let mut s = state.0.lock().await;
@@ -4719,7 +5011,12 @@ async fn execute_if_warranted(
                     );
                 }
                 s.record_trade(trade);
-                if let Some(entry_price) = order.price.or(execution_reference_price) {
+                // Overlay orders are not signal outcomes: keeping them out of
+                // the markout ledger keeps provider/symbol calibration and ROI
+                // feedback about the per-trade signals only.
+                if overlay_intent.is_none()
+                    && let Some(entry_price) = order.price.or(execution_reference_price)
+                {
                     let holding_horizon_seconds = decision
                         .holding_horizon_seconds
                         .unwrap_or(config.markout_horizon_seconds)
@@ -4754,12 +5051,18 @@ async fn execute_if_warranted(
                         "order_id": order.order_id,
                         "status": order.status,
                         "execution_round_trip_cost_bps": execution_round_trip_cost_bps,
+                        "regime_overlay": overlay_intent,
                     }),
                 )
                 .await;
             // Filled trades are safety-critical history. Persist immediately so
             // a pod restart cannot erase deduplication or ROI feedback records.
             state.persist(&PathBuf::from(&config.data_path)).await;
+            ExecutionOutcome::Placed {
+                amount_usd: execution_amount_usd,
+                price: order.price.or(execution_reference_price),
+                order_id: order.order_id.clone(),
+            }
         }
         Err(err) => {
             // A transport failure after request submission is ambiguous: the
@@ -4779,6 +5082,7 @@ async fn execute_if_warranted(
                     ),
                 )
                 .await;
+            ExecutionOutcome::Uncertain
         }
     }
 }

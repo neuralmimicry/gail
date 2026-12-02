@@ -1,0 +1,2034 @@
+//! Bridge glue for the book-level regime overlay.
+//!
+//! The rule, the persisted state and the order staging are pure and live in
+//! [`super::quantitative::regime`]. This module connects them to the bridge:
+//!
+//! * a background task refreshes daily bars for every held asset and BTC from
+//!   the venues' public candle APIs and records signals and switches, so the
+//!   evaluation loop never waits on candle downloads;
+//! * the pruning review turns `off` holdings into staged sells and assets that
+//!   turned back `on` into staged re-entries ([`plan_decisions`]);
+//! * the serial execution owner runs those through `execute_if_warranted` and
+//!   books the result ([`execute`]);
+//! * discovery and execution refuse buys of `off` assets;
+//! * `/v1/trading/status` and `/metrics` report the overlay.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+
+use futures::{StreamExt, stream};
+use serde_json::{Value, json};
+use tokio::{sync::watch, task::JoinHandle};
+use tracing::info;
+
+use super::config::TradingConfig;
+use super::decision::{RegimeOverlayIntent, TradeDecision};
+use super::octobot::{MarketSnapshot, OctobotClient, OctobotPortfolio};
+use super::quantitative::regime::{
+    DAY_SECONDS, OverlayAction, OverlayActionKind, OverlayHolding, OverlayLimits, RegimeEvaluation,
+    RegimeOverlayState, RegimeSignal, RegimeSwitch, evaluate_regime,
+};
+use super::state::{SharedTradingState, TradeAction, TradingState};
+use super::venue_candles::VenueCandleClient;
+use super::{
+    ExecutionOutcome, MAX_EXECUTIONS_PER_EVALUATION, execute_if_warranted, is_stablecoin, now_ts,
+    symbol_base_asset,
+};
+
+/// Reference asset always tracked, held or not.
+const REFERENCE_ASSET: &str = "BTC";
+
+/// How often the refresh task wakes to see whether a refresh is due.
+const REFRESH_POLL_SECONDS: u64 = 60;
+
+/// Upper bound on one refresh, whatever the venues do.
+const REFRESH_DEADLINE_SECONDS: u64 = 300;
+
+/// Candle requests in flight at once during a refresh.
+const REFRESH_PARALLEL_REQUESTS: usize = 4;
+
+/// An asset that is not held and has no exit record is forgotten after this.
+const UNTRACKED_RETENTION_SECONDS: f64 = 2.0 * DAY_SECONDS;
+
+/// Holdings as the overlay sees them: non-stable assets with a positive USD
+/// value, priced at the portfolio's valuation, on the exchange holding most.
+pub(super) fn overlay_holdings(portfolio: &OctobotPortfolio) -> Vec<OverlayHolding> {
+    let mut holdings = portfolio
+        .currencies
+        .iter()
+        .filter(|(asset, _)| !is_stablecoin(asset))
+        .filter_map(|(asset, balance)| {
+            let quantity = balance.total;
+            let value = balance.value_usd?;
+            if !(quantity.is_finite() && quantity > 0.0 && value.is_finite() && value > 0.0) {
+                return None;
+            }
+            let exchange = portfolio
+                .exchange_currencies
+                .iter()
+                .filter_map(|(exchange, balances)| {
+                    balances
+                        .iter()
+                        .find(|(held, _)| held.eq_ignore_ascii_case(asset))
+                        .map(|(_, balance)| (exchange, balance.total))
+                })
+                .filter(|(_, total)| total.is_finite() && *total > 0.0)
+                .max_by(|left, right| left.1.total_cmp(&right.1))
+                .map(|(exchange, _)| exchange.clone())
+                .unwrap_or_default();
+            Some(OverlayHolding {
+                asset: asset.trim().to_ascii_uppercase(),
+                exchange,
+                quantity,
+                price: value / quantity,
+            })
+        })
+        .collect::<Vec<_>>();
+    holdings.sort_by(|left, right| left.asset.cmp(&right.asset));
+    holdings
+}
+
+/// Order limits from the effective (runtime-overridable) trade caps.
+pub(super) fn overlay_limits(state: &TradingState, config: &TradingConfig) -> OverlayLimits {
+    let overrides = state.config_overrides.as_ref();
+    let min_order_usd = overrides
+        .and_then(|overrides| overrides.micro_trade_min_usd)
+        .unwrap_or(config.micro_trade_min_usd)
+        .max(0.01);
+    let entry_order_max_usd = overrides
+        .and_then(|overrides| overrides.micro_trade_max_usd)
+        .unwrap_or(config.micro_trade_max_usd)
+        .max(min_order_usd);
+    OverlayLimits {
+        min_order_usd,
+        exit_order_max_usd: config.quantitative.regime_overlay.exit_order_max_usd,
+        entry_order_max_usd,
+    }
+}
+
+fn current_holdings(state: &TradingState) -> Vec<OverlayHolding> {
+    state
+        .current_portfolio
+        .as_ref()
+        .map(overlay_holdings)
+        .unwrap_or_default()
+}
+
+/// Whether the overlay has an exit or re-entry to stage now, ignoring assets
+/// in their no-progress retry delay. Reads state only.
+pub(super) async fn actions_pending(config: &TradingConfig, state: &SharedTradingState) -> bool {
+    let overlay = &config.quantitative.regime_overlay;
+    if !overlay.enabled {
+        return false;
+    }
+    let current = state.0.lock().await;
+    let limits = overlay_limits(&current, config);
+    !current
+        .regime_overlay
+        .plan_actions_at(&current_holdings(&current), overlay, &limits, now_ts())
+        .is_empty()
+}
+
+/// Assets whose exit the overlay owns. Signal-based pruning skips them, so a
+/// slow advisory round is not spent on a holding the rule is already selling.
+pub(super) async fn overlay_managed_assets(
+    config: &TradingConfig,
+    state: &SharedTradingState,
+) -> HashSet<String> {
+    if !config.quantitative.regime_overlay.enabled {
+        return HashSet::new();
+    }
+    let current = state.0.lock().await;
+    current
+        .regime_overlay
+        .assets
+        .iter()
+        .filter(|(_, entry)| entry.signal() == RegimeSignal::Off)
+        .map(|(asset, _)| asset.clone())
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Background refresh
+// ---------------------------------------------------------------------------
+
+/// Start the refresh task when the overlay is enabled. It stops on shutdown.
+pub(super) fn spawn_refresh_loop(
+    config: Arc<TradingConfig>,
+    state: SharedTradingState,
+    candles: VenueCandleClient,
+    data_path: PathBuf,
+    mut shutdown: watch::Receiver<()>,
+) -> Option<JoinHandle<()>> {
+    let overlay = &config.quantitative.regime_overlay;
+    if !overlay.enabled {
+        return None;
+    }
+    info!(
+        mode = %overlay.mode,
+        rule = %overlay.rule_label(),
+        data_refresh_seconds = overlay.data_refresh_seconds,
+        "trading: regime overlay enabled"
+    );
+    Some(tokio::spawn(async move {
+        let mut poll = tokio::time::interval(Duration::from_secs(REFRESH_POLL_SECONDS));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                _ = poll.tick() => {},
+            }
+            if !refresh_due(&config, &state).await {
+                continue;
+            }
+            let refresh = tokio::time::timeout(
+                Duration::from_secs(REFRESH_DEADLINE_SECONDS),
+                refresh(&config, &state, &candles),
+            );
+            let result = tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                result = refresh => result,
+            };
+            if result.is_err() {
+                let mut current = state.0.lock().await;
+                current.regime_overlay.last_refresh_at = Some(now_ts());
+                current.regime_overlay.last_refresh_error = Some(format!(
+                    "refresh exceeded {REFRESH_DEADLINE_SECONDS} s; signals were not updated"
+                ));
+                current.log_warn(
+                    "regime_overlay",
+                    format!("Daily-bar refresh exceeded {REFRESH_DEADLINE_SECONDS} s"),
+                );
+            }
+            state.persist(&data_path).await;
+        }
+    }))
+}
+
+/// A refresh is due when the refresh interval has passed or a holding worth
+/// trading has never been evaluated (start-up, or a new position).
+async fn refresh_due(config: &TradingConfig, state: &SharedTradingState) -> bool {
+    let overlay = &config.quantitative.regime_overlay;
+    let current = state.0.lock().await;
+    let now = now_ts();
+    let interval_elapsed = current
+        .regime_overlay
+        .last_refresh_at
+        .is_none_or(|at| now - at >= overlay.data_refresh_seconds as f64);
+    if interval_elapsed {
+        return true;
+    }
+    let limits = overlay_limits(&current, config);
+    current_holdings(&current).iter().any(|holding| {
+        holding.value_usd() + f64::EPSILON >= limits.min_order_usd
+            && !current.regime_overlay.assets.contains_key(&holding.asset)
+    })
+}
+
+/// What one refresh did, for logs and tests.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub(super) struct RefreshSummary {
+    pub assets: usize,
+    pub on: usize,
+    pub off: usize,
+    pub unknown: usize,
+    pub switches: Vec<String>,
+    pub fetch_errors: Vec<String>,
+}
+
+/// Download daily bars for held assets, BTC and assets being exited or
+/// re-entered, evaluate the rule and record signals, switches and exit
+/// records. Network work happens before the state lock is taken.
+pub(super) async fn refresh(
+    config: &TradingConfig,
+    state: &SharedTradingState,
+    candles: &VenueCandleClient,
+) -> RefreshSummary {
+    let overlay = &config.quantitative.regime_overlay;
+    let (holdings, limits, tracked) = {
+        let current = state.0.lock().await;
+        let tracked = current
+            .regime_overlay
+            .assets
+            .iter()
+            .filter_map(|(asset, entry)| {
+                let record = entry.exit.as_ref()?;
+                let exchange = Some(record.exchange.clone())
+                    .filter(|exchange| !exchange.is_empty())
+                    .or_else(|| entry.data_exchange.clone());
+                Some((asset.clone(), exchange))
+            })
+            .collect::<Vec<_>>();
+        (
+            current_holdings(&current),
+            overlay_limits(&current, config),
+            tracked,
+        )
+    };
+    let mut targets: BTreeMap<String, Option<String>> = BTreeMap::new();
+    targets.insert(REFERENCE_ASSET.to_string(), None);
+    for holding in &holdings {
+        if holding.value_usd() + f64::EPSILON >= limits.min_order_usd {
+            targets.insert(
+                holding.asset.clone(),
+                Some(holding.exchange.clone()).filter(|exchange| !exchange.is_empty()),
+            );
+        }
+    }
+    for (asset, exchange) in tracked {
+        targets.entry(asset).or_insert(exchange);
+    }
+    let bars_wanted = overlay.bars_to_fetch();
+    let results = stream::iter(targets.clone())
+        .map(|(asset, exchange)| {
+            let candles = candles.clone();
+            async move {
+                let result = candles
+                    .daily_bars_any_venue(exchange.as_deref(), &asset, bars_wanted)
+                    .await;
+                (asset, result)
+            }
+        })
+        .buffer_unordered(REFRESH_PARALLEL_REQUESTS)
+        .collect::<Vec<_>>()
+        .await;
+
+    let now = now_ts();
+    let mut summary = RefreshSummary {
+        assets: results.len(),
+        ..RefreshSummary::default()
+    };
+    let mut current = state.0.lock().await;
+    for (asset, result) in results {
+        let (evaluation, exchange, error) = match result {
+            Ok(series) => (
+                evaluate_regime(
+                    &series.bars,
+                    now,
+                    &overlay.rule,
+                    overlay.lookback_days,
+                    &overlay.cadence,
+                ),
+                Some(series.exchange.clone()),
+                None,
+            ),
+            Err(error) => {
+                summary.fetch_errors.push(format!("{asset}: {error}"));
+                (
+                    RegimeEvaluation::unknown(format!("daily bars unavailable: {error}")),
+                    None,
+                    Some(error),
+                )
+            }
+        };
+        match evaluation.signal {
+            RegimeSignal::On => summary.on += 1,
+            RegimeSignal::Off => summary.off += 1,
+            RegimeSignal::Unknown => summary.unknown += 1,
+        }
+        if let Some(switch) = current
+            .regime_overlay
+            .apply_evaluation(&asset, exchange, evaluation, error, now)
+        {
+            summary
+                .switches
+                .push(log_switch(&mut current, &switch, config));
+        }
+    }
+    let events = current
+        .regime_overlay
+        .sync_exit_records(&holdings, overlay, &limits, now);
+    for event in events {
+        info!("trading: regime overlay {event}");
+        current.log(
+            "info",
+            "regime_overlay",
+            format!("Regime overlay {event}"),
+            json!({ "mode": overlay.mode.as_str() }),
+        );
+    }
+    let mut keep = targets.into_keys().collect::<Vec<_>>();
+    keep.push(REFERENCE_ASSET.to_string());
+    current
+        .regime_overlay
+        .prune_untracked(&keep, now, UNTRACKED_RETENTION_SECONDS);
+    current.regime_overlay.last_refresh_at = Some(now);
+    current.regime_overlay.last_refresh_error =
+        (!summary.fetch_errors.is_empty()).then(|| summary.fetch_errors.join("; "));
+    // Quiet refreshes stay out of the activity log; status shows them.
+    if !summary.switches.is_empty() || !summary.fetch_errors.is_empty() {
+        current.log(
+            if summary.fetch_errors.is_empty() {
+                "info"
+            } else {
+                "warn"
+            },
+            "regime_overlay",
+            format!(
+                "Regime overlay refreshed {} assets: {} on, {} off, {} unknown",
+                summary.assets, summary.on, summary.off, summary.unknown
+            ),
+            json!(summary),
+        );
+    }
+    summary
+}
+
+/// Log a switch (or first observation) and return a one-line summary.
+fn log_switch(state: &mut TradingState, switch: &RegimeSwitch, config: &TradingConfig) -> String {
+    let overlay = &config.quantitative.regime_overlay;
+    let marker = if switch.from == RegimeSignal::Unknown {
+        "REGIME_OBSERVED"
+    } else {
+        "REGIME_SWITCH"
+    };
+    let line = format!(
+        "{} {} -> {}",
+        switch.asset,
+        switch.from.as_str(),
+        switch.to.as_str()
+    );
+    info!(
+        asset = %switch.asset,
+        from = switch.from.as_str(),
+        to = switch.to.as_str(),
+        close = ?switch.evaluation.close,
+        sma = ?switch.evaluation.sma,
+        trailing_return = ?switch.evaluation.trailing_return,
+        bar_close = ?switch.evaluation.as_of,
+        mode = %overlay.mode,
+        "trading: {marker}"
+    );
+    state.log(
+        "info",
+        "regime_overlay",
+        format!("{marker} {line}: {}", switch.evaluation.reason),
+        json!({
+            "asset": switch.asset,
+            "from": switch.from,
+            "to": switch.to,
+            "rule": overlay.rule_label(),
+            "mode": overlay.mode.as_str(),
+            "evaluation": switch.evaluation,
+        }),
+    );
+    line
+}
+
+// ---------------------------------------------------------------------------
+// Planning (pruning review) and discovery gate
+// ---------------------------------------------------------------------------
+
+/// Staged overlay orders as executable decisions, priced from fresh market
+/// snapshots. Exits come first. An action without a fresh snapshot is skipped
+/// and retried on the next review.
+pub(super) async fn plan_decisions(
+    config: &TradingConfig,
+    state: &SharedTradingState,
+    octobot: &OctobotClient,
+    portfolio: &OctobotPortfolio,
+) -> Vec<TradeDecision> {
+    let overlay = &config.quantitative.regime_overlay;
+    if !overlay.enabled {
+        return Vec::new();
+    }
+    let holdings = overlay_holdings(portfolio);
+    let draft = {
+        let mut current = state.0.lock().await;
+        let limits = overlay_limits(&current, config);
+        let now = now_ts();
+        // Record pre-exit sleeves for holdings that turned `off` since the
+        // last refresh, so every planned exit is booked against a record.
+        for event in current
+            .regime_overlay
+            .sync_exit_records(&holdings, overlay, &limits, now)
+        {
+            current.log(
+                "info",
+                "regime_overlay",
+                format!("Regime overlay {event}"),
+                json!({ "mode": overlay.mode.as_str() }),
+            );
+        }
+        current
+            .regime_overlay
+            .plan_actions_at(&holdings, overlay, &limits, now)
+    };
+    if draft.is_empty() {
+        return Vec::new();
+    }
+    let mut skipped = Vec::new();
+    let mut skipped_assets = Vec::new();
+    let targets = draft
+        .iter()
+        .filter(|action| {
+            let routable = !action.exchange.trim().is_empty();
+            if !routable {
+                skipped.push(format!("{}: no exchange holds or traded it", action.asset));
+                skipped_assets.push(action.asset.clone());
+            }
+            routable
+        })
+        .map(|action| (action.exchange.clone(), action.symbol.clone()))
+        .collect::<Vec<_>>();
+    let snapshots = octobot.get_market_snapshots_for_targets(&targets).await;
+    let now = now_ts();
+    let fresh = |action: &OverlayAction| -> Option<MarketSnapshot> {
+        snapshots
+            .iter()
+            .filter(|snapshot| {
+                snapshot.exchange.eq_ignore_ascii_case(&action.exchange)
+                    && snapshot.symbol.eq_ignore_ascii_case(&action.symbol)
+                    && snapshot.price.is_finite()
+                    && snapshot.price > 0.0
+                    && (now - snapshot.fetched_at).abs() <= config.market_snapshot_ttl_seconds
+            })
+            .max_by(|left, right| left.fetched_at.total_cmp(&right.fetched_at))
+            .cloned()
+    };
+    // Size the orders again at the fresh price.
+    let mut repriced = holdings.clone();
+    for action in &draft {
+        let Some(snapshot) = fresh(action) else {
+            continue;
+        };
+        match repriced
+            .iter_mut()
+            .find(|holding| holding.asset == action.asset)
+        {
+            Some(holding) => holding.price = snapshot.price,
+            None => repriced.push(OverlayHolding {
+                asset: action.asset.clone(),
+                exchange: snapshot.exchange.clone(),
+                quantity: 0.0,
+                price: snapshot.price,
+            }),
+        }
+    }
+    let (actions, intents) = {
+        let current = state.0.lock().await;
+        let limits = overlay_limits(&current, config);
+        let actions = current
+            .regime_overlay
+            .plan_actions_at(&repriced, overlay, &limits, now_ts());
+        let intents = actions
+            .iter()
+            .map(|action| {
+                let evaluation = current
+                    .regime_overlay
+                    .assets
+                    .get(&action.asset)
+                    .map(|entry| entry.evaluation.clone())
+                    .unwrap_or_default();
+                RegimeOverlayIntent {
+                    kind: action.kind,
+                    mode: overlay.mode.as_str().to_string(),
+                    rule: overlay.rule_label(),
+                    asset: action.asset.clone(),
+                    stage: action.stage,
+                    remaining_usd: action.remaining_usd,
+                    signal_as_of: evaluation.as_of,
+                    close: evaluation.close,
+                    sma: evaluation.sma,
+                    trailing_return: evaluation.trailing_return,
+                }
+            })
+            .collect::<Vec<_>>();
+        (actions, intents)
+    };
+    let mut decisions = Vec::new();
+    for (action, intent) in actions.iter().zip(intents) {
+        if decisions.len() >= MAX_EXECUTIONS_PER_EVALUATION {
+            break;
+        }
+        if action.exchange.trim().is_empty() {
+            continue;
+        }
+        let Some(snapshot) = fresh(action) else {
+            skipped.push(format!(
+                "{}: no fresh {} market snapshot on {}",
+                action.asset, action.symbol, action.exchange
+            ));
+            skipped_assets.push(action.asset.clone());
+            continue;
+        };
+        decisions.push(overlay_decision(action, &snapshot, intent));
+    }
+    if !skipped_assets.is_empty() {
+        // An unplannable order counts as no progress, so the asset waits for
+        // its retry delay instead of being re-planned every tick.
+        let mut current = state.0.lock().await;
+        let now = now_ts();
+        for asset in &skipped_assets {
+            current.regime_overlay.record_attempt(asset, false, now);
+        }
+    }
+    state
+        .log(
+            if skipped.is_empty() { "info" } else { "warn" },
+            "regime_overlay",
+            format!(
+                "Regime overlay planned {} staged order(s) ({} mode); execution checks remain pending",
+                decisions.len(),
+                overlay.mode
+            ),
+            json!({
+                "actions": actions,
+                "skipped": skipped,
+                "rule": overlay.rule_label(),
+            }),
+        )
+        .await;
+    decisions
+}
+
+fn overlay_decision(
+    action: &OverlayAction,
+    snapshot: &MarketSnapshot,
+    intent: RegimeOverlayIntent,
+) -> TradeDecision {
+    let (trade_action, signal) = match action.kind {
+        OverlayActionKind::Exit => (TradeAction::Sell, -1.0),
+        OverlayActionKind::Reentry => (TradeAction::Buy, 1.0),
+    };
+    TradeDecision {
+        action: trade_action,
+        exchange: snapshot.exchange.clone(),
+        symbol: action.symbol.clone(),
+        amount_usd: action.amount_usd,
+        confidence: 1.0,
+        rationale: format!("Regime overlay {}: {}", action.kind.as_str(), action.reason),
+        blended_signal: signal,
+        created_at: now_ts(),
+        market_fetched_at: Some(snapshot.fetched_at),
+        reference_price: Some(snapshot.price),
+        market_regime: "regime_overlay".to_string(),
+        regime_overlay: Some(intent),
+        ..TradeDecision::hold("")
+    }
+}
+
+/// Why a planned buy must not go ahead, if the overlay says its asset is
+/// `off`. Used by discovery and the primary evaluation before execution, so a
+/// coin the overlay has never tracked is checked before Gail buys it (and
+/// would otherwise sell it again at the next refresh). A stored evaluation is
+/// reused while it is younger than the refresh interval; otherwise the
+/// asset's bars are fetched (cached) and evaluated, and the result is
+/// recorded. `unknown` never blocks.
+pub(super) async fn buy_block_reason(
+    config: &TradingConfig,
+    state: &SharedTradingState,
+    candles: &VenueCandleClient,
+    decision: &TradeDecision,
+) -> Option<String> {
+    let overlay = &config.quantitative.regime_overlay;
+    if !overlay.enabled || !matches!(decision.action, TradeAction::Buy | TradeAction::StrongBuy) {
+        return None;
+    }
+    let asset = symbol_base_asset(&decision.symbol)?.to_ascii_uppercase();
+    let now = now_ts();
+    let stored = {
+        let current = state.0.lock().await;
+        current
+            .regime_overlay
+            .assets
+            .get(&asset)
+            .filter(|entry| {
+                entry
+                    .evaluated_at
+                    .is_some_and(|at| now - at < overlay.data_refresh_seconds as f64)
+            })
+            .map(|entry| entry.evaluation.clone())
+    };
+    let evaluation = match stored {
+        Some(evaluation) => evaluation,
+        None => {
+            let (evaluation, exchange, error) = match candles
+                .daily_bars_any_venue(Some(&decision.exchange), &asset, overlay.bars_to_fetch())
+                .await
+            {
+                Ok(series) => (
+                    evaluate_regime(
+                        &series.bars,
+                        now_ts(),
+                        &overlay.rule,
+                        overlay.lookback_days,
+                        &overlay.cadence,
+                    ),
+                    Some(series.exchange.clone()),
+                    None,
+                ),
+                Err(error) => (
+                    RegimeEvaluation::unknown(format!("daily bars unavailable: {error}")),
+                    None,
+                    Some(error),
+                ),
+            };
+            let mut current = state.0.lock().await;
+            if let Some(switch) = current.regime_overlay.apply_evaluation(
+                &asset,
+                exchange,
+                evaluation.clone(),
+                error,
+                now_ts(),
+            ) {
+                log_switch(&mut current, &switch, config);
+            }
+            evaluation
+        }
+    };
+    (evaluation.signal == RegimeSignal::Off).then(|| {
+        format!(
+            "{asset} is off under the regime overlay ({}): {}",
+            overlay.rule_label(),
+            evaluation.reason
+        )
+    })
+}
+
+/// Execution-time check for every decision. Returns why it must not run:
+/// a non-overlay buy of an `off` asset, or an overlay order whose signal
+/// changed (or whose overlay was disabled) since it was planned. Operator
+/// overrides are never blocked; a buy of an `off` asset is logged instead.
+pub(super) async fn execution_block_reason(
+    config: &TradingConfig,
+    state: &SharedTradingState,
+    decision: &TradeDecision,
+    side: &str,
+) -> Option<String> {
+    let overlay = &config.quantitative.regime_overlay;
+    let intent = decision.regime_overlay.as_ref();
+    if !overlay.enabled {
+        return intent.map(|_| "regime overlay is disabled; overlay order dropped".to_string());
+    }
+    let asset = symbol_base_asset(&decision.symbol)?.to_ascii_uppercase();
+    let signal = state.0.lock().await.regime_overlay.signal_for(&asset);
+    match intent.map(|intent| intent.kind) {
+        Some(OverlayActionKind::Exit) => (signal != RegimeSignal::Off).then(|| {
+            format!(
+                "overlay exit of {asset} dropped: regime is now {}",
+                signal.as_str()
+            )
+        }),
+        Some(OverlayActionKind::Reentry) => (signal != RegimeSignal::On).then(|| {
+            format!(
+                "overlay re-entry of {asset} dropped: regime is now {}",
+                signal.as_str()
+            )
+        }),
+        None if side == "buy" && signal == RegimeSignal::Off => {
+            if decision.override_applied {
+                state
+                    .log_warn(
+                        "regime_overlay",
+                        format!(
+                            "Operator override buys {asset} although the regime overlay has it off"
+                        ),
+                    )
+                    .await;
+                None
+            } else {
+                Some(format!(
+                    "buy of {asset} blocked: regime overlay has it off ({})",
+                    overlay.rule_label()
+                ))
+            }
+        }
+        None => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Execution bookkeeping
+// ---------------------------------------------------------------------------
+
+/// Run an overlay decision through the normal execution path and book it.
+pub(super) async fn execute(
+    octobot: &OctobotClient,
+    decision: &TradeDecision,
+    state: &SharedTradingState,
+    config: &TradingConfig,
+    elm_model_fingerprint: Option<&str>,
+) -> ExecutionOutcome {
+    let outcome =
+        execute_if_warranted(octobot, decision, state, config, elm_model_fingerprint).await;
+    let Some(intent) = decision.regime_overlay.as_ref() else {
+        return outcome;
+    };
+    let live_mode = config.quantitative.regime_overlay.is_live();
+    let progressed = match &outcome {
+        ExecutionOutcome::Placed { .. } => true,
+        ExecutionOutcome::Paper { .. } => !live_mode,
+        ExecutionOutcome::NotExecuted | ExecutionOutcome::Uncertain => false,
+    };
+    {
+        let mut current = state.0.lock().await;
+        current
+            .regime_overlay
+            .record_attempt(&intent.asset, progressed, now_ts());
+        if !progressed && matches!(outcome, ExecutionOutcome::Paper { .. }) {
+            // Live mode, but a global live gate held the order back: nothing
+            // moved, so only the paper intent is counted.
+            current.regime_overlay.record_gated_paper_intent();
+        }
+    }
+    if !progressed {
+        state.persist(&PathBuf::from(&config.data_path)).await;
+        return outcome;
+    }
+    let (amount_usd, price, paper, order_id) = match &outcome {
+        ExecutionOutcome::Paper { amount_usd, price } => (*amount_usd, *price, true, None),
+        ExecutionOutcome::Placed {
+            amount_usd,
+            price,
+            order_id,
+        } => (*amount_usd, *price, false, Some(order_id.clone())),
+        _ => return outcome,
+    };
+    let price = price.or(decision.reference_price).unwrap_or(0.0);
+    let marker = match intent.kind {
+        OverlayActionKind::Exit => "REGIME_OVERLAY_EXIT",
+        OverlayActionKind::Reentry => "REGIME_OVERLAY_REENTRY",
+    };
+    let venue = if paper { "paper" } else { "live" };
+    info!(
+        asset = %intent.asset,
+        exchange = %decision.exchange,
+        amount_usd,
+        price,
+        stage = intent.stage,
+        venue,
+        "trading: {marker}"
+    );
+    {
+        let mut current = state.0.lock().await;
+        current.regime_overlay.record_execution(
+            &intent.asset,
+            intent.kind,
+            amount_usd,
+            price,
+            paper,
+            now_ts(),
+        );
+        current.log(
+            "info",
+            "regime_overlay",
+            format!(
+                "{marker} {} {} {} ${amount_usd:.2} ({venue}, stage {})",
+                decision.exchange, decision.symbol, decision.action, intent.stage
+            ),
+            json!({
+                "intent": intent,
+                "amount_usd": amount_usd,
+                "price": price,
+                "paper": paper,
+                "order_id": order_id,
+            }),
+        );
+    }
+    state.persist(&PathBuf::from(&config.data_path)).await;
+    outcome
+}
+
+// ---------------------------------------------------------------------------
+// Status and metrics
+// ---------------------------------------------------------------------------
+
+/// `regime_overlay` section of `/v1/trading/status`.
+pub fn status_json(state: &TradingState, config: &TradingConfig) -> Value {
+    let overlay = &config.quantitative.regime_overlay;
+    let holdings = current_holdings(state);
+    let limits = overlay_limits(state, config);
+    let actions = state
+        .regime_overlay
+        .plan_actions(&holdings, overlay, &limits);
+    let held = holdings
+        .iter()
+        .map(|holding| (holding.asset.clone(), holding))
+        .collect::<BTreeMap<_, _>>();
+    let assets = state
+        .regime_overlay
+        .assets
+        .iter()
+        .map(|(asset, entry)| {
+            let holding = held.get(asset);
+            let pending = actions.iter().find(|action| &action.asset == asset);
+            json!({
+                "asset": asset,
+                "symbol": entry.symbol,
+                "state": entry.signal().as_str(),
+                "held": holding.is_some(),
+                "holding_usd": holding.map(|holding| holding.value_usd()),
+                "holding_exchange": holding.map(|holding| holding.exchange.clone()),
+                "price": entry.evaluation.close,
+                "sma": entry.evaluation.sma,
+                "trailing_return": entry.evaluation.trailing_return,
+                "signal_bar_close_at": entry.evaluation.as_of,
+                "completed_bars": entry.evaluation.completed_bars,
+                "reason": entry.evaluation.reason,
+                "data_exchange": entry.data_exchange,
+                "data_error": entry.data_error,
+                "evaluated_at": entry.evaluated_at,
+                "last_switch_at": entry.last_switch_at,
+                "exit_record": entry.exit,
+                "pending": pending.map(|action| json!({
+                    "kind": action.kind,
+                    "next_order_usd": action.amount_usd,
+                    "remaining_usd": action.remaining_usd,
+                    "stage": action.stage,
+                    "exchange": action.exchange,
+                    "retry_after": state.regime_overlay.retry_after(asset),
+                })),
+            })
+        })
+        .collect::<Vec<_>>();
+    let pending_usd = |kind: OverlayActionKind| {
+        actions
+            .iter()
+            .filter(|action| action.kind == kind)
+            .map(|action| action.remaining_usd)
+            .sum::<f64>()
+    };
+    json!({
+        "enabled": overlay.enabled,
+        "mode": overlay.mode.as_str(),
+        "rule": overlay.rule.as_str(),
+        "lookback_days": overlay.lookback_days,
+        "cadence": overlay.cadence.as_str(),
+        "exit_order_max_usd": overlay.exit_order_max_usd,
+        "reentry": overlay.reentry.as_str(),
+        "data_refresh_seconds": overlay.data_refresh_seconds,
+        "live_exits_exempt_from_backtest_gate": overlay.exits_exempt_from_backtest_gate(),
+        "config_errors": overlay.config_errors,
+        "min_order_usd": limits.min_order_usd,
+        "entry_order_max_usd": limits.entry_order_max_usd,
+        "last_refresh_at": state.regime_overlay.last_refresh_at,
+        "last_refresh_error": state.regime_overlay.last_refresh_error,
+        "switches_total": state.regime_overlay.switches_total,
+        "exit_orders_total": state.regime_overlay.exit_orders_total,
+        "reentry_orders_total": state.regime_overlay.reentry_orders_total,
+        "paper_intents_total": state.regime_overlay.paper_intents_total,
+        "pending_exit_usd": pending_usd(OverlayActionKind::Exit),
+        "pending_reentry_usd": pending_usd(OverlayActionKind::Reentry),
+        "pending_orders": actions.len(),
+        "assets": assets,
+    })
+}
+
+fn metric_label(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(32)
+        .collect()
+}
+
+/// Prometheus lines for the overlay. Alert on, for example,
+/// `gail_trading_regime_overlay_last_refresh_timestamp_seconds` falling more
+/// than a few refresh intervals behind while the overlay is enabled.
+pub fn prometheus_metrics(state: &TradingState, config: &TradingConfig) -> String {
+    let overlay = &config.quantitative.regime_overlay;
+    let overlay_state: &RegimeOverlayState = &state.regime_overlay;
+    let mut out = String::new();
+    out.push_str("# HELP gail_trading_regime_overlay_enabled Regime overlay enabled (1) or not (0), by mode.\n# TYPE gail_trading_regime_overlay_enabled gauge\n");
+    out.push_str(&format!(
+        "gail_trading_regime_overlay_enabled{{mode=\"{}\"}} {}\n",
+        metric_label(overlay.mode.as_str()),
+        u8::from(overlay.enabled)
+    ));
+    if !overlay.enabled && overlay_state.assets.is_empty() {
+        return out;
+    }
+    out.push_str("# HELP gail_trading_regime_overlay_asset_state Regime per asset: 1 on, 0 off, -1 unknown.\n# TYPE gail_trading_regime_overlay_asset_state gauge\n");
+    for (asset, entry) in overlay_state.assets.iter().take(64) {
+        let value = match entry.signal() {
+            RegimeSignal::On => 1,
+            RegimeSignal::Off => 0,
+            RegimeSignal::Unknown => -1,
+        };
+        out.push_str(&format!(
+            "gail_trading_regime_overlay_asset_state{{asset=\"{}\"}} {value}\n",
+            metric_label(asset)
+        ));
+    }
+    let holdings = current_holdings(state);
+    let limits = overlay_limits(state, config);
+    let actions = overlay_state.plan_actions(&holdings, overlay, &limits);
+    out.push_str("# HELP gail_trading_regime_overlay_pending_usd Holding value still to exit, or amount still to restore.\n# TYPE gail_trading_regime_overlay_pending_usd gauge\n");
+    for kind in [OverlayActionKind::Exit, OverlayActionKind::Reentry] {
+        let value = actions
+            .iter()
+            .filter(|action| action.kind == kind)
+            .map(|action| action.remaining_usd)
+            .sum::<f64>();
+        out.push_str(&format!(
+            "gail_trading_regime_overlay_pending_usd{{kind=\"{}\"}} {value}\n",
+            kind.as_str()
+        ));
+    }
+    for (name, kind, help, value) in [
+        (
+            "gail_trading_regime_overlay_switches_total",
+            "counter",
+            "Regime switches between on and off across tracked assets.",
+            overlay_state.switches_total as f64,
+        ),
+        (
+            "gail_trading_regime_overlay_exit_orders_total",
+            "counter",
+            "Overlay exit orders placed live or accepted as paper intents.",
+            overlay_state.exit_orders_total as f64,
+        ),
+        (
+            "gail_trading_regime_overlay_reentry_orders_total",
+            "counter",
+            "Overlay re-entry orders placed live or accepted as paper intents.",
+            overlay_state.reentry_orders_total as f64,
+        ),
+        (
+            "gail_trading_regime_overlay_paper_intents_total",
+            "counter",
+            "Overlay orders recorded as paper intents.",
+            overlay_state.paper_intents_total as f64,
+        ),
+        (
+            "gail_trading_regime_overlay_last_refresh_timestamp_seconds",
+            "gauge",
+            "Unix time of the last daily-bar refresh; 0 if none.",
+            overlay_state.last_refresh_at.unwrap_or(0.0),
+        ),
+    ] {
+        out.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::trading::backtest::{ApproachAssessment, BacktestSummary};
+    use crate::trading::economics::TradeEconomics;
+    use crate::trading::octobot::CurrencyBalance;
+    use crate::trading::qualification::PaperQualificationPolicy;
+    use crate::trading::quantitative::regime::{RegimeOverlayConfig, RegimeOverlayMode};
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // Every fixture below is a loopback mock and a temporary directory. No
+    // test can reach a real venue, OctoBot or the deployed state.
+
+    fn overlay_config(
+        server: &MockServer,
+        storage: &tempfile::TempDir,
+        mode: RegimeOverlayMode,
+    ) -> TradingConfig {
+        let mut config = TradingConfig {
+            enabled: true,
+            octobot_base_url: server.uri(),
+            data_path: storage.path().join("state.json").display().to_string(),
+            live_execution_enabled: true,
+            backtesting_enabled: true,
+            ..TradingConfig::default()
+        };
+        config.quantitative.regime_overlay = RegimeOverlayConfig {
+            enabled: true,
+            mode,
+            ..RegimeOverlayConfig::default()
+        };
+        config.normalize();
+        config
+    }
+
+    /// OctoBot holding 0.002 BTC ($100) and 1000 USDT on binance, BTC at 50,000.
+    async fn mount_octobot(server: &MockServer, expected_orders: u64) {
+        Mock::given(method("POST"))
+            .and(path("/api/refresh_portfolio"))
+            .respond_with(ResponseTemplate::new(200).set_body_json("Portfolio(s) refreshed"))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/portfolio"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "BTC":{"free":0.002,"total":0.002,"value_usd":100,
+                    "exchanges":{"binance":{"free":0.002,"total":0.002,"value_usd":100}}},
+                "USDT":{"free":1000,"total":1000,"value_usd":1000,
+                    "exchanges":{"binance":{"free":1000,"total":1000,"value_usd":1000}}},
+                "total_value_usd":1100
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/first_exchange_details"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"exchange_name":"binance","exchange_id":"binance-id"})),
+            )
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/exchanges"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"name":"binance","exchange_id":"binance-id","enabled":true,"symbols":["BTC/USDT"]}
+            ])))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/market/ticker"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"last":50000,"timestamp":now_ts()})),
+            )
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/trading"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<a href="/symbol_market_status?exchange_id=binance-id&amp;symbol=BTC%2FUSDT">Binance</a>"#,
+            ))
+            .mount(server)
+            .await;
+        for route in ["/api/orders", "/api/trades"] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+                .mount(server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/api/orders"))
+            .and(query_param("action", "create_order"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":"fixture-order","symbol":"BTC/USDT","side":"sell","price":50000,"status":"submitted"
+            })))
+            .expect(expected_orders)
+            .mount(server)
+            .await;
+    }
+
+    async fn order_posts(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| {
+                request.method.as_str() == "POST" && request.url.path() == "/api/orders"
+            })
+            .count()
+    }
+
+    /// Paper-qualify the fixture build so only the gates under test remain.
+    async fn qualify_paper(state: &SharedTradingState, config: &TradingConfig) {
+        let revision =
+            super::super::paper_decision_fingerprint(crate::build_info::revision(), None, config);
+        let policy = PaperQualificationPolicy {
+            min_evaluations: config.paper_qualification_min_evaluations,
+            min_validated_intents: config.paper_qualification_min_validated_intents,
+            validity_seconds: config.paper_qualification_validity_seconds as f64,
+            intent_lease_seconds: config.execution_lease_seconds,
+        };
+        let mut current = state.0.lock().await;
+        for index in 0..config.paper_qualification_min_validated_intents {
+            current.paper_qualification.observe_intent(
+                &revision,
+                &format!("fixture:{index}"),
+                (index + 1) * (config.paper_qualification_min_evaluations + 1),
+                now_ts(),
+                policy,
+            );
+        }
+    }
+
+    fn evaluation(signal: RegimeSignal) -> RegimeEvaluation {
+        RegimeEvaluation {
+            signal,
+            close: Some(50_000.0),
+            sma: Some(if signal == RegimeSignal::Off {
+                55_000.0
+            } else {
+                45_000.0
+            }),
+            as_of: Some(now_ts() - 3_600.0),
+            completed_bars: 60,
+            reason: "fixture".to_string(),
+            ..RegimeEvaluation::default()
+        }
+    }
+
+    async fn set_signal(state: &SharedTradingState, asset: &str, signal: RegimeSignal) {
+        state.0.lock().await.regime_overlay.apply_evaluation(
+            asset,
+            Some("binance".into()),
+            evaluation(signal),
+            None,
+            now_ts(),
+        );
+    }
+
+    fn btc_portfolio() -> OctobotPortfolio {
+        let balance = CurrencyBalance {
+            free: 0.002,
+            locked: 0.0,
+            total: 0.002,
+            value_usd: Some(100.0),
+        };
+        OctobotPortfolio {
+            currencies: HashMap::from([("BTC".to_string(), balance.clone())]),
+            total_value_usd: Some(100.0),
+            exchange_currencies: HashMap::from([(
+                "binance".to_string(),
+                HashMap::from([("BTC".to_string(), balance)]),
+            )]),
+        }
+    }
+
+    fn overlay_order(kind: OverlayActionKind, mode: RegimeOverlayMode) -> TradeDecision {
+        let snapshot = MarketSnapshot {
+            exchange: "binance".into(),
+            symbol: "BTC/USDT".into(),
+            price: 50_000.0,
+            fetched_at: now_ts(),
+            ..MarketSnapshot::default()
+        };
+        let action = OverlayAction {
+            asset: "BTC".into(),
+            exchange: "binance".into(),
+            symbol: "BTC/USDT".into(),
+            kind,
+            amount_usd: 25.0,
+            price: 50_000.0,
+            remaining_usd: 100.0,
+            stage: 1,
+            reason: "fixture".into(),
+        };
+        let intent = RegimeOverlayIntent {
+            kind,
+            mode: mode.as_str().to_string(),
+            rule: "close_above_sma(50, daily)".into(),
+            asset: "BTC".into(),
+            stage: 1,
+            remaining_usd: 100.0,
+            signal_as_of: None,
+            close: None,
+            sma: None,
+            trailing_return: None,
+        };
+        overlay_decision(&action, &snapshot, intent)
+    }
+
+    /// A per-trade signal decision that clears the net-edge gate.
+    fn signal_order(action: TradeAction) -> TradeDecision {
+        let now = now_ts();
+        TradeDecision {
+            action,
+            exchange: "binance".into(),
+            symbol: "BTC/USDT".into(),
+            amount_usd: 25.0,
+            confidence: 0.9,
+            created_at: now,
+            market_fetched_at: Some(now),
+            reference_price: Some(50_000.0),
+            economics: TradeEconomics {
+                expected_gross_edge_bps: 300.0,
+                estimated_round_trip_cost_bps: 44.0,
+                expected_net_edge_bps: 256.0,
+                required_net_edge_bps: 15.0,
+                calibration_multiplier: 1.0,
+            },
+            ..TradeDecision::hold("")
+        }
+    }
+
+    #[tokio::test]
+    async fn paper_mode_overlay_exit_stays_a_paper_intent_even_with_live_permission() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let mut config = overlay_config(&server, &storage, RegimeOverlayMode::Paper);
+        // Every global live gate passes: only the overlay's paper mode is left.
+        config.backtesting_enabled = false;
+        mount_octobot(&server, 0).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        qualify_paper(&state, &config).await;
+        set_signal(&state, "BTC", RegimeSignal::Off).await;
+        {
+            let mut current = state.0.lock().await;
+            let limits = overlay_limits(&current, &config);
+            current.regime_overlay.sync_exit_records(
+                &overlay_holdings(&btc_portfolio()),
+                &config.quantitative.regime_overlay,
+                &limits,
+                now_ts(),
+            );
+        }
+        let intents_before = state.0.lock().await.paper_qualification.validated_intents;
+
+        let decision = overlay_order(OverlayActionKind::Exit, RegimeOverlayMode::Paper);
+        let outcome = execute(&client, &decision, &state, &config, None).await;
+
+        assert!(
+            matches!(outcome, ExecutionOutcome::Paper { amount_usd, .. } if amount_usd == 25.0)
+        );
+        assert_eq!(order_posts(&server).await, 0, "paper mode never orders");
+        let current = state.0.lock().await;
+        assert_eq!(current.trade_count, 0);
+        assert_eq!(
+            current.paper_qualification.validated_intents, intents_before,
+            "overlay intents are not signal evidence"
+        );
+        assert_eq!(current.regime_overlay.paper_intents_total, 1);
+        let record = current.regime_overlay.assets["BTC"].exit.as_ref().unwrap();
+        assert!((record.exited_quantity - 25.0 / 50_000.0).abs() < 1e-12);
+        assert!(
+            current
+                .activity_log
+                .iter()
+                .any(|entry| entry.category == "regime_overlay"
+                    && entry.message.contains("REGIME_OVERLAY_EXIT"))
+        );
+        drop(current);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn live_backtest_exemption_applies_to_overlay_exits_only() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = overlay_config(&server, &storage, RegimeOverlayMode::Live);
+        assert!(
+            config
+                .quantitative
+                .regime_overlay
+                .exits_exempt_from_backtest_gate()
+        );
+        // Exactly one order reaches OctoBot: the overlay exit.
+        mount_octobot(&server, 1).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        qualify_paper(&state, &config).await;
+        assert!(
+            state.0.lock().await.last_backtest.is_none(),
+            "the backtest gate is closed"
+        );
+
+        set_signal(&state, "BTC", RegimeSignal::Off).await;
+        let exit = overlay_order(OverlayActionKind::Exit, RegimeOverlayMode::Live);
+        let outcome = execute(&client, &exit, &state, &config, None).await;
+        assert!(
+            matches!(&outcome, ExecutionOutcome::Placed { order_id, .. } if order_id == "fixture-order"),
+            "{outcome:?}"
+        );
+        {
+            let current = state.0.lock().await;
+            assert_eq!(current.trade_count, 1);
+            let trade = current.trade_history.back().unwrap();
+            assert_eq!(trade.regime_overlay, Some(OverlayActionKind::Exit));
+            assert!(trade.rationale.starts_with("Regime overlay exit"));
+            assert!(
+                current.outcome_ledger.observations.is_empty(),
+                "overlay orders stay out of signal calibration"
+            );
+            assert!(
+                current
+                    .activity_log
+                    .iter()
+                    .any(|entry| entry.message.contains("backtest-gate exemption"))
+            );
+            assert_eq!(current.regime_overlay.exit_orders_total, 1);
+        }
+
+        // A re-entry adds exposure, so the closed gate keeps it a paper intent.
+        set_signal(&state, "BTC", RegimeSignal::On).await;
+        let reentry = overlay_order(OverlayActionKind::Reentry, RegimeOverlayMode::Live);
+        let outcome = execute(&client, &reentry, &state, &config, None).await;
+        assert!(
+            matches!(outcome, ExecutionOutcome::Paper { .. }),
+            "{outcome:?}"
+        );
+        {
+            let current = state.0.lock().await;
+            assert_eq!(
+                current.regime_overlay.reentry_orders_total, 0,
+                "a held-back re-entry is not an order"
+            );
+            assert_eq!(current.regime_overlay.paper_intents_total, 1);
+        }
+
+        // So does a per-trade signal sell.
+        let outcome = execute_if_warranted(
+            &client,
+            &signal_order(TradeAction::Sell),
+            &state,
+            &config,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(outcome, ExecutionOutcome::Paper { .. }),
+            "{outcome:?}"
+        );
+
+        // With the exemption turned off, the overlay exit waits for the gate too.
+        let mut strict = config.clone();
+        strict
+            .quantitative
+            .regime_overlay
+            .live_exits_exempt_from_backtest_gate = Some(false);
+        set_signal(&state, "BTC", RegimeSignal::Off).await;
+        let outcome = execute(&client, &exit, &state, &strict, None).await;
+        assert!(
+            matches!(outcome, ExecutionOutcome::Paper { .. }),
+            "{outcome:?}"
+        );
+
+        assert_eq!(order_posts(&server).await, 1);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn live_overlay_reentry_executes_once_the_backtest_gate_is_open() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = overlay_config(&server, &storage, RegimeOverlayMode::Live);
+        mount_octobot(&server, 1).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        qualify_paper(&state, &config).await;
+        state.0.lock().await.last_backtest = Some(BacktestSummary {
+            assessment: ApproachAssessment::Viable,
+            profitability_pct: Some(config.backtest_profitability_threshold + 1.0),
+            total_trades: 20,
+            ..BacktestSummary::incomplete("isolated fixture, never production evidence")
+        });
+        set_signal(&state, "BTC", RegimeSignal::On).await;
+        let reentry = overlay_order(OverlayActionKind::Reentry, RegimeOverlayMode::Live);
+        let outcome = execute(&client, &reentry, &state, &config, None).await;
+        assert!(
+            matches!(outcome, ExecutionOutcome::Placed { .. }),
+            "{outcome:?}"
+        );
+        let current = state.0.lock().await;
+        assert_eq!(
+            current.trade_history.back().unwrap().regime_overlay,
+            Some(OverlayActionKind::Reentry)
+        );
+        assert_eq!(current.regime_overlay.reentry_orders_total, 1);
+        drop(current);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn buys_of_off_assets_are_blocked_in_execution_and_discovery() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = overlay_config(&server, &storage, RegimeOverlayMode::Paper);
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        set_signal(&state, "BTC", RegimeSignal::Off).await;
+
+        let buy = signal_order(TradeAction::StrongBuy);
+        let outcome = execute_if_warranted(&client, &buy, &state, &config, None).await;
+        assert_eq!(outcome, ExecutionOutcome::NotExecuted);
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "the gate runs before any OctoBot call"
+        );
+        assert!(state.0.lock().await.activity_log.iter().any(|entry| {
+            entry.category == "regime_overlay" && entry.message.contains("buy of BTC blocked")
+        }));
+
+        // Discovery refuses the candidate from the stored signal.
+        let candles = VenueCandleClient::disabled();
+        let reason = buy_block_reason(&config, &state, &candles, &buy).await;
+        assert!(reason.unwrap().contains("BTC is off"));
+        // Sells are not affected, and an `on` or untracked asset is buyable.
+        assert!(
+            buy_block_reason(&config, &state, &candles, &signal_order(TradeAction::Sell))
+                .await
+                .is_none()
+        );
+        let eth = TradeDecision {
+            symbol: "ETH/USDT".into(),
+            ..buy.clone()
+        };
+        assert!(
+            buy_block_reason(&config, &state, &candles, &eth)
+                .await
+                .is_none(),
+            "unknown never blocks"
+        );
+        set_signal(&state, "BTC", RegimeSignal::On).await;
+        assert!(
+            buy_block_reason(&config, &state, &candles, &buy)
+                .await
+                .is_none()
+        );
+
+        // A disabled overlay blocks nothing and drops its own stale orders.
+        set_signal(&state, "BTC", RegimeSignal::Off).await;
+        let mut disabled = config.clone();
+        disabled.quantitative.regime_overlay.enabled = false;
+        assert!(
+            execution_block_reason(&disabled, &state, &buy, "buy")
+                .await
+                .is_none()
+        );
+        let exit = overlay_order(OverlayActionKind::Exit, RegimeOverlayMode::Paper);
+        assert!(
+            execution_block_reason(&disabled, &state, &exit, "sell")
+                .await
+                .is_some()
+        );
+        // An overlay exit planned while off is dropped once the asset is on.
+        set_signal(&state, "BTC", RegimeSignal::On).await;
+        let reason = execution_block_reason(&config, &state, &exit, "sell").await;
+        assert!(reason.unwrap().contains("regime is now on"));
+    }
+
+    #[tokio::test]
+    async fn operator_override_buy_of_an_off_asset_is_logged_not_blocked() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = overlay_config(&server, &storage, RegimeOverlayMode::Paper);
+        let state = SharedTradingState::new(100, 100);
+        set_signal(&state, "BTC", RegimeSignal::Off).await;
+        let operator_buy = TradeDecision {
+            override_applied: true,
+            ..signal_order(TradeAction::Buy)
+        };
+        assert!(
+            execution_block_reason(&config, &state, &operator_buy, "buy")
+                .await
+                .is_none()
+        );
+        assert!(
+            state
+                .0
+                .lock()
+                .await
+                .activity_log
+                .iter()
+                .any(|entry| entry.message.contains("Operator override buys BTC"))
+        );
+    }
+
+    #[tokio::test]
+    async fn pruning_plan_stages_exits_by_cap_at_the_fresh_price() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let mut config = overlay_config(&server, &storage, RegimeOverlayMode::Live);
+        config.quantitative.regime_overlay.exit_order_max_usd = 30.0;
+        mount_octobot(&server, 0).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        let portfolio = btc_portfolio();
+        state.0.lock().await.current_portfolio = Some(portfolio.clone());
+        set_signal(&state, "BTC", RegimeSignal::Off).await;
+        assert!(actions_pending(&config, &state).await);
+        assert_eq!(
+            overlay_managed_assets(&config, &state).await,
+            HashSet::from(["BTC".to_string()])
+        );
+
+        let decisions = plan_decisions(&config, &state, &client, &portfolio).await;
+        assert_eq!(decisions.len(), 1);
+        let decision = &decisions[0];
+        assert_eq!(decision.action, TradeAction::Sell);
+        assert_eq!(decision.symbol, "BTC/USDT");
+        assert_eq!(decision.exchange, "binance");
+        assert_eq!(decision.amount_usd, 30.0, "staged at exit_order_max_usd");
+        assert_eq!(decision.reference_price, Some(50_000.0));
+        let intent = decision.regime_overlay.as_ref().unwrap();
+        assert_eq!(intent.kind, OverlayActionKind::Exit);
+        assert_eq!(intent.stage, 1);
+        assert!((intent.remaining_usd - 100.0).abs() < 1e-9);
+
+        // Back on with a recorded sleeve of $100 and nothing held: re-entry
+        // is staged by micro_trade_max_usd.
+        {
+            let mut current = state.0.lock().await;
+            let limits = overlay_limits(&current, &config);
+            current.regime_overlay.sync_exit_records(
+                &overlay_holdings(&portfolio),
+                &config.quantitative.regime_overlay,
+                &limits,
+                now_ts(),
+            );
+        }
+        set_signal(&state, "BTC", RegimeSignal::On).await;
+        let mut emptied = portfolio.clone();
+        for balance in emptied.currencies.values_mut().chain(
+            emptied
+                .exchange_currencies
+                .values_mut()
+                .flat_map(|b| b.values_mut()),
+        ) {
+            balance.total = 0.00001;
+            balance.free = 0.00001;
+            balance.value_usd = Some(0.5);
+        }
+        let decisions = plan_decisions(&config, &state, &client, &emptied).await;
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].action, TradeAction::Buy);
+        assert_eq!(decisions[0].amount_usd, config.micro_trade_max_usd);
+        assert_eq!(
+            decisions[0].regime_overlay.as_ref().unwrap().kind,
+            OverlayActionKind::Reentry
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn an_unpriceable_overlay_order_waits_for_its_retry_delay() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = overlay_config(&server, &storage, RegimeOverlayMode::Live);
+        // The fixture venue lists BTC/USDT only, so ETH/USDT has no snapshot.
+        mount_octobot(&server, 0).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        let mut portfolio = btc_portfolio();
+        let balance = portfolio.currencies.remove("BTC").unwrap();
+        portfolio.currencies.insert("ETH".into(), balance.clone());
+        portfolio.exchange_currencies =
+            HashMap::from([("binance".into(), HashMap::from([("ETH".into(), balance)]))]);
+        state.0.lock().await.current_portfolio = Some(portfolio.clone());
+        set_signal(&state, "ETH", RegimeSignal::Off).await;
+        assert!(actions_pending(&config, &state).await);
+
+        assert!(
+            plan_decisions(&config, &state, &client, &portfolio)
+                .await
+                .is_empty()
+        );
+        assert!(
+            !actions_pending(&config, &state).await,
+            "the unpriceable exit waits instead of re-planning every tick"
+        );
+        let current = state.0.lock().await;
+        assert!(current.regime_overlay.retry_after("ETH").is_some());
+        assert!(current.activity_log.iter().any(|entry| {
+            entry.category == "regime_overlay"
+                && entry.context["skipped"]
+                    .to_string()
+                    .contains("no fresh ETH/USDT market snapshot")
+        }));
+    }
+
+    /// `rows` daily Bitget candles ending with today's (in-progress) bar.
+    fn bitget_rows(closes: impl Fn(usize) -> f64, rows: usize) -> Value {
+        let day_ms = DAY_SECONDS * 1_000.0;
+        let today_open = ((now_ts() * 1_000.0) / day_ms).floor() * day_ms;
+        let data = (0..rows)
+            .map(|index| {
+                let open = today_open - (rows - 1 - index) as f64 * day_ms;
+                json!([
+                    format!("{open:.0}"),
+                    "1",
+                    "1",
+                    "1",
+                    format!("{}", closes(index)),
+                    "1",
+                    "1",
+                    "1"
+                ])
+            })
+            .collect::<Vec<_>>();
+        json!({"code": "00000", "msg": "success", "data": data})
+    }
+
+    async fn candle_server(sol_rising: bool) -> MockServer {
+        let server = MockServer::start().await;
+        let sol = if sol_rising {
+            bitget_rows(|index| 100.0 + index as f64, 63)
+        } else {
+            bitget_rows(|index| 200.0 - index as f64, 63)
+        };
+        Mock::given(method("GET"))
+            .and(path("/api/v2/spot/market/candles"))
+            .and(query_param("symbol", "SOLUSDT"))
+            .and(query_param("granularity", "1day"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(sol))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/spot/market/candles"))
+            .and(query_param("symbol", "BTCUSDT"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(bitget_rows(|index| 1_000.0 + index as f64, 63)),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn sol_portfolio() -> OctobotPortfolio {
+        let balance = CurrencyBalance {
+            free: 0.8,
+            locked: 0.0,
+            total: 0.8,
+            value_usd: Some(57.0),
+        };
+        OctobotPortfolio {
+            currencies: HashMap::from([
+                ("SOL".to_string(), balance.clone()),
+                (
+                    "USDT".to_string(),
+                    CurrencyBalance {
+                        free: 26.7,
+                        locked: 0.0,
+                        total: 26.7,
+                        value_usd: Some(26.7),
+                    },
+                ),
+            ]),
+            total_value_usd: Some(83.7),
+            exchange_currencies: HashMap::from([(
+                "bitget".to_string(),
+                HashMap::from([("SOL".to_string(), balance)]),
+            )]),
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_records_signals_switches_and_the_pre_exit_sleeve() {
+        let storage = tempfile::tempdir().unwrap();
+        let octobot = MockServer::start().await;
+        let config = overlay_config(&octobot, &storage, RegimeOverlayMode::Live);
+        let state = SharedTradingState::new(100, 100);
+        state.0.lock().await.current_portfolio = Some(sol_portfolio());
+        assert!(refresh_due(&config, &state).await, "never refreshed");
+
+        let falling = candle_server(false).await;
+        let candles = VenueCandleClient::new(
+            true,
+            &HashMap::from([("bitget".to_string(), falling.uri())]),
+            5.0,
+        );
+        let summary = refresh(&config, &state, &candles).await;
+        assert_eq!((summary.assets, summary.on, summary.off), (2, 1, 1));
+        assert!(summary.fetch_errors.is_empty(), "{summary:?}");
+        {
+            let current = state.0.lock().await;
+            let sol = &current.regime_overlay.assets["SOL"];
+            assert_eq!(sol.signal(), RegimeSignal::Off);
+            assert_eq!(sol.data_exchange.as_deref(), Some("bitget"));
+            assert_eq!(sol.evaluation.completed_bars, 62);
+            let record = sol.exit.as_ref().unwrap();
+            assert_eq!(record.pre_exit_value_usd, 57.0);
+            assert_eq!(record.exchange, "bitget");
+            assert_eq!(current.regime_overlay.signal_for("BTC"), RegimeSignal::On);
+            assert_eq!(current.regime_overlay.switches_total, 0);
+            assert!(current.activity_log.iter().any(|entry| {
+                entry
+                    .message
+                    .starts_with("REGIME_OBSERVED SOL unknown -> off")
+            }));
+            assert!(
+                !current.regime_overlay.assets.contains_key("USDT"),
+                "cash is never evaluated"
+            );
+        }
+        assert!(!refresh_due(&config, &state).await, "just refreshed");
+
+        // The trend turns up: a switch is logged and, with nothing sold yet,
+        // there is nothing to restore, so the record is retired.
+        let rising = candle_server(true).await;
+        let candles = VenueCandleClient::new(
+            true,
+            &HashMap::from([("bitget".to_string(), rising.uri())]),
+            5.0,
+        );
+        let summary = refresh(&config, &state, &candles).await;
+        assert_eq!(summary.switches, vec!["SOL off -> on".to_string()]);
+        let current = state.0.lock().await;
+        assert_eq!(current.regime_overlay.switches_total, 1);
+        assert!(
+            current.regime_overlay.assets["SOL"]
+                .last_switch_at
+                .is_some()
+        );
+        assert!(current.regime_overlay.assets["SOL"].exit.is_none());
+        assert!(
+            current
+                .activity_log
+                .iter()
+                .any(|entry| entry.message.starts_with("REGIME_SWITCH SOL off -> on"))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_untracked_coin_is_checked_before_it_is_bought() {
+        let storage = tempfile::tempdir().unwrap();
+        let octobot = MockServer::start().await;
+        let config = overlay_config(&octobot, &storage, RegimeOverlayMode::Paper);
+        let falling = candle_server(false).await;
+        let candles = VenueCandleClient::new(
+            true,
+            &HashMap::from([("bitget".to_string(), falling.uri())]),
+            5.0,
+        );
+        let state = SharedTradingState::new(100, 100);
+        let sol = TradeDecision {
+            exchange: "bitget".into(),
+            symbol: "SOL/USDT".into(),
+            ..signal_order(TradeAction::Buy)
+        };
+        let reason = buy_block_reason(&config, &state, &candles, &sol).await;
+        assert!(reason.unwrap().contains("SOL is off"));
+        assert_eq!(
+            state.0.lock().await.regime_overlay.signal_for("SOL"),
+            RegimeSignal::Off,
+            "the evaluation is recorded, so execution refuses it too"
+        );
+        let btc = TradeDecision {
+            symbol: "BTC/USDT".into(),
+            ..sol.clone()
+        };
+        assert!(
+            buy_block_reason(&config, &state, &candles, &btc)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_is_unknown_and_takes_no_action() {
+        let storage = tempfile::tempdir().unwrap();
+        let octobot = MockServer::start().await;
+        let config = overlay_config(&octobot, &storage, RegimeOverlayMode::Live);
+        let state = SharedTradingState::new(100, 100);
+        state.0.lock().await.current_portfolio = Some(sol_portfolio());
+        let down = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&down)
+            .await;
+        let candles = VenueCandleClient::new(
+            true,
+            &HashMap::from([("bitget".to_string(), down.uri())]),
+            5.0,
+        );
+        let summary = refresh(&config, &state, &candles).await;
+        assert_eq!(summary.unknown, 2);
+        let current = state.0.lock().await;
+        assert_eq!(
+            current.regime_overlay.signal_for("SOL"),
+            RegimeSignal::Unknown
+        );
+        assert!(current.regime_overlay.last_refresh_error.is_some());
+        let limits = overlay_limits(&current, &config);
+        assert!(
+            current
+                .regime_overlay
+                .plan_actions(
+                    &current_holdings(&current),
+                    &config.quantitative.regime_overlay,
+                    &limits
+                )
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn overlay_state_survives_a_restart() {
+        let storage = tempfile::tempdir().unwrap();
+        let data_path = storage.path().join("state.json");
+        let state = SharedTradingState::new(100, 100);
+        {
+            let mut current = state.0.lock().await;
+            current.regime_overlay.apply_evaluation(
+                "SOL",
+                Some("bitget".into()),
+                evaluation(RegimeSignal::On),
+                None,
+                1.0,
+            );
+            current.regime_overlay.apply_evaluation(
+                "SOL",
+                None,
+                evaluation(RegimeSignal::Off),
+                None,
+                2.0,
+            );
+            let config = RegimeOverlayConfig {
+                enabled: true,
+                ..RegimeOverlayConfig::default()
+            };
+            current.regime_overlay.sync_exit_records(
+                &overlay_holdings(&sol_portfolio()),
+                &config,
+                &OverlayLimits {
+                    min_order_usd: 1.0,
+                    exit_order_max_usd: 60.0,
+                    entry_order_max_usd: 25.0,
+                },
+                3.0,
+            );
+            current.regime_overlay.record_execution(
+                "SOL",
+                OverlayActionKind::Exit,
+                25.0,
+                71.25,
+                true,
+                4.0,
+            );
+            current.regime_overlay.last_refresh_at = Some(5.0);
+        }
+        state.persist_checked(&data_path).await.unwrap();
+        let expected = state.0.lock().await.regime_overlay.clone();
+        assert!(expected.assets["SOL"].exit.is_some());
+
+        let restarted = SharedTradingState::new(100, 100);
+        restarted.restore(&data_path).await;
+        assert_eq!(restarted.0.lock().await.regime_overlay, expected);
+    }
+
+    #[test]
+    fn status_and_metrics_report_state_prices_and_pending_orders() {
+        let mut state = TradingState::new(100, 100);
+        state.current_portfolio = Some(sol_portfolio());
+        let mut config = TradingConfig::default();
+        config.quantitative.regime_overlay.enabled = true;
+        config.normalize();
+        state.regime_overlay.apply_evaluation(
+            "SOL",
+            Some("bitget".into()),
+            evaluation(RegimeSignal::On),
+            None,
+            1.0,
+        );
+        state.regime_overlay.apply_evaluation(
+            "SOL",
+            None,
+            evaluation(RegimeSignal::Off),
+            None,
+            2.0,
+        );
+        state
+            .regime_overlay
+            .apply_evaluation("BTC", None, evaluation(RegimeSignal::On), None, 2.0);
+        let limits = overlay_limits(&state, &config);
+        state.regime_overlay.sync_exit_records(
+            &current_holdings(&state),
+            &config.quantitative.regime_overlay,
+            &limits,
+            3.0,
+        );
+
+        let status = status_json(&state, &config);
+        assert_eq!(status["enabled"], true);
+        assert_eq!(status["mode"], "paper");
+        assert_eq!(status["rule"], "close_above_sma");
+        assert_eq!(status["lookback_days"], 50);
+        assert_eq!(status["live_exits_exempt_from_backtest_gate"], false);
+        assert_eq!(status["switches_total"], 1);
+        assert_eq!(status["pending_orders"], 1);
+        assert_eq!(status["pending_exit_usd"], 57.0);
+        let sol = status["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|asset| asset["asset"] == "SOL")
+            .unwrap();
+        assert_eq!(sol["state"], "off");
+        assert_eq!(sol["held"], true);
+        assert_eq!(sol["price"], 50_000.0);
+        assert_eq!(sol["sma"], 55_000.0);
+        assert_eq!(sol["last_switch_at"], 2.0);
+        assert_eq!(sol["pending"]["kind"], "exit");
+        assert_eq!(sol["pending"]["next_order_usd"], 57.0);
+        assert_eq!(sol["exit_record"]["pre_exit_value_usd"], 57.0);
+
+        let metrics = prometheus_metrics(&state, &config);
+        assert!(metrics.contains("gail_trading_regime_overlay_enabled{mode=\"paper\"} 1\n"));
+        assert!(metrics.contains("gail_trading_regime_overlay_asset_state{asset=\"SOL\"} 0\n"));
+        assert!(metrics.contains("gail_trading_regime_overlay_asset_state{asset=\"BTC\"} 1\n"));
+        assert!(metrics.contains("gail_trading_regime_overlay_pending_usd{kind=\"exit\"} 57\n"));
+        assert!(metrics.contains("gail_trading_regime_overlay_switches_total 1\n"));
+
+        // Disabled with no history: one line, no per-asset series.
+        let quiet = prometheus_metrics(&TradingState::new(10, 10), &TradingConfig::default());
+        assert!(quiet.contains("gail_trading_regime_overlay_enabled{mode=\"paper\"} 0\n"));
+        assert!(!quiet.contains("asset_state"));
+    }
+
+    #[test]
+    fn holdings_skip_cash_and_unvalued_assets_and_pick_the_largest_venue() {
+        let mut portfolio = sol_portfolio();
+        portfolio.currencies.insert(
+            "A".into(),
+            CurrencyBalance {
+                free: 1.0,
+                locked: 0.0,
+                total: 1.0,
+                value_usd: None,
+            },
+        );
+        portfolio.exchange_currencies.insert(
+            "binance".into(),
+            HashMap::from([(
+                "SOL".to_string(),
+                CurrencyBalance {
+                    free: 0.1,
+                    locked: 0.0,
+                    total: 0.1,
+                    value_usd: None,
+                },
+            )]),
+        );
+        let holdings = overlay_holdings(&portfolio);
+        assert_eq!(holdings.len(), 1);
+        assert_eq!(holdings[0].asset, "SOL");
+        assert_eq!(holdings[0].exchange, "bitget");
+        assert!((holdings[0].value_usd() - 57.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn repository_config_documents_the_overlay_with_safe_defaults() {
+        let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/gail.yaml"))
+            .expect("gail.yaml");
+        let document: serde_yaml::Value = serde_yaml::from_str(&raw).unwrap();
+        let section = document["trading"]["quantitative"]["regime_overlay"].clone();
+        assert!(section.is_mapping(), "gail.yaml must show the section");
+        let mut parsed: RegimeOverlayConfig = serde_yaml::from_value(section).unwrap();
+        parsed.normalise();
+        let defaults = RegimeOverlayConfig::default();
+        assert!(!parsed.enabled, "the shipped config keeps the overlay off");
+        assert_eq!(parsed.mode, defaults.mode);
+        assert_eq!(parsed.rule, defaults.rule);
+        assert_eq!(parsed.lookback_days, defaults.lookback_days);
+        assert_eq!(parsed.cadence, defaults.cadence);
+        assert_eq!(parsed.exit_order_max_usd, defaults.exit_order_max_usd);
+        assert_eq!(parsed.reentry, defaults.reentry);
+        assert_eq!(parsed.data_refresh_seconds, defaults.data_refresh_seconds);
+        assert!(parsed.config_errors.is_empty());
+
+        // A full live configuration parses through the trading config.
+        let mut trading: TradingConfig = serde_yaml::from_str(
+            "quantitative:\n  regime_overlay:\n    enabled: true\n    mode: live\n    rule: tsmom\n    lookback_days: 30\n    exit_order_max_usd: 40\n",
+        )
+        .unwrap();
+        trading.normalize();
+        let overlay = &trading.quantitative.regime_overlay;
+        assert!(overlay.enabled && overlay.is_live());
+        assert_eq!(overlay.required_bars(), 31);
+        assert!(overlay.exits_exempt_from_backtest_gate());
+        assert_eq!(overlay.exit_order_max_usd, 40.0);
+        assert!(
+            trading.quantitative.llm_risk_overlay.enabled,
+            "siblings keep defaults"
+        );
+    }
+}

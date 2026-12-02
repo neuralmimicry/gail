@@ -126,6 +126,27 @@ flowchart TD
     I --> J[Immediate atomic state persistence]
 ```
 
+### Book-level regime overlay
+
+Per-trade signals have shown no edge after costs, so the main lever on USDT
+return is a book-level trend overlay: hold a coin only while its last completed
+daily close is above its own 50-day SMA, otherwise hold USDT. It is off by
+default and starts in paper mode. When it is enabled:
+
+- it blocks buys of `off` coins on every path;
+- it plans staged exits through the pruning review;
+- it re-buys up to the recorded pre-exit size when a coin turns back `on`.
+
+In live mode, overlay exits (never re-entries) skip the backtest-profitability
+gate; every other live gate still applies. See
+[Trading regime overlay](trading-regime-overlay.md) for the following:
+
+- the rule and the research evidence;
+- the risks;
+- the configuration and how to enable it;
+- status, logs and metrics;
+- rollback.
+
 ### One consensus, one target
 
 A consensus built from a collection of markets is not copied onto every market
@@ -248,6 +269,15 @@ and a matching in-progress count.
 | `trading.venue_ticker_refresh_seconds` | `300` | Reuse a venue ticker list this long (clamped 10-300). |
 | `trading.venue_ticker_timeout_seconds` | `10` | HTTP timeout for one bulk ticker request. |
 | `trading.min_trade_interval_seconds` | `120` | Recent equivalent-fill cooldown. |
+| `trading.quantitative.regime_overlay.enabled` | `false` | Book-level trend overlay; see [Trading regime overlay](trading-regime-overlay.md). |
+| `trading.quantitative.regime_overlay.rule` | `close_above_sma` | `close_above_sma` or `tsmom`. |
+| `trading.quantitative.regime_overlay.lookback_days` | `50` | SMA or momentum lookback in completed daily bars (clamped 2-365). |
+| `trading.quantitative.regime_overlay.cadence` | `daily` | `daily` or `weekly` (Monday close). |
+| `trading.quantitative.regime_overlay.mode` | `paper` | `paper` keeps overlay orders as paper intents; `live` lets them reach OctoBot through the normal gates. |
+| `trading.quantitative.regime_overlay.exit_order_max_usd` | `60` | Largest single overlay exit order (clamped 1-10,000). |
+| `trading.quantitative.regime_overlay.reentry` | `restore` | Re-buy up to the recorded pre-exit size when back `on`; `off` disables. |
+| `trading.quantitative.regime_overlay.data_refresh_seconds` | `900` | Daily-bar refresh interval (clamped 60-21,600). |
+| `trading.quantitative.regime_overlay.live_exits_exempt_from_backtest_gate` | unset (`true` when live) | Live overlay exits skip the backtest-profitability gate. |
 
 Environment overrides are available as
 `GAIL_PROMPT_COMPACTION_ENABLED`, `GAIL_LOCAL_CONTEXT_WINDOW_TOKENS`,

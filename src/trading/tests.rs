@@ -857,6 +857,7 @@ mod tests {
                 fuzzy_confidence: 0.7,
                 ai_confidence: 0.9,
                 source: TradeRecordSource::Gail,
+                regime_overlay: None,
             });
         }
         assert_eq!(
@@ -888,6 +889,7 @@ mod tests {
             fuzzy_confidence: 0.7,
             ai_confidence: 0.9,
             source: TradeRecordSource::Gail,
+            regime_overlay: None,
         });
         let imported = || {
             vec![
@@ -905,6 +907,7 @@ mod tests {
                     fuzzy_confidence: 0.0,
                     ai_confidence: 0.0,
                     source: TradeRecordSource::OctobotImported,
+                    regime_overlay: None,
                 },
                 ExecutedTrade {
                     ts: 20.0,
@@ -920,6 +923,7 @@ mod tests {
                     fuzzy_confidence: 0.0,
                     ai_confidence: 0.0,
                     source: TradeRecordSource::OctobotImported,
+                    regime_overlay: None,
                 },
             ]
         };
@@ -957,6 +961,7 @@ mod tests {
             fuzzy_confidence: 0.6,
             ai_confidence: 0.8,
             source: TradeRecordSource::Gail,
+            regime_overlay: None,
         });
         assert_eq!(state.last_trade_at, Some(12345.0));
     }
@@ -1086,6 +1091,7 @@ mod tests {
                 fuzzy_confidence: 0.6,
                 ai_confidence: 0.9,
                 source: TradeRecordSource::Gail,
+                regime_overlay: None,
             });
             s.in_flight_order_intents.insert(
                 "BUY|ETH/USDT".to_string(),
@@ -3266,7 +3272,12 @@ mod tests {
             make_snapshot("binance", "DOGE/USDT", 0.2, -10.0, 12_000_000.0),
         ];
         let selected = crate::trading::select_portfolio_pruning_candidates(
-            &snapshots, &portfolio, 20.0, 10, true,
+            &snapshots,
+            &portfolio,
+            20.0,
+            10,
+            true,
+            &Default::default(),
         );
         let selected_symbols = selected
             .iter()
@@ -3386,7 +3397,12 @@ mod tests {
         ];
 
         let included = crate::trading::select_portfolio_pruning_candidates(
-            &snapshots, &portfolio, 20.0, 20, true,
+            &snapshots,
+            &portfolio,
+            20.0,
+            20,
+            true,
+            &Default::default(),
         );
         assert!(
             included
@@ -3402,7 +3418,12 @@ mod tests {
         );
 
         let excluded = crate::trading::select_portfolio_pruning_candidates(
-            &snapshots, &portfolio, 20.0, 20, false,
+            &snapshots,
+            &portfolio,
+            20.0,
+            20,
+            false,
+            &Default::default(),
         );
         assert!(
             !excluded
@@ -5969,6 +5990,7 @@ mod tests {
                 fuzzy_confidence: 0.8,
                 ai_confidence: 0.8,
                 source: TradeRecordSource::Gail,
+                regime_overlay: None,
             });
         }
         assert!(
