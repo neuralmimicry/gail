@@ -191,8 +191,10 @@ Buy-and-hold ended at **$223.48**. The rule made 18 switches in that period.
      the global live setting is. Gail keeps a simulated exit or re-entry
      quantity, so a paper exit runs to completion once and does not repeat
      every cycle.
-   - Overlay paper intents never count as paper-qualification evidence,
-     because they are rule actions, not signal evidence.
+   - An overlay paper intent that passed every read-only execution gate
+     counts towards the build's paper qualification, unless
+     `paper_intents_qualify: false` is set. See
+     [Paper qualification](#paper-qualification).
    - Switching between modes discards the previous mode's record.
 7. **Backtest-gate exemption.** In `mode: live`, an overlay **exit** skips the
    backtest-profitability gate, unless `live_exits_exempt_from_backtest_gate:
@@ -219,6 +221,107 @@ Buy-and-hold ended at **$223.48**. The rule made 18 switches in that period.
    Overlay orders are kept out of the markout ledger, so provider, symbol and
    ROI calibration describe the per-trade signals only.
 
+## Paper qualification
+
+Live orders, from the overlay or from signals, need a paper-qualified build.
+The current build fingerprint needs `paper_qualification_min_evaluations`
+(100) evaluations and `paper_qualification_min_validated_intents` (5) distinct
+validated paper intents. The fingerprint covers the build revision, the
+decision-affecting model fingerprint and the trading configuration. The window
+opens, or resets for a new fingerprint, only when a paper intent is observed.
+
+With `paper_intents_qualify: true` (the default), an overlay order recorded as
+a paper intent counts towards that window:
+
+- in `mode: paper`, every overlay order that passes the gates;
+- in `mode: live`, every overlay order that a closed live gate held back as a
+  paper intent. Before qualification that gate is usually paper qualification
+  itself.
+
+**Why.** Paper qualification verifies that this build's decision and execution
+pipeline reaches a valid order end to end. Overlay orders go through the same
+`execute_if_warranted` gates as signal orders. Without them, a build whose
+signal path holds on every evaluation never records a paper intent. That
+happened on 2 Dec 2026, in a bearish market. The window never opens, so live
+permission can never be granted, not even for the overlay exits that the
+research supports.
+
+**Gates before the paper stage.**
+
+| Check | Signal intent | Overlay intent |
+|---|---|---|
+| Overlay execution check: no buy of an `off` coin, and an overlay order whose signal changed is dropped | yes | yes |
+| Plan age within `advisory_ttl_seconds` | yes | yes |
+| Source snapshot age within `market_snapshot_ttl_seconds` | yes | yes |
+| Net edge before repricing | yes | **no** |
+| Buy rerouting and asset exclusions (buys only) | yes | yes (re-entries) |
+| Free balance, venue rerouting, 99 % sell cap | yes | yes |
+| Minimum order | yes | yes |
+| Fresh repricing snapshot, its age, a reference price, adverse drift within `max_reprice_drift_bps` | yes | yes |
+| Net edge after repricing | yes | **no** |
+| Duplicate key | `BUY\|pair` or `SELL\|venue\|pair` | `regime_<kind>\|venue\|pair\|stage` |
+
+Durable intent leases, pair activation and the order itself come after the
+paper stage, for both kinds of intent, so no paper intent reaches them. The
+net-edge checks are the only difference. Overlay orders skip them when live as
+well, because the overlay has no per-trade edge estimate. The paper evidence
+therefore covers exactly the gates that an overlay order faces live.
+
+**What counts.**
+
+- Only an order that passed every check above with a positive reference price.
+  An order that fails a gate, or that the review could not price from a fresh
+  snapshot, never counts.
+- Each staged order counts once. The key is
+  `regime_<exit|reentry>|<venue>|<pair>|<stage>`, using the venue after
+  routing. A repeat of the same key within `execution_lease_seconds` (180 s by
+  default) is a duplicate and is added to `paper_duplicate_intents_rejected`
+  instead. As with signal intents, a key counts again after its lease has
+  expired. A duplicate still updates the evaluation count, so a window that
+  has reached its evaluations is recognised at the next observation.
+- Exits and re-entries both count.
+- The evidence is shared with signal intents for the same fingerprint.
+  Changing any overlay setting, `mode` included, opens a fresh window.
+
+**What does not change.** Operator permission
+(`live_execution_enabled`), the auto gate, the backtest-profitability gate
+with its exits-only exemption, and `mode` all work as before. Every live
+order, from the overlay or from a signal, still passes its own gates when it
+executes.
+
+Qualification belongs to the build, not to the path. Once overlay evidence has
+qualified a build, a signal order on that build can also go live through the
+auto gate if it passes its own gates, including the net-edge checks and the
+backtest gate where that is enabled. Set `paper_intents_qualify: false` to
+count signal intents only, as before.
+
+**Observing it.**
+
+- Each counted overlay intent logs `Paper intent passed every read-only
+  execution gate` (category `paper`, `source: regime_overlay`). A duplicate
+  logs `Duplicate paper intent rejected`.
+- The overlay's own `Regime overlay … recorded as a paper intent` line carries
+  a `paper_qualification` object with `counted`, `intent_key` and the window
+  counts.
+- `/v1/trading/status` shows `paper_build_revision`, `paper_validated_intents`,
+  `paper_observed_evaluations`, `paper_qualified_at` and
+  `regime_overlay.paper_intents_qualify`.
+
+**How long it takes.**
+
+- **`mode: paper`.** A paper exit runs to completion once and is not
+  repeated. On 2 Dec 2026 all eight `off` holdings had already completed
+  their paper exits. A paper-mode overlay therefore adds no new evidence
+  until a coin switches, a new holding turns `off`, or an exited coin is
+  re-entered.
+- **`mode: live`.** Until the build qualifies, each overlay order is held back
+  as a paper intent and its asset retries every 30 minutes. With eight `off`
+  holdings, the first overlay review records eight distinct intents, more
+  than the five needed. At about 3 minutes per evaluation, 100 evaluations
+  take about 5 hours. The first retry after that qualifies the build, and the
+  remaining orders of that review go live through the auto gate. Expect
+  about 5 to 6 hours from the first overlay review after the deployment.
+
 ## Configuration
 
 `trading.quantitative.regime_overlay`:
@@ -234,6 +337,7 @@ Buy-and-hold ended at **$223.48**. The rule made 18 switches in that period.
 | `reentry` | `restore` | `restore` or `off`. An unknown value becomes `off`. |
 | `data_refresh_seconds` | `900` | Clamped to 60-21,600. |
 | `live_exits_exempt_from_backtest_gate` | unset | Unset means `true` in live mode. It never applies in paper mode. |
+| `paper_intents_qualify` | `true` | Overlay paper intents that passed every read-only execution gate count towards paper qualification. See [Paper qualification](#paper-qualification). |
 
 `config_errors` is reported in status and cannot be set. Order limits come from
 the effective `micro_trade_min_usd` and `micro_trade_max_usd`, including any
@@ -266,7 +370,9 @@ trading:
 
 - `trading.live_execution_enabled`, or `live_execution_auto_gate_enabled`;
 - a paper-qualified current build. Qualification restarts with every new
-  build and needs `paper_qualification_min_evaluations` cycles.
+  build and needs `paper_qualification_min_evaluations` cycles. Overlay orders
+  held back as paper intents count towards it, so the overlay can qualify a
+  build on its own (see [Paper qualification](#paper-qualification)).
 
 In production the Gail configuration is generated by swarmhpc
 (`continuum_tenant_gail` role), which does not currently emit a

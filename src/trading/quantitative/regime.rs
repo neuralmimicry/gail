@@ -169,6 +169,20 @@ pub struct RegimeOverlayConfig {
     /// blocks entries. Unset means true in live mode; it never applies in
     /// paper mode or to re-entries.
     pub live_exits_exempt_from_backtest_gate: Option<bool>,
+    /// Whether an overlay order that passed every read-only execution gate
+    /// and was recorded as a paper intent counts towards the build's paper
+    /// qualification. Default true.
+    ///
+    /// Paper qualification verifies that this build's decision and execution
+    /// pipeline reaches a valid order end to end. An overlay order runs the
+    /// same execution gates as a signal order (freshness, repricing drift,
+    /// venue routing, balances and the sell cap, the minimum order); only the
+    /// per-trade net-edge checks are skipped, live as well as paper, because
+    /// the overlay has no per-trade edge estimate. It changes no other gate:
+    /// operator permission, the auto gate, the backtest gate (whose exemption
+    /// stays exits-only) and `mode` are unchanged, and every live order still
+    /// passes its own gates.
+    pub paper_intents_qualify: bool,
     /// Problems found by [`Self::normalise`]. Read-only: it is reported, never
     /// read from configuration.
     #[serde(skip_deserializing)]
@@ -187,6 +201,7 @@ impl Default for RegimeOverlayConfig {
             reentry: RegimeReentry::Restore,
             data_refresh_seconds: 900,
             live_exits_exempt_from_backtest_gate: None,
+            paper_intents_qualify: true,
             config_errors: Vec::new(),
         }
     }
@@ -1311,6 +1326,18 @@ mod tests {
             "never in paper mode"
         );
         assert!(config.bars_to_fetch() >= MIN_FETCHED_DAILY_BARS);
+        assert!(
+            config.paper_intents_qualify,
+            "gated overlay paper intents count as qualification evidence by default"
+        );
+        let opted_out: RegimeOverlayConfig =
+            serde_yaml::from_str("enabled: true\npaper_intents_qualify: false\n").unwrap();
+        assert!(!opted_out.paper_intents_qualify);
+        let omitted: RegimeOverlayConfig = serde_yaml::from_str("enabled: true\n").unwrap();
+        assert!(
+            omitted.paper_intents_qualify,
+            "an omitted key keeps the default"
+        );
 
         let mut live = RegimeOverlayConfig {
             mode: RegimeOverlayMode::Live,
