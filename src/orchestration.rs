@@ -2462,6 +2462,11 @@ impl GailService {
                     .as_ref()
                     .map(|trace| trace.final_source.clone()),
                 "aarnn_evaluation": aarnn_evaluation,
+                (crate::aarnn_bridge::INLINE_DELIVERY_METADATA_KEY):
+                    crate::aarnn_bridge::inline_delivery_metadata(
+                        mirror_input.as_ref(),
+                        mirror_output.as_ref(),
+                    ),
             })),
             created_ts: current_ts(),
         })
@@ -4121,6 +4126,16 @@ impl GailService {
             .trace
             .as_ref()
             .map(|trace| trace.final_source.clone());
+        let inline_delivery = response
+            .trace
+            .as_ref()
+            .and_then(|trace| trace.aarnn_mirroring.as_ref())
+            .map(|mirror| {
+                crate::aarnn_bridge::inline_delivery_metadata(
+                    mirror.input.as_ref(),
+                    mirror.output.as_ref(),
+                )
+            });
         let aarnn_evaluation = response
             .trace
             .as_ref()
@@ -4178,6 +4193,7 @@ impl GailService {
                 "selection_mode": response.trace.as_ref().map(|trace| trace.selection_mode.clone()),
                 "final_source": final_source,
                 "aarnn_evaluation": aarnn_evaluation,
+                (crate::aarnn_bridge::INLINE_DELIVERY_METADATA_KEY): inline_delivery,
             })),
             created_ts: current_ts(),
         })

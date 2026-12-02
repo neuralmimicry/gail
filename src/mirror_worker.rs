@@ -3,7 +3,9 @@ use std::{env, path::PathBuf, time::Duration};
 use reqwest::Client;
 
 use crate::{
-    aarnn_bridge::{AarnnMirrorClient, AarnnMirrorExchange},
+    aarnn_bridge::{
+        AarnnMirrorClient, AarnnMirrorExchange, inline_delivered, mirror_delivery_error,
+    },
     config::GailConfig,
     errors::{GailError, Result},
     hardware::{detect_hardware, log_hardware_profile},
@@ -63,7 +65,10 @@ pub async fn run(config: GailConfig) -> Result<()> {
         "Gail mirror worker started"
     );
     let poll_interval = Duration::from_millis(config.mirror_worker.poll_interval_ms);
-    loop {
+    let validation_replay_interval =
+        Duration::from_millis(config.mirror_worker.validation_replay_interval_ms);
+    let mut last_validation_replay: Option<tokio::time::Instant> = None;
+    'worker: loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 tracing::info!("mirror worker received shutdown signal");
@@ -98,11 +103,13 @@ pub async fn run(config: GailConfig) -> Result<()> {
                 entry.mirror_status.as_deref(),
                 Some("mirrored") | Some("failed")
             );
-            // Replay prompt-side stimulation for durability/recovery, even when
-            // inline mirroring was skipped or timed out on the request path.
+            // Replay prompt-side stimulation for durability/recovery when
+            // inline mirroring was skipped, failed or timed out on the request
+            // path. A direction the request path delivered is not sent again.
             if mirror_pending
                 && bridge.should_mirror_input()
                 && !entry.prompt_text.trim().is_empty()
+                && !inline_delivered(entry.metadata.as_ref(), AarnnMirrorDirection::Input)
             {
                 let trace = bridge
                     .mirror(build_exchange(
@@ -113,17 +120,39 @@ pub async fn run(config: GailConfig) -> Result<()> {
                         entry.prompt_text.as_str(),
                     ))
                     .await;
-                if let Some(error) = mirror_semantic_error(&trace) {
+                if let Some(error) = mirror_delivery_error(&trace) {
                     errors.push(format!("input mirror: {error}"));
                 }
             }
             // Replay response-side stimulation and candidate request flow using
-            // the resolved provider/model when available.
+            // the resolved provider/model when available: as delivery for a
+            // row not yet mirrored, otherwise as a comparative-validation
+            // sample of the network's reply.
             let mut aarnn_trace = None;
             if bridge.should_mirror_output()
                 && let Some(response_text) = entry.response_text.as_deref()
                 && !response_text.trim().is_empty()
+                && let Some(replay) = output_replay(
+                    mirror_pending,
+                    inline_delivered(entry.metadata.as_ref(), AarnnMirrorDirection::Output),
+                )
             {
+                if replay == OutputReplay::ValidationSample {
+                    let wait = validation_replay_wait(
+                        last_validation_replay,
+                        tokio::time::Instant::now(),
+                        validation_replay_interval,
+                    );
+                    if !wait.is_zero() {
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {
+                                tracing::info!("mirror worker received shutdown signal");
+                                break 'worker;
+                            }
+                            _ = tokio::time::sleep(wait) => {}
+                        }
+                    }
+                }
                 let trace = bridge
                     .mirror(build_exchange(
                         &entry,
@@ -139,10 +168,15 @@ pub async fn run(config: GailConfig) -> Result<()> {
                         response_text,
                     ))
                     .await;
-                aarnn_trace = Some(trace.clone());
-                if mirror_pending && let Some(error) = mirror_semantic_error(&trace) {
+                if replay == OutputReplay::ValidationSample {
+                    last_validation_replay = Some(tokio::time::Instant::now());
+                }
+                if replay == OutputReplay::Delivery
+                    && let Some(error) = mirror_delivery_error(&trace)
+                {
                     errors.push(format!("output mirror: {error}"));
                 }
+                aarnn_trace = Some(trace);
             }
             let validation_error = validate_and_record(
                 &config,
@@ -474,39 +508,49 @@ fn active_trained_target(config: &GailConfig) -> Option<(String, String, String,
     ))
 }
 
-/// Transport acceptance is not semantic success.  In particular, AARNN can
-/// acknowledge an output request while its decoder reports
-/// `network_output_unavailable`; closing the ledger row in that case would
-/// permanently discard the only replay opportunity for that interaction.
-fn mirror_semantic_error(trace: &crate::models::AarnnMirrorInvocationTrace) -> Option<String> {
-    if let Some(error) = trace.error.as_deref() {
-        return Some(error.to_string());
+/// Why the worker sends a row's response to the AARNN network.
+///
+/// Delivery succeeds when the exchange reached the network
+/// ([`mirror_delivery_error`]). An unusable reply used to count as a failed
+/// delivery, on the grounds that closing the row discarded the only chance
+/// to replay it. It is not the only chance: comparative validation replays
+/// every answered row's response each `sample_interval_seconds`. Retrying
+/// delivery as well stimulated the network with each exchange up to
+/// `max_attempts` more times, on top of those samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputReplay {
+    /// The response has not reached the network yet.
+    Delivery,
+    /// The response was delivered; it is sent again only to sample the
+    /// network's reply for comparative validation, which is paced.
+    ValidationSample,
+}
+
+fn output_replay(mirror_pending: bool, delivered_inline: bool) -> Option<OutputReplay> {
+    if mirror_pending && !delivered_inline {
+        Some(OutputReplay::Delivery)
+    } else if mirror_pending {
+        // The request path delivered it; this row's first validation sample
+        // is taken on a later, paced pass instead of stimulating the network
+        // with the same response twice in a row.
+        None
+    } else {
+        Some(OutputReplay::ValidationSample)
     }
-    if !trace.accepted {
-        return Some("AARNN transport response was not accepted".to_string());
-    }
-    if matches!(trace.direction, AarnnMirrorDirection::Output) {
-        let Some(candidate) = trace.candidate.as_ref() else {
-            return Some("output candidate missing after accepted transport".to_string());
-        };
-        if !candidate.usable {
-            return Some(format!(
-                "output candidate unusable: {}",
-                candidate
-                    .source
-                    .as_deref()
-                    .unwrap_or("network_output_unavailable")
-            ));
-        }
-        if candidate
-            .reply_text
-            .as_deref()
-            .is_none_or(|reply| reply.trim().is_empty())
-        {
-            return Some("output candidate has no reply text".to_string());
-        }
-    }
-    None
+}
+
+/// How long to wait before the next validation replay so that at least
+/// `interval` separates it from the end of the previous one. Each replay
+/// stimulates the shared network again, and its embodied clients pause while
+/// an exchange is in flight; without this the worker replayed back to back.
+fn validation_replay_wait(
+    last_replay_end: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+    interval: Duration,
+) -> Duration {
+    last_replay_end
+        .map(|end| (end + interval).saturating_duration_since(now))
+        .unwrap_or_default()
 }
 
 fn build_exchange(
@@ -535,5 +579,125 @@ fn build_exchange(
         prompt_text: Some(entry.prompt_text.clone()),
         text: text.to_string(),
         message_roles: entry.message_roles.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        aarnn_bridge::inline_delivery_metadata,
+        models::{AarnnMirrorCandidate, AarnnMirrorInvocationTrace, AarnnMirrorStimulus},
+    };
+
+    fn trace(accepted: bool, usable_reply: bool) -> AarnnMirrorInvocationTrace {
+        AarnnMirrorInvocationTrace {
+            direction: AarnnMirrorDirection::Output,
+            request_category: None,
+            accepted,
+            endpoint: "http://aarnn-control-api:8080".to_string(),
+            latency_ms: 5,
+            text_chars: 4,
+            spike_count: 2,
+            candidate: Some(AarnnMirrorCandidate {
+                usable: usable_reply,
+                reply_text: usable_reply.then(|| "reply".to_string()),
+                source: Some("network_output_unavailable".to_string()),
+                ..AarnnMirrorCandidate::default()
+            }),
+            stimulation: Some(AarnnMirrorStimulus {
+                attempted: true,
+                accepted_batches: 1,
+                ..AarnnMirrorStimulus::default()
+            }),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn an_unusable_reply_is_still_a_delivered_exchange() {
+        assert_eq!(mirror_delivery_error(&trace(true, false)), None);
+        assert_eq!(mirror_delivery_error(&trace(true, true)), None);
+        assert!(mirror_delivery_error(&trace(false, true)).is_some());
+        let mut failed = trace(true, false);
+        failed.stimulation.as_mut().expect("stimulation").error =
+            Some("stream_spikes timed out".to_string());
+        assert!(
+            mirror_delivery_error(&failed)
+                .expect("stimulation failure is a delivery failure")
+                .contains("stream_spikes timed out")
+        );
+        failed.stimulation = None;
+        failed.error = Some("connect failed".to_string());
+        assert!(mirror_delivery_error(&failed).is_some());
+    }
+
+    #[test]
+    fn directions_delivered_inline_are_not_delivered_again() {
+        let delivered = trace(true, false);
+        let mut undelivered = trace(false, false);
+        undelivered.direction = AarnnMirrorDirection::Input;
+        let metadata = serde_json::json!({
+            "source": "direct_complete",
+            (crate::aarnn_bridge::INLINE_DELIVERY_METADATA_KEY):
+                inline_delivery_metadata(Some(&undelivered), Some(&delivered)),
+        });
+        assert!(!inline_delivered(
+            Some(&metadata),
+            AarnnMirrorDirection::Input
+        ));
+        assert!(inline_delivered(
+            Some(&metadata),
+            AarnnMirrorDirection::Output
+        ));
+        // Rows written before the request path recorded delivery, or without
+        // a mirror trace, are delivered by the worker as before.
+        let legacy = serde_json::json!({ "source": "direct_complete" });
+        assert!(!inline_delivered(
+            Some(&legacy),
+            AarnnMirrorDirection::Output
+        ));
+        assert!(!inline_delivered(None, AarnnMirrorDirection::Input));
+
+        assert_eq!(output_replay(true, false), Some(OutputReplay::Delivery));
+        assert_eq!(output_replay(true, true), None);
+        assert_eq!(
+            output_replay(false, true),
+            Some(OutputReplay::ValidationSample)
+        );
+        assert_eq!(
+            output_replay(false, false),
+            Some(OutputReplay::ValidationSample)
+        );
+    }
+
+    #[test]
+    fn validation_replays_are_paced_from_the_end_of_the_previous_one() {
+        let now = tokio::time::Instant::now();
+        let interval = Duration::from_secs(30);
+        assert_eq!(
+            validation_replay_wait(None, now, interval),
+            Duration::ZERO,
+            "the first replay is not delayed"
+        );
+        assert_eq!(
+            validation_replay_wait(Some(now - Duration::from_secs(10)), now, interval),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            validation_replay_wait(Some(now - Duration::from_secs(45)), now, interval),
+            Duration::ZERO
+        );
+        assert_eq!(
+            validation_replay_wait(Some(now), now, Duration::ZERO),
+            Duration::ZERO,
+            "0 disables pacing"
+        );
+    }
+
+    #[test]
+    fn validation_replay_interval_defaults_to_thirty_seconds() {
+        let config = crate::config::MirrorWorkerConfig::default();
+        assert_eq!(config.validation_replay_interval_ms, 30_000);
     }
 }

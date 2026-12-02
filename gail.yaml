@@ -242,6 +242,7 @@ mirror_worker:
   batch_size: 64
   max_attempts: 6
   retry_backoff_seconds: 60
+  validation_replay_interval_ms: 30000
 
 trainer:
   enabled: false

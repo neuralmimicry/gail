@@ -238,6 +238,12 @@ pub struct MirrorWorkerConfig {
     pub batch_size: usize,
     pub max_attempts: u32,
     pub retry_backoff_seconds: u64,
+    /// Minimum time between two comparative-validation replays. A replay
+    /// stimulates the shared AARNN network again with an exchange it has
+    /// already received, and the network's embodied clients pause while a
+    /// mirrored exchange is in flight, so periodic re-validation is paced.
+    /// Delivery of exchanges not yet mirrored is never paced. 0 disables.
+    pub validation_replay_interval_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -484,6 +490,7 @@ impl Default for MirrorWorkerConfig {
             batch_size: 64,
             max_attempts: 6,
             retry_backoff_seconds: 60,
+            validation_replay_interval_ms: 30_000,
         }
     }
 }
@@ -865,6 +872,10 @@ impl GailConfig {
         self.mirror_worker.max_attempts = self.mirror_worker.max_attempts.clamp(1, 1_000);
         self.mirror_worker.retry_backoff_seconds =
             self.mirror_worker.retry_backoff_seconds.clamp(1, 86_400);
+        self.mirror_worker.validation_replay_interval_ms = self
+            .mirror_worker
+            .validation_replay_interval_ms
+            .min(3_600_000);
         self.trainer.poll_interval_seconds = self.trainer.poll_interval_seconds.clamp(5, 86_400);
         self.trainer.min_samples = self.trainer.min_samples.clamp(1, 1_000_000);
         self.trainer.max_samples_per_snapshot =
