@@ -30,6 +30,7 @@ pub mod refiner;
 pub mod regime_overlay;
 mod review_worker;
 pub mod state;
+pub mod venue_assets;
 pub mod venue_candles;
 pub mod venue_tickers;
 
@@ -80,9 +81,11 @@ use state::{
     ExecutedTrade, ExecutionIntentClaim, SharedTradingState, TradeAction, TradeOverride,
     TradeRecordSource, TradingState,
 };
+use venue_assets::{AssetExclusions, ExclusionCounts, VenueAssetClient};
 use venue_candles::VenueCandleClient;
 use venue_tickers::{
     VENUE_TICKER_MAX_AGE_SECONDS, VenueEnrichmentSummary, VenueTickerBook, VenueTickerClient,
+    quote_volume_is_plausible,
 };
 
 fn now_ts() -> f64 {
@@ -345,7 +348,18 @@ async fn run_evaluation_loop(
         &config.venue_ticker_endpoints,
         config.venue_ticker_refresh_seconds,
         config.venue_ticker_timeout_seconds,
+        config.venue_max_quote_volume_btc_multiple,
     );
+    let venue_assets = VenueAssetClient::new(
+        &config.venue_asset_metadata_endpoints,
+        config.venue_ticker_timeout_seconds,
+    );
+    // Install fail-closed buy exclusions before anything can execute, without
+    // waiting on the network: every venue that publishes listing metadata is
+    // closed to buys until the first evaluation or review has read it.
+    state.0.lock().await.asset_exclusions = Some(Arc::new(
+        venue_assets.unloaded_exclusions(&config.excluded_base_assets),
+    ));
     // Public daily candles for the regime overlay, from the same venue API
     // endpoints. Disabled (no endpoints, no requests) unless the overlay is on.
     let venue_candles = VenueCandleClient::new(
@@ -662,6 +676,7 @@ async fn run_evaluation_loop(
                     EvaluationServices {
                         octobot: &octobot,
                         venue_tickers: &venue_tickers,
+                        venue_assets: &venue_assets,
                         venue_candles: &venue_candles,
                         refiner: &refiner,
                         fuzzy_engine: &fuzzy_engine,
@@ -742,6 +757,7 @@ async fn run_evaluation_loop(
                         let state = state.clone();
                         let octobot = octobot.clone();
                         let venue_tickers = venue_tickers.clone();
+                        let venue_assets = venue_assets.clone();
                         let venue_candles = venue_candles.clone();
                         let refiner = refiner.clone();
                         let advisor = advisor.clone();
@@ -753,6 +769,7 @@ async fn run_evaluation_loop(
                             let services = MaintenanceServices {
                                 octobot: &octobot,
                                 venue_tickers: &venue_tickers,
+                                venue_assets: &venue_assets,
                                 venue_candles: &venue_candles,
                                 refiner: &refiner,
                                 fuzzy_engine: &fuzzy,
@@ -948,6 +965,7 @@ fn native_backtest_summary(
 struct EvaluationServices<'a> {
     octobot: &'a OctobotClient,
     venue_tickers: &'a VenueTickerClient,
+    venue_assets: &'a VenueAssetClient,
     venue_candles: &'a VenueCandleClient,
     refiner: &'a RefinerClient,
     fuzzy_engine: &'a FuzzyEngine,
@@ -966,6 +984,7 @@ async fn run_single_evaluation(
     let EvaluationServices {
         octobot,
         venue_tickers,
+        venue_assets,
         venue_candles,
         refiner,
         fuzzy_engine,
@@ -1045,6 +1064,34 @@ async fn run_single_evaluation(
     };
     resolve_quant_evaluations(state, &market_snapshots, config, data_path).await;
     resolve_quant_edge_calibration(state, &market_snapshots, config).await;
+    // Past samples and markouts above still resolve against every market.
+    // From here on the cycle chooses what to buy, so markets Gail must never
+    // buy (tokenized stocks and ETFs, leveraged tokens, denylisted assets,
+    // venues whose listing metadata has not loaded) leave the universe before
+    // the regime, quant, sleeve, advisory and target-selection steps. A held
+    // excluded asset is still reviewed and sold by portfolio pruning.
+    let asset_exclusions = refresh_asset_exclusions(config, state, venue_assets).await;
+    let excluded_markets = exclude_unbuyable_markets(&mut market_snapshots, &asset_exclusions);
+    if excluded_markets.total() > 0 {
+        debug!(
+            ?excluded_markets,
+            "trading: excluded markets Gail must not buy from the evaluation universe"
+        );
+    }
+    if market_snapshots.is_empty() {
+        state
+            .log(
+                "warn",
+                "market_data",
+                "No buyable markets after asset exclusions; skipping advisory and execution cycle",
+                json!({
+                    "excluded_markets": excluded_markets,
+                    "asset_exclusions": asset_exclusions.summary(),
+                }),
+            )
+            .await;
+        return;
+    }
     let quant_primary = {
         let current = state.0.lock().await;
         config.quant_shadow_enabled && current.quant_migration.is_primary()
@@ -1157,6 +1204,7 @@ async fn run_single_evaluation(
             &historical_features,
             &portfolio,
             &portfolio_config,
+            &asset_exclusions,
         );
         let entry_side = if signal.signal < 0.0 { "sell" } else { "buy" };
         let round_trip_cost_bps = market_snapshots
@@ -1309,6 +1357,32 @@ async fn run_single_evaluation(
         }
     };
     let (sleeve_result, llm_consensus) = tokio::join!(sleeve_future, llm_future);
+    // An adviser may still name an excluded asset (from its own knowledge,
+    // since the prompt no longer lists one). Its buy then carries no buy
+    // pressure and cannot lock the decision market.
+    let (llm_consensus, rejected_advisory_targets) = match llm_consensus {
+        Some(consensus) => {
+            let (consensus, rejected) =
+                advisor::neutralise_excluded_buy_targets(consensus, |target| {
+                    asset_exclusions.target_block_reason(target)
+                });
+            (Some(consensus), rejected)
+        }
+        None => (None, Vec::new()),
+    };
+    if !rejected_advisory_targets.is_empty() {
+        state
+            .log(
+                "warn",
+                "decision",
+                format!(
+                    "Rejected {} adviser buy recommendation(s) naming an asset Gail must not buy",
+                    rejected_advisory_targets.len()
+                ),
+                json!({ "rejected_targets": rejected_advisory_targets }),
+            )
+            .await;
+    }
     match sleeve_result {
         Ok(next_state) => {
             let actionable = next_state
@@ -1670,6 +1744,8 @@ async fn run_single_evaluation(
                 }),
                 "execution_gate_reason": execution_gate_reason,
                 "venue_statistics": venue_statistics,
+                "excluded_markets": excluded_markets,
+                "asset_exclusions": asset_exclusions.summary(),
                 "target_selection": {
                     "note": target_selection.note,
                     "used_target_signal": target_selection.used_target_signal,
@@ -2323,6 +2399,7 @@ fn sort_decision_candidates_for_execution(candidates: &mut [DecisionCandidate]) 
 struct MaintenanceServices<'a> {
     octobot: &'a OctobotClient,
     venue_tickers: &'a VenueTickerClient,
+    venue_assets: &'a VenueAssetClient,
     venue_candles: &'a VenueCandleClient,
     refiner: &'a RefinerClient,
     fuzzy_engine: &'a FuzzyEngine,
@@ -2339,6 +2416,7 @@ async fn plan_non_portfolio_discovery_cycle(
     let MaintenanceServices {
         octobot,
         venue_tickers,
+        venue_assets,
         venue_candles,
         refiner,
         fuzzy_engine,
@@ -2364,13 +2442,15 @@ async fn plan_non_portfolio_discovery_cycle(
     };
 
     let (target_exchanges, target_currencies) = resolve_target_market_filters(config, state).await;
-    let (sampled_snapshots, universe_source) = fetch_discovery_snapshots(
+    let asset_exclusions = refresh_asset_exclusions(config, state, venue_assets).await;
+    let (sampled_snapshots, universe_source, universe_filter) = fetch_discovery_snapshots(
         config,
         octobot,
         venue_tickers,
         &portfolio,
         &target_exchanges,
         &target_currencies,
+        &asset_exclusions,
     )
     .await;
     let required_portfolio_snapshots = octobot
@@ -2419,12 +2499,16 @@ async fn plan_non_portfolio_discovery_cycle(
     // discovery candidate: Gail may decide to top it up after evaluating the
     // same market evidence used for a new portfolio entry.
     let dust_investment_threshold_usd = effective_micro_trade_floor_usd(state, config).await;
+    // Held excluded assets and rolling-scan rows reach this set without the
+    // ranking's filter; the candidate selection applies it again.
+    let excluded_markets = count_unbuyable_markets(&snapshots, &asset_exclusions);
     let mut candidates = select_non_portfolio_candidates_with_evidence(
         &snapshots,
         &portfolio,
         config.token_discovery_candidate_pool_size,
         dust_investment_threshold_usd,
         &historical_features,
+        &asset_exclusions,
     );
     // Assets the regime overlay has off cannot be bought, so they are not
     // worth an advisory round.
@@ -2449,9 +2533,16 @@ async fn plan_non_portfolio_discovery_cycle(
     }
     if candidates.is_empty() {
         state
-            .log_info(
+            .log(
+                "info",
                 "discovery",
                 "No non-portfolio candidates available for discovery review",
+                json!({
+                    "universe_source": universe_source,
+                    "universe_filter": universe_filter,
+                    "excluded_markets": excluded_markets,
+                    "asset_exclusions": asset_exclusions.summary(),
+                }),
             )
             .await;
         return None;
@@ -2505,6 +2596,9 @@ async fn plan_non_portfolio_discovery_cycle(
             ),
             json!({
                 "universe_source": universe_source,
+                "universe_filter": universe_filter,
+                "excluded_markets": excluded_markets,
+                "asset_exclusions": asset_exclusions.summary(),
                 "venue_statistics": venue_statistics,
                 "scorecards": scorecards,
             }),
@@ -2608,6 +2702,9 @@ async fn plan_portfolio_pruning_cycle(
         debug!("trading: pruning review skipped due to pending operator override");
         return Vec::new();
     }
+    // Pruning sells, but a regime-overlay re-entry it plans is a buy; keep
+    // the execution gate's exclusions current.
+    refresh_asset_exclusions(config, state, services.venue_assets).await;
     let mut decisions = Vec::new();
     if signal_review && config.portfolio_pruning_enabled {
         let overlay_managed = regime_overlay::overlay_managed_assets(config, state).await;
@@ -2641,6 +2738,7 @@ async fn plan_signal_pruning(
     let MaintenanceServices {
         octobot,
         venue_tickers,
+        venue_assets: _,
         venue_candles: _,
         refiner,
         fuzzy_engine,
@@ -2900,7 +2998,7 @@ async fn evaluate_symbol_candidate(
     let consensus = if let Some(parameters) = quant_parameters.as_ref() {
         evaluate_quant_symbol(parameters, snapshot, historical_features).as_consensus()
     } else {
-        advisor
+        let consensus = advisor
             .consult_all(
                 std::slice::from_ref(snapshot),
                 &historical_features_map(snapshot, historical_features),
@@ -2908,7 +3006,28 @@ async fn evaluate_symbol_candidate(
                 portfolio,
                 config.max_parallel_advisors,
             )
-            .await
+            .await;
+        // As in the evaluation cycle: a buy naming an excluded asset (this
+        // candidate is never one, but an adviser may name another) is a hold.
+        let exclusions = current_asset_exclusions(state, config).await;
+        let (consensus, rejected) = advisor::neutralise_excluded_buy_targets(consensus, |target| {
+            exclusions.target_block_reason(target)
+        });
+        if !rejected.is_empty() {
+            state
+                .log(
+                    "warn",
+                    if in_portfolio { "pruning" } else { "discovery" },
+                    format!(
+                        "Rejected {} adviser buy recommendation(s) for {} naming an asset Gail must not buy",
+                        rejected.len(),
+                        snapshot.symbol
+                    ),
+                    json!({ "rejected_targets": rejected }),
+                )
+                .await;
+        }
+        consensus
     };
     let fuzzy_inputs = compute_fuzzy_inputs(
         Some(snapshot),
@@ -3294,6 +3413,7 @@ fn select_non_portfolio_candidates_with_evidence(
     pool_size: usize,
     dust_investment_threshold_usd: f64,
     historical_features: &HashMap<String, MarketHistoricalFeatures>,
+    exclusions: &AssetExclusions,
 ) -> Vec<MarketSnapshot> {
     let listed_bases = snapshots
         .iter()
@@ -3305,8 +3425,9 @@ fn select_non_portfolio_candidates_with_evidence(
         .filter(|snapshot| snapshot.price.is_finite() && snapshot.price > 0.0)
         .filter(|snapshot| snapshot_has_stable_quote(snapshot))
         .filter(|snapshot| {
-            symbol_base_asset(&snapshot.symbol)
-                .is_some_and(|base| is_discoverable_base_asset(base, &listed_bases))
+            symbol_base_asset(&snapshot.symbol).is_some_and(|base| {
+                is_discoverable_base_asset(&snapshot.exchange, base, &listed_bases, exclusions)
+            })
         })
         .filter(|snapshot| {
             !snapshot_in_portfolio(snapshot, portfolio)
@@ -4351,6 +4472,47 @@ async fn execute_if_warranted(
             )
             .await;
         execution_exchange = rerouted_exchange;
+    }
+
+    // Gail trades crypto spot only. No path (evaluation, discovery, regime
+    // re-entry or an operator override) may buy a tokenized stock or ETF, a
+    // leveraged token, a denylisted asset, or anything on a venue whose
+    // listing metadata has not loaded. Sells are unaffected, so a held
+    // excluded asset can still be exited. Checked after rerouting, against
+    // both the planned and the final venue, in paper mode as well as live.
+    if side == "buy" {
+        let exclusions = current_asset_exclusions(state, config).await;
+        let base_asset = symbol_base_asset(&decision.symbol).unwrap_or_default();
+        let blocked = [decision.exchange.as_str(), execution_exchange.as_str()]
+            .into_iter()
+            .find_map(|exchange| {
+                exclusions
+                    .buy_block_reason(exchange, base_asset)
+                    .map(|reason| (exchange.to_string(), reason))
+            });
+        if let Some((exchange, reason)) = blocked {
+            warn!(
+                "trading: buy of {} on {} blocked: {}",
+                decision.symbol, exchange, reason
+            );
+            state
+                .log(
+                    "warn",
+                    "execute",
+                    format!(
+                        "Buy of {} on {exchange} blocked: {reason} (Gail buys crypto spot only)",
+                        decision.symbol
+                    ),
+                    json!({
+                        "exchange": exchange,
+                        "symbol": decision.symbol,
+                        "reason": reason,
+                        "override_applied": decision.override_applied,
+                    }),
+                )
+                .await;
+            return ExecutionOutcome::NotExecuted;
+        }
     }
 
     if side == "buy" {
@@ -6729,10 +6891,20 @@ fn is_leveraged_token(base: &str, listed_bases: &HashSet<String>) -> bool {
         })
 }
 
-/// A base asset discovery may buy: not a stablecoin (a USDT/TUSD pair has no
-/// edge to find) and not a leveraged token.
-fn is_discoverable_base_asset(base: &str, listed_bases: &HashSet<String>) -> bool {
-    !base.trim().is_empty() && !is_stablecoin(base) && !is_leveraged_token(base, listed_bases)
+/// A base asset discovery may buy on `exchange`: not a stablecoin (a
+/// USDT/TUSD pair has no edge to find), not a leveraged token, and not
+/// excluded from buying (a tokenized stock or ETF, a denylisted asset, or a
+/// venue whose listing metadata has not loaded).
+fn is_discoverable_base_asset(
+    exchange: &str,
+    base: &str,
+    listed_bases: &HashSet<String>,
+    exclusions: &AssetExclusions,
+) -> bool {
+    !base.trim().is_empty()
+        && !is_stablecoin(base)
+        && !is_leveraged_token(base, listed_bases)
+        && exclusions.buy_block_reason(exchange, base).is_none()
 }
 
 /// Rank OctoBot's listed spot universe by venue quote volume for discovery.
@@ -6743,7 +6915,13 @@ fn is_discoverable_base_asset(base: &str, listed_bases: &HashSet<String>) -> boo
 /// were reached only when the window passed them. This selects the most
 /// liquid pairs Gail does not hold, with a fresh venue ticker, a stable quote
 /// and a discoverable base, one venue per base asset, most liquid first.
-/// Returns `(exchange, symbol, quote_volume_24h)`.
+///
+/// Ranking by venue volume let Bitget's tokenized stocks take every top slot
+/// on 2 Dec 2026: they are listed like crypto and reported $5.7-21.8 billion
+/// of 24h volume against $0.26 billion for BTC/USDT. `rules` drops excluded
+/// assets and any pair whose quote volume exceeds the venue's plausibility
+/// cap. Returns `(exchange, symbol, quote_volume_24h)` and what was filtered
+/// out.
 fn rank_discovery_universe(
     exchanges: &[OctobotExchange],
     books: &HashMap<String, Arc<VenueTickerBook>>,
@@ -6751,12 +6929,19 @@ fn rank_discovery_universe(
     target_currencies: &[String],
     limit: usize,
     now: f64,
-) -> Vec<(String, String, f64)> {
+    rules: DiscoveryUniverseRules<'_>,
+) -> (Vec<(String, String, f64)>, DiscoveryUniverseFilter) {
+    let DiscoveryUniverseRules {
+        exclusions,
+        max_quote_volume_btc_multiple,
+    } = rules;
+    let mut filter = DiscoveryUniverseFilter::default();
     let mut ranked = Vec::new();
     for exchange in exchanges.iter().filter(|exchange| exchange.enabled) {
         let Some(book) = books.get(&exchange.name.trim().to_ascii_lowercase()) else {
             continue;
         };
+        let quote_volume_cap = book.quote_volume_cap(max_quote_volume_btc_multiple);
         let listed_bases = exchange
             .symbols
             .iter()
@@ -6773,9 +6958,14 @@ fn rank_discovery_universe(
             else {
                 continue;
             };
-            if !is_stablecoin(quote)
-                || quote.contains(':')
-                || !is_discoverable_base_asset(base, &listed_bases)
+            if !is_stablecoin(quote) || quote.contains(':') {
+                continue;
+            }
+            if let Some(reason) = exclusions.buy_block_reason(&exchange.name, base) {
+                filter.excluded.record(reason);
+                continue;
+            }
+            if !is_discoverable_base_asset(&exchange.name, base, &listed_bases, exclusions)
                 || portfolio_holds_asset(portfolio, base)
                 || (!target_currencies.is_empty()
                     && !target_currencies
@@ -6794,9 +6984,14 @@ fn rank_discovery_universe(
             else {
                 continue;
             };
-            if (-60.0..=VENUE_TICKER_MAX_AGE_SECONDS).contains(&age) {
-                ranked.push((exchange.name.clone(), symbol.to_string(), quote_volume));
+            if !(-60.0..=VENUE_TICKER_MAX_AGE_SECONDS).contains(&age) {
+                continue;
             }
+            if !quote_volume_is_plausible(quote_volume, quote_volume_cap) {
+                filter.implausible_volume += 1;
+                continue;
+            }
+            ranked.push((exchange.name.clone(), symbol.to_string(), quote_volume));
         }
     }
     ranked.sort_by(|left, right| {
@@ -6807,14 +7002,37 @@ fn rank_discovery_universe(
             .then_with(|| left.1.cmp(&right.1))
     });
     let mut seen_assets = HashSet::new();
-    ranked
+    let ranked = ranked
         .into_iter()
         .filter(|(_, symbol, _)| {
             symbol_base_asset(symbol)
                 .is_some_and(|base| seen_assets.insert(base.trim().to_ascii_uppercase()))
         })
         .take(limit.max(1))
-        .collect()
+        .collect();
+    (ranked, filter)
+}
+
+/// What keeps a listed pair out of the discovery ranking, besides its quote,
+/// holdings, `target_currencies` and ticker freshness.
+#[derive(Clone, Copy)]
+struct DiscoveryUniverseRules<'a> {
+    /// Assets no path may buy.
+    exclusions: &'a AssetExclusions,
+    /// `trading.venue_max_quote_volume_btc_multiple`; `0` disables the cap.
+    max_quote_volume_btc_multiple: f64,
+}
+
+/// Listed pairs the venue-volume ranking left out, logged as discovery's
+/// `universe_filter`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+struct DiscoveryUniverseFilter {
+    /// Pairs whose base asset must not be bought, by reason. Leveraged tokens
+    /// are counted only when the venue listing identifies them.
+    excluded: ExclusionCounts,
+    /// Fresh pairs whose 24h quote volume exceeded the venue's plausibility
+    /// cap (`trading.venue_max_quote_volume_btc_multiple` times BTC's).
+    implausible_volume: usize,
 }
 
 /// Any positive balance of `asset`, the same notion of "held" as
@@ -6848,7 +7066,12 @@ async fn fetch_discovery_snapshots(
     portfolio: &OctobotPortfolio,
     target_exchanges: &[String],
     target_currencies: &[String],
-) -> (Vec<MarketSnapshot>, DiscoveryUniverseSource) {
+    exclusions: &AssetExclusions,
+) -> (
+    Vec<MarketSnapshot>,
+    DiscoveryUniverseSource,
+    DiscoveryUniverseFilter,
+) {
     // OctoBot's documented per-fetch cap applies to explicit targets too.
     let limit = config
         .token_discovery_snapshot_limit
@@ -6871,26 +7094,32 @@ async fn fetch_discovery_snapshots(
             books.insert(exchange.name.trim().to_ascii_lowercase(), book);
         }
     }
-    let targets = rank_discovery_universe(
+    let (ranked, filter) = rank_discovery_universe(
         &exchanges,
         &books,
         portfolio,
         target_currencies,
         limit,
         now_ts(),
-    )
-    .into_iter()
-    .map(|(exchange, symbol, _)| (exchange, symbol))
-    .collect::<Vec<_>>();
+        DiscoveryUniverseRules {
+            exclusions,
+            max_quote_volume_btc_multiple: config.venue_max_quote_volume_btc_multiple,
+        },
+    );
+    let targets = ranked
+        .into_iter()
+        .map(|(exchange, symbol, _)| (exchange, symbol))
+        .collect::<Vec<_>>();
     if targets.is_empty() {
         let snapshots = octobot
             .get_all_market_snapshots(target_exchanges, target_currencies, limit)
             .await;
-        return (snapshots, DiscoveryUniverseSource::RollingScan);
+        return (snapshots, DiscoveryUniverseSource::RollingScan, filter);
     }
     (
         octobot.get_market_snapshots_for_targets(&targets).await,
         DiscoveryUniverseSource::VenueQuoteVolume,
+        filter,
     )
 }
 
@@ -6907,6 +7136,81 @@ async fn enrich_with_venue_statistics(
         );
     }
     summary
+}
+
+/// Refresh the buy exclusions from venue listing metadata and the configured
+/// denylist, and publish them for the execution gate. Cached per venue, so
+/// this costs a network request at most once an hour per venue.
+async fn refresh_asset_exclusions(
+    config: &TradingConfig,
+    state: &SharedTradingState,
+    venue_assets: &VenueAssetClient,
+) -> Arc<AssetExclusions> {
+    let exclusions = Arc::new(venue_assets.exclusions(&config.excluded_base_assets).await);
+    let unavailable = exclusions
+        .unavailable_venues()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    state.0.lock().await.asset_exclusions = Some(exclusions.clone());
+    if !unavailable.is_empty() {
+        state
+            .log(
+                "warn",
+                "asset_exclusions",
+                format!(
+                    "Venue listing metadata unavailable for {}; nothing there can be bought until it loads",
+                    unavailable.join(", ")
+                ),
+                json!({ "asset_exclusions": exclusions.summary() }),
+            )
+            .await;
+    }
+    exclusions
+}
+
+/// The exclusions the execution gate applies. The evaluation loop installs
+/// fail-closed ones at startup and replaces them from venue metadata at every
+/// evaluation and review; without them (only in unit tests) the configured
+/// denylist and the leveraged-token rule still apply.
+async fn current_asset_exclusions(
+    state: &SharedTradingState,
+    config: &TradingConfig,
+) -> Arc<AssetExclusions> {
+    let installed = state.0.lock().await.asset_exclusions.clone();
+    installed
+        .unwrap_or_else(|| Arc::new(AssetExclusions::from_denylist(&config.excluded_base_assets)))
+}
+
+/// Remove the markets Gail must not buy, returning what was removed.
+fn exclude_unbuyable_markets(
+    snapshots: &mut Vec<MarketSnapshot>,
+    exclusions: &AssetExclusions,
+) -> ExclusionCounts {
+    let mut counts = ExclusionCounts::default();
+    snapshots.retain(|snapshot| {
+        match exclusions.market_block_reason(&snapshot.exchange, &snapshot.symbol) {
+            Some(reason) => {
+                counts.record(reason);
+                false
+            }
+            None => true,
+        }
+    });
+    counts
+}
+
+fn count_unbuyable_markets(
+    snapshots: &[MarketSnapshot],
+    exclusions: &AssetExclusions,
+) -> ExclusionCounts {
+    let mut counts = ExclusionCounts::default();
+    for reason in snapshots
+        .iter()
+        .filter_map(|snapshot| exclusions.market_block_reason(&snapshot.exchange, &snapshot.symbol))
+    {
+        counts.record(reason);
+    }
+    counts
 }
 
 fn is_stablecoin(sym: &str) -> bool {

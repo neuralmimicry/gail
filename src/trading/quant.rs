@@ -31,6 +31,7 @@ use super::{
     quantitative::portfolio::{
         CrossSectionalAllocator, CrossSectionalConfig, CrossSectionalInput, PortfolioAllocation,
     },
+    venue_assets::AssetExclusions,
 };
 
 const QUANT_STATE_VERSION: u32 = 1;
@@ -1122,16 +1123,31 @@ pub struct QuantUpdate {
 /// Select the strongest deterministic USDT-quoted opportunity under the
 /// active parameter set. Ranking is directional and risk-adjusted; unlike the
 /// legacy absolute-24h-move rank it does not equate a crash with a buy signal.
+///
+/// Markets Gail must never buy (`exclusions`: tokenized stocks and ETFs,
+/// leveraged tokens, denylisted assets, venues without listing metadata) are
+/// not part of the universe. Quant-shadow targets on 1-2 Dec 2026 included
+/// the tokenized ETF TQQQB/USDT and the stablecoin pairs TUSD and RLUSD.
 pub fn evaluate_universe(
     state: &QuantMigrationState,
     snapshots: &[MarketSnapshot],
     historical_features: &std::collections::HashMap<String, MarketHistoricalFeatures>,
     portfolio: &OctobotPortfolio,
     cross_sectional_config: &CrossSectionalConfig,
+    exclusions: &AssetExclusions,
 ) -> QuantSignal {
+    let universe = snapshots
+        .iter()
+        .filter(|snapshot| {
+            exclusions
+                .market_block_reason(&snapshot.exchange, &snapshot.symbol)
+                .is_none()
+        })
+        .cloned()
+        .collect::<Vec<_>>();
     evaluate_universe_for_parameters(
         state.active_parameters(),
-        snapshots,
+        &universe,
         historical_features,
         portfolio,
         cross_sectional_config,
@@ -1170,6 +1186,9 @@ pub(crate) fn evaluate_universe_for_parameters(
         .par_iter()
         .filter(|snapshot| snapshot.price.is_finite() && snapshot.price > 0.0)
         .filter(|snapshot| is_usdt_quote(&snapshot.symbol))
+        // A stablecoin base (TUSD/USDT, RLUSD/USDT) has no directional edge to
+        // allocate to; the same filter discovery applies.
+        .filter(|snapshot| !has_stablecoin_base(&snapshot.symbol))
         .map(|snapshot| {
             let history =
                 historical_features.get(&market_feature_key(&snapshot.exchange, &snapshot.symbol));
@@ -1540,6 +1559,14 @@ fn is_usdt_quote(symbol: &str) -> bool {
         .is_some_and(|(_, quote)| quote.trim().eq_ignore_ascii_case("USDT"))
 }
 
+fn has_stablecoin_base(symbol: &str) -> bool {
+    symbol
+        .split('/')
+        .next()
+        .map(str::trim)
+        .is_some_and(|base| !base.is_empty() && super::is_stablecoin(base))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1618,6 +1645,94 @@ mod tests {
         assert_eq!(first.confidence, second.confidence);
         assert!(first.signal > 0.0);
         assert!(first.actionable);
+    }
+
+    /// Regression: quant-shadow targets on 1-2 Dec 2026 included the
+    /// tokenized ETF TQQQB/USDT and the stablecoin pairs TUSD and RLUSD.
+    #[test]
+    fn universe_never_targets_excluded_or_stablecoin_markets() {
+        use crate::trading::venue_assets::fixtures::{
+            binance_products_payload, bitget_symbols_payload,
+        };
+        use crate::trading::venue_assets::{parse_binance_products, parse_bitget_symbols};
+
+        let market = |exchange: &str, symbol: &str, change_pct: f64| MarketSnapshot {
+            exchange: exchange.to_string(),
+            symbol: symbol.to_string(),
+            price_change_pct_1h: Some(change_pct / 2.0),
+            price_change_pct_24h: Some(change_pct),
+            ..snapshot(100.0, 1.0)
+        };
+        // The stocks and stablecoins share the same momentum. ETH has no
+        // history yet, so it fails closed to hold and is not a buy candidate.
+        let universe = vec![
+            market("bitget", "RNVDA/USDT", 4.0),
+            market("binance", "TQQQB/USDT", 4.0),
+            market("binance", "TUSD/USDT", 4.0),
+            market("binance", "RLUSD/USDT", 4.0),
+            market("binance", "ETH/USDT", 4.0),
+        ];
+        let features = universe
+            .iter()
+            .filter(|market| market.symbol != "ETH/USDT")
+            .map(|market| {
+                (
+                    market_feature_key(&market.exchange, &market.symbol),
+                    history(),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        let state = QuantMigrationState::default();
+        let allocator = CrossSectionalConfig::default();
+        let portfolio = OctobotPortfolio::default();
+        let stocks = ["RNVDA/USDT", "TQQQB/USDT"];
+        let stablecoins = ["TUSD/USDT", "RLUSD/USDT"];
+        let is_excluded = |symbol: &str| stocks.contains(&symbol) || stablecoins.contains(&symbol);
+
+        // Control: without venue metadata the quant buys a stock. (Had the
+        // stablecoins not been filtered, four equal signals would have netted
+        // to no allocation at all.)
+        let unfiltered = evaluate_universe(
+            &state,
+            &universe,
+            &features,
+            &portfolio,
+            &allocator,
+            &AssetExclusions::default(),
+        );
+        assert_eq!(unfiltered.symbol, "RNVDA/USDT");
+        assert!(unfiltered.signal > 0.0 && unfiltered.target_weight > 0.0);
+        assert!(
+            unfiltered
+                .portfolio_allocations
+                .iter()
+                .all(|allocation| !stablecoins.contains(&allocation.symbol.as_str()))
+        );
+
+        let mut exclusions = AssetExclusions::default();
+        exclusions.add_venue_book(
+            "bitget",
+            &parse_bitget_symbols(&bitget_symbols_payload(), 0.0).unwrap(),
+        );
+        exclusions.add_venue_book(
+            "binance",
+            &parse_binance_products(&binance_products_payload(), 0.0).unwrap(),
+        );
+        let filtered = evaluate_universe(
+            &state,
+            &universe,
+            &features,
+            &portfolio,
+            &allocator,
+            &exclusions,
+        );
+        assert!(
+            !is_excluded(&filtered.symbol),
+            "quant target {}",
+            filtered.symbol
+        );
+        assert!(filtered.portfolio_allocations.is_empty());
+        assert_eq!(filtered.target_weight, 0.0, "nothing is left to buy: hold");
     }
 
     #[test]

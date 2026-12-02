@@ -107,7 +107,8 @@ asset, at most `token_discovery_snapshot_limit`, never more than OctoBot's
 20-snapshot cap) and fetches them from OctoBot as explicit targets. Stablecoin
 bases, leveraged tokens (`*3L`, `*5S`, `*BULL`, `*BEAR`, `*DOWN`, and `*UP` when
 its `*DOWN` twin is listed), derivatives and pairs without a fresh ticker are
-excluded. Unheld markets fill the scoring pool first; dust holdings remain
+excluded, and so are tokenized stocks and ETFs and implausible volumes (see
+[Crypto-only universe](#crypto-only-universe-tokenized-stocks-and-etfs)). Unheld markets fill the scoring pool first; dust holdings remain
 eligible for a top-up only in slots left over. When no supported venue returns
 tickers, discovery falls back to the rolling scan. The log line reads
 `Scored N discovery candidates (M not held, K dust top-ups)` and carries
@@ -147,6 +148,89 @@ declared maximum notional 25 versus persisted 28.5. These are concrete policy
 differences, not evidence that markets offered no opportunities. The latest
 retained native validation selected cash and did not qualify. Fixing data or
 policy does not make that result profitable or replace clean paper evidence.
+
+## Crypto-only universe: tokenized stocks and ETFs
+
+Gail is a crypto spot trader. On 2 December 2026 at 01:57 UTC the first
+venue-ranked discovery review put six Bitget pairs at the top: RSOXL, RAMD,
+RANT, RMU, RAVGO and RNVDA, all `/USDT`. They are Bitget's tokenized stocks
+(RSOXL tracks a 3x leveraged semiconductor ETF). Bitget reported $5.7-21.8
+billion of 24h quote volume for them, against about $0.26 billion for BTC/USDT.
+Quant-shadow targets had also included Binance's tokenized ETF TQQQB and the
+stablecoin pairs TUSD and RLUSD, because `evaluate_universe` had no stablecoin
+filter. Until this change the only defence was a runtime `target_currencies`
+allowlist of 61 crypto symbols.
+
+**Identification.** OctoBot (ccxt) shows these pairs in the same upper-case
+form as crypto, so neither the symbol nor the ticker can tell them apart. Each
+venue's public listing metadata can:
+
+| Venue | Source (public, unauthenticated) | Tokenized equity when | 2 Dec 2026 |
+| --- | --- | --- | --- |
+| Bitget | `GET https://api.bitget.com/api/v2/spot/public/symbols` | `areaSymbol` is `"yes"` and the case-preserved `baseCoin` has a lower-case prefix (`rNVDA`, `rSOXL`, pre-IPO `preSPCX`) | 3,093 of 3,657 pairs |
+| Binance | `GET https://www.binance.com/bapi/asset/v2/public/asset-service/product/get-products` | the product's `tags` include `bStocks` (`NVDAB`, "NVIDIA (bStocks)") | 122 pairs |
+
+Neither signal works alone. On Bitget, `areaSymbol: "yes"` also marks the
+crypto coins PI and SOPH, the USDGO stablecoin and fiat pairs. On Binance,
+`/api/v3/exchangeInfo` has no asset class: the 122 bStocks are exactly its
+undocumented `TRD_GRP_261` permission group, and their `*B` suffix also ends
+BNB, ARB and SHIB. On the day, no listed crypto base collided with a stock
+base on either venue, and no crypto base matched the leveraged-token pattern.
+FRAX is not a dollar stablecoin on Binance today (it is listed as "Frax
+Finance", tagged `defi`, at $0.19), so it is not excluded. TUSD and RLUSD were already stablecoins
+to `is_stablecoin`; the quant universe now applies that filter too.
+
+**Never buy one.** One exclusion set covers the configured denylist, the
+venue-identified tokenized stocks and ETFs, leveraged tokens, and every venue
+whose metadata has not loaded since startup (fail closed). Gail refreshes it
+hourly per venue and keeps the last good listing, so a failed refresh never
+re-opens a venue. It applies at every step that can lead to a buy:
+
+- Discovery ranking skips excluded pairs and pairs whose 24h quote volume
+  exceeds `venue_max_quote_volume_btc_multiple` times the venue's BTC/USDT
+  volume (BTC/USDC when there is no USDT pair). Candidate selection applies
+  the exclusions again to rolling-scan rows and dust top-ups.
+- The evaluation cycle removes excluded markets before the market regime,
+  quant shadow (`evaluate_universe`), alpha sleeves, the advisory prompt and
+  target selection. Past samples and markouts still resolve against every
+  market.
+- An adviser buy whose `target_symbol` names an excluded asset in any spelling
+  (`RNVDA/USDT`, `rNVDA`, `RNVDAUSDT`) becomes a hold and is logged; it adds no
+  buy pressure and cannot lock the decision market.
+- `execute_if_warranted`, the only caller of OctoBot's buy order, refuses any
+  buy of an excluded asset on the planned or rerouted venue, in paper and live
+  mode, including operator overrides.
+
+Sells are not affected. A held excluded asset leaves the evaluation universe,
+but portfolio pruning and the regime overlay still review it and can sell it.
+Venue tickers whose quote volume breaks the bound still fill a snapshot's 24h
+change, high and low, but not its volumes, so the figure cannot inflate a
+liquidity score. On 2 December no non-stablecoin pair on either venue exceeded
+BTC/USDT's volume (ETH/USDT on Bitget was 0.81x; Binance's USDC/USDT was
+1.28x), while 250 Bitget stock pairs reported more than 2x, up to 91x. The bound
+alone would not stop Binance's bStocks, which report plausible volume (NVDAB
+about 4 % of BTC), so the metadata is the primary control.
+
+**Logs.** The decision log and discovery logs carry `excluded_markets` (counts
+by reason: `denylisted`, `tokenized_equity`, `leveraged_token`,
+`venue_metadata_unavailable`) and `asset_exclusions` (denylist size,
+tokenized-equity count per loaded venue, unavailable venues). Discovery also
+logs `universe_filter` (ranking exclusions and `implausible_volume`), and
+`venue_statistics` gains `implausible_volume`. A blocked buy logs
+`Buy of <symbol> on <venue> blocked: <reason>` under `execute`; a rejected
+adviser target logs under `decision`; an unavailable venue logs under
+`asset_exclusions` on every evaluation and review.
+
+**Configuration.** `trading.venue_asset_metadata_endpoints` (default Binance
+and Bitget as above) names the metadata sources. Removing a venue, or setting
+its URL to `""`, trades it without metadata, protected only by the denylist and
+the leveraged-token rule. `trading.excluded_base_assets` (default empty) adds
+assets on every venue and quote; entries must be 1-32 letters or digits, and
+anything else, such as a pair, is ignored with a warning.
+`trading.venue_max_quote_volume_btc_multiple` (default 2, clamped 1-1,000, `0`
+disables) sets the volume bound. Production renders none of these keys, so the
+defaults apply. With them in force the runtime `target_currencies` allowlist is
+no longer needed to keep stocks out.
 
 ## Verification
 

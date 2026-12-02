@@ -584,6 +584,11 @@ trading:
   min_trade_interval_seconds: 120        # cooldown between trades
   target_exchanges: []                   # empty = all available
   target_currencies: []                  # empty = all available
+  excluded_base_assets: []               # never bought on any venue, e.g. [RNVDA]
+  venue_asset_metadata_endpoints:        # identifies tokenized stocks/ETFs (never bought)
+    binance: "https://www.binance.com"
+    bitget: "https://api.bitget.com"
+  venue_max_quote_volume_btc_multiple: 2.0  # implausible-volume bound vs venue BTC/USDT
   fuzzy_confidence_threshold: 0.65       # minimum blended confidence to trade
   market_snapshot_ttl_seconds: 1200
   advisory_ttl_seconds: 120
