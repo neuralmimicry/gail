@@ -349,7 +349,14 @@ pub async fn fetch_pending_mirror(
 ) -> Result<Vec<LedgerInteraction>, tokio_postgres::Error> {
     let client = connect_client(dsn).await?;
     // Mirror worker replays any row not marked mirrored yet where either prompt
-    // or response text is available and the retry schedule is due.
+    // or response text is available and the retry schedule is due, and
+    // re-samples answered rows whose comparative validation is due.
+    //
+    // Undelivered rows come first, then validation samples least recently
+    // taken first. Ordering everything by id let the oldest rows, which are
+    // due for re-validation again by the time a full batch has finished,
+    // take every batch: production replayed the same 84 rows (ids 3-432)
+    // about six times each in two hours while newer rows waited.
     let rows = client
         .query(
             r#"
@@ -384,7 +391,11 @@ pub async fn fetch_pending_mirror(
                  OR (COALESCE(response_text, '') <> ''
                      AND (next_validation_at IS NULL OR next_validation_at <= now()))
               )
-            ORDER BY id ASC
+            ORDER BY
+                (mirrored_at IS NULL
+                 AND (next_mirror_at IS NULL OR next_mirror_at <= now())) DESC,
+                next_validation_at ASC NULLS FIRST,
+                id ASC
             LIMIT $1
             "#,
             &[&(batch_size as i64)],

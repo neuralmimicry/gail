@@ -247,6 +247,67 @@ pub struct AarnnPairedEvaluation {
     pub network_neurons: u64,
 }
 
+/// Why a mirrored exchange did not reach the AARNN network, or `None` when
+/// it did: the transport failed, the gateway did not accept the exchange, or
+/// the gateway reported that stimulating the network failed.
+///
+/// The network's candidate reply is not part of delivery. It is a quality
+/// signal for comparative validation; while the network's output decoder is
+/// immature most replies are unusable. Treating an unusable reply as a failed
+/// delivery made the mirror worker stimulate the shared network with the
+/// same exchange again, up to `mirror_worker.max_attempts` times.
+pub fn mirror_delivery_error(trace: &AarnnMirrorInvocationTrace) -> Option<String> {
+    if let Some(error) = trace.error.as_deref() {
+        return Some(error.to_string());
+    }
+    if !trace.accepted {
+        return Some("AARNN transport response was not accepted".to_string());
+    }
+    if let Some(error) = trace
+        .stimulation
+        .as_ref()
+        .and_then(|stimulation| stimulation.error.as_deref())
+    {
+        return Some(format!("AARNN stimulation failed: {error}"));
+    }
+    None
+}
+
+/// Ledger metadata key recording which directions the request path already
+/// delivered to the AARNN network.
+pub const INLINE_DELIVERY_METADATA_KEY: &str = "aarnn_inline_delivery";
+
+/// The value stored under [`INLINE_DELIVERY_METADATA_KEY`]. The mirror worker
+/// replays a ledger row for durability; without this record it stimulated
+/// the network a second time with every exchange the request path had
+/// already delivered.
+pub fn inline_delivery_metadata(
+    input: Option<&AarnnMirrorInvocationTrace>,
+    output: Option<&AarnnMirrorInvocationTrace>,
+) -> Value {
+    let delivered = |trace: Option<&AarnnMirrorInvocationTrace>| {
+        trace.is_some_and(|trace| mirror_delivery_error(trace).is_none())
+    };
+    serde_json::json!({
+        "input": delivered(input),
+        "output": delivered(output),
+    })
+}
+
+/// Whether the request path recorded delivering `direction` of this ledger
+/// row (see [`inline_delivery_metadata`]).
+pub fn inline_delivered(metadata: Option<&Value>, direction: AarnnMirrorDirection) -> bool {
+    let key = match direction {
+        AarnnMirrorDirection::Input => "input",
+        AarnnMirrorDirection::Output => "output",
+    };
+    metadata
+        .and_then(|metadata| metadata.get(INLINE_DELIVERY_METADATA_KEY))
+        .and_then(|delivery| delivery.get(key))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 impl AarnnMirrorClient {
     pub fn from_config(
         config: &GailConfig,
