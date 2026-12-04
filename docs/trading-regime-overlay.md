@@ -155,6 +155,18 @@ Buy-and-hold ended at **$223.48**. The rule made 18 switches in that period.
      live-mode order was held back as a paper intent because a global live
      gate was closed. A closed gate therefore costs one log line per coin
      every half hour, not one per tick.
+   - **Venue minimum.** Gail only knows `micro_trade_min_usd`; the venue's own
+     minimum (for example binance's 5 USDT minimum notional) is checked by
+     OctoBot (overlay patch 0050). OctoBot refuses an order below it with HTTP
+     422 and `reason: "below_exchange_minimum"`, before sending it or after
+     the venue refused it. Gail treats that as definite: nothing was created,
+     so it releases the intent lease and holds that coin's order of the same
+     kind back. The held order is planned again once it is at the venue
+     minimum (cost and quantity, when OctoBot reported them) and at least 5 %
+     larger than the refused one, or after the next regime switch. The exit
+     or re-entry record is not changed, so re-entry is still sized from the
+     pre-exit sleeve minus the current holding. Any other OctoBot failure
+     stays uncertain and keeps its lease.
    - **Advisory round.** Signal pruning skips coins the overlay is exiting.
 3. **Buys of `off` coins are blocked everywhere.**
    - `execute_if_warranted` refuses the buy. This covers primary evaluation,
@@ -392,7 +404,10 @@ quantitative settings keep their defaults when they are omitted.
   - `paper_intents_total`;
   - `pending_exit_usd`;
   - `pending_reentry_usd`;
-  - `pending_orders`.
+  - `pending_orders`;
+  - `venue_minimum_rejections_total`;
+  - `venue_minimum_held_orders` and `venue_minimum_held_usd`: orders held
+    back below the venue minimum, which the pending totals leave out.
 
   An `assets` list gives each asset's state (`on`, `off` or `unknown`) with:
   - whether it is held, and the value and exchange of the holding;
@@ -401,12 +416,16 @@ quantitative settings keep their defaults when they are omitted.
   - the data venue and any download error;
   - `last_switch_at`;
   - the exit record (pre-exit sleeve, exited and re-entered amounts);
+  - `venue_minimum` and `venue_minimum_held_usd` while an order is held back
+    below the venue minimum;
   - the next pending order.
 - **Logs** (category `regime_overlay`; also `tracing` at info):
   - `REGIME_OBSERVED <asset> unknown -> on|off` for a first observation;
   - `REGIME_SWITCH <asset> on -> off` (or the reverse) for every switch;
   - `REGIME_OVERLAY_EXIT` and `REGIME_OVERLAY_REENTRY` for each booked
     order, live or paper;
+  - `REGIME_OVERLAY_BELOW_VENUE_MINIMUM` (warning) when the venue minimum
+    refuses an overlay order, with the minimum and what lifts the hold;
   - `Regime overlay planned N staged order(s)`;
   - skipped trades, with the reason;
   - creation and retirement of exit records.
@@ -415,6 +434,8 @@ quantitative settings keep their defaults when they are omitted.
   - `gail_trading_regime_overlay_asset_state{asset}`, where 1 is on, 0 is off
     and −1 is unknown;
   - `gail_trading_regime_overlay_pending_usd{kind}`;
+  - `gail_trading_regime_overlay_venue_minimum_held_usd{kind}`;
+  - `gail_trading_regime_overlay_venue_minimum_rejections_total`;
   - `gail_trading_regime_overlay_switches_total`;
   - `gail_trading_regime_overlay_exit_orders_total`;
   - `gail_trading_regime_overlay_reentry_orders_total`;

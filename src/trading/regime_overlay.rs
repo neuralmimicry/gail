@@ -27,7 +27,7 @@ use tracing::info;
 
 use super::config::TradingConfig;
 use super::decision::{RegimeOverlayIntent, TradeDecision};
-use super::octobot::{MarketSnapshot, OctobotClient, OctobotPortfolio};
+use super::octobot::{MarketSnapshot, OctobotClient, OctobotPortfolio, VenueMinimumRejection};
 use super::quantitative::regime::{
     DAY_SECONDS, OverlayAction, OverlayActionKind, OverlayHolding, OverlayLimits, RegimeEvaluation,
     RegimeOverlayState, RegimeSignal, RegimeSwitch, evaluate_regime,
@@ -788,7 +788,9 @@ pub(super) async fn execute(
     let progressed = match &outcome {
         ExecutionOutcome::Placed { .. } => true,
         ExecutionOutcome::Paper { .. } => !live_mode,
-        ExecutionOutcome::NotExecuted | ExecutionOutcome::Uncertain => false,
+        ExecutionOutcome::NotExecuted
+        | ExecutionOutcome::Uncertain
+        | ExecutionOutcome::RejectedBelowVenueMinimum(_) => false,
     };
     {
         let mut current = state.0.lock().await;
@@ -799,6 +801,9 @@ pub(super) async fn execute(
             // Live mode, but a global live gate held the order back: nothing
             // moved, so only the paper intent is counted.
             current.regime_overlay.record_gated_paper_intent();
+        }
+        if let ExecutionOutcome::RejectedBelowVenueMinimum(rejection) = &outcome {
+            record_venue_minimum_rejection(&mut current, decision, intent, rejection);
         }
     }
     if !progressed {
@@ -859,6 +864,64 @@ pub(super) async fn execute(
     outcome
 }
 
+/// Hold back an overlay order the venue refused as below its minimal order
+/// size: the same order is not planned again until it reaches the minimum or
+/// the regime switches. Its intent lease is already released and nothing was
+/// created, so the exit or re-entry record is unchanged.
+fn record_venue_minimum_rejection(
+    current: &mut TradingState,
+    decision: &TradeDecision,
+    intent: &RegimeOverlayIntent,
+    rejection: &VenueMinimumRejection,
+) {
+    current.regime_overlay.record_venue_minimum_rejection(
+        &intent.asset,
+        intent.kind,
+        decision.amount_usd,
+        rejection.min_cost,
+        rejection.min_amount,
+        now_ts(),
+    );
+    info!(
+        asset = %intent.asset,
+        exchange = %decision.exchange,
+        kind = intent.kind.as_str(),
+        amount_usd = decision.amount_usd,
+        min_cost = ?rejection.min_cost,
+        min_amount = ?rejection.min_amount,
+        stage = intent.stage,
+        "trading: REGIME_OVERLAY_BELOW_VENUE_MINIMUM"
+    );
+    let minimum = match (rejection.min_cost, rejection.min_amount) {
+        (Some(cost), Some(amount)) => format!("${cost:.2} or {amount} units"),
+        (Some(cost), None) => format!("${cost:.2}"),
+        (None, Some(amount)) => format!("{amount} units"),
+        (None, None) => "unknown".to_string(),
+    };
+    current.log(
+        "warn",
+        "regime_overlay",
+        format!(
+            "REGIME_OVERLAY_BELOW_VENUE_MINIMUM {} {} {} ${:.2} (stage {}): below the venue minimum ({minimum}); held back until it reaches the minimum or the regime switches",
+            decision.exchange,
+            decision.symbol,
+            intent.kind.as_str(),
+            decision.amount_usd,
+            intent.stage
+        ),
+        json!({
+            "intent": intent,
+            "amount_usd": decision.amount_usd,
+            "min_cost": rejection.min_cost,
+            "min_amount": rejection.min_amount,
+            "order_cost": rejection.order_cost,
+            "order_quantity": rejection.order_quantity,
+            "checked_by": rejection.checked_by,
+            "detail": rejection.message,
+        }),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Status and metrics
 // ---------------------------------------------------------------------------
@@ -871,6 +934,9 @@ pub fn status_json(state: &TradingState, config: &TradingConfig) -> Value {
     let actions = state
         .regime_overlay
         .plan_actions(&holdings, overlay, &limits);
+    let venue_minimum_held = state
+        .regime_overlay
+        .venue_minimum_held_actions(&holdings, overlay, &limits);
     let held = holdings
         .iter()
         .map(|holding| (holding.asset.clone(), holding))
@@ -900,6 +966,11 @@ pub fn status_json(state: &TradingState, config: &TradingConfig) -> Value {
                 "evaluated_at": entry.evaluated_at,
                 "last_switch_at": entry.last_switch_at,
                 "exit_record": entry.exit,
+                "venue_minimum": entry.venue_minimum,
+                "venue_minimum_held_usd": venue_minimum_held
+                    .iter()
+                    .find(|action| &action.asset == asset)
+                    .map(|action| action.remaining_usd),
                 "pending": pending.map(|action| json!({
                     "kind": action.kind,
                     "next_order_usd": action.amount_usd,
@@ -941,6 +1012,12 @@ pub fn status_json(state: &TradingState, config: &TradingConfig) -> Value {
         "pending_exit_usd": pending_usd(OverlayActionKind::Exit),
         "pending_reentry_usd": pending_usd(OverlayActionKind::Reentry),
         "pending_orders": actions.len(),
+        "venue_minimum_rejections_total": state.regime_overlay.venue_minimum_rejections_total,
+        "venue_minimum_held_orders": venue_minimum_held.len(),
+        "venue_minimum_held_usd": venue_minimum_held
+            .iter()
+            .map(|action| action.remaining_usd)
+            .sum::<f64>(),
         "assets": assets,
     })
 }
@@ -996,6 +1073,19 @@ pub fn prometheus_metrics(state: &TradingState, config: &TradingConfig) -> Strin
             kind.as_str()
         ));
     }
+    let held = overlay_state.venue_minimum_held_actions(&holdings, overlay, &limits);
+    out.push_str("# HELP gail_trading_regime_overlay_venue_minimum_held_usd Value of overlay orders held back because the venue refused them as below its minimal order size.\n# TYPE gail_trading_regime_overlay_venue_minimum_held_usd gauge\n");
+    for kind in [OverlayActionKind::Exit, OverlayActionKind::Reentry] {
+        let value = held
+            .iter()
+            .filter(|action| action.kind == kind)
+            .map(|action| action.remaining_usd)
+            .sum::<f64>();
+        out.push_str(&format!(
+            "gail_trading_regime_overlay_venue_minimum_held_usd{{kind=\"{}\"}} {value}\n",
+            kind.as_str()
+        ));
+    }
     for (name, kind, help, value) in [
         (
             "gail_trading_regime_overlay_switches_total",
@@ -1020,6 +1110,12 @@ pub fn prometheus_metrics(state: &TradingState, config: &TradingConfig) -> Strin
             "counter",
             "Overlay orders recorded as paper intents.",
             overlay_state.paper_intents_total as f64,
+        ),
+        (
+            "gail_trading_regime_overlay_venue_minimum_rejections_total",
+            "counter",
+            "Overlay orders the venue refused as below its minimal order size.",
+            overlay_state.venue_minimum_rejections_total as f64,
         ),
         (
             "gail_trading_regime_overlay_last_refresh_timestamp_seconds",
@@ -1082,6 +1178,27 @@ mod tests {
     /// binance. The ticker prices every pair at 50,000; only BTC/USDT has an
     /// activated market, so only a BTC order can be placed live.
     async fn mount_octobot_book(server: &MockServer, expected_orders: u64, assets: &[&str]) {
+        mount_octobot_book_replying(
+            server,
+            expected_orders,
+            assets,
+            (0.002, 100.0),
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id":"fixture-order","symbol":"BTC/USDT","side":"sell","price":50000,"status":"submitted"
+            })),
+        )
+        .await;
+    }
+
+    /// [`mount_octobot_book`] holding `(quantity, value_usd)` of each asset,
+    /// whose order endpoint answers `order_reply`.
+    async fn mount_octobot_book_replying(
+        server: &MockServer,
+        expected_orders: u64,
+        assets: &[&str],
+        (quantity, value_usd): (f64, f64),
+        order_reply: ResponseTemplate,
+    ) {
         Mock::given(method("POST"))
             .and(path("/api/refresh_portfolio"))
             .respond_with(ResponseTemplate::new(200).set_body_json("Portfolio(s) refreshed"))
@@ -1091,8 +1208,8 @@ mod tests {
         for asset in assets {
             portfolio.insert(
                 asset.to_string(),
-                json!({"free":0.002,"total":0.002,"value_usd":100,
-                    "exchanges":{"binance":{"free":0.002,"total":0.002,"value_usd":100}}}),
+                json!({"free":quantity,"total":quantity,"value_usd":value_usd,
+                    "exchanges":{"binance":{"free":quantity,"total":quantity,"value_usd":value_usd}}}),
             );
         }
         portfolio.insert(
@@ -1102,7 +1219,7 @@ mod tests {
         );
         portfolio.insert(
             "total_value_usd".into(),
-            json!(1000.0 + 100.0 * assets.len() as f64),
+            json!(1000.0 + value_usd * assets.len() as f64),
         );
         Mock::given(method("GET"))
             .and(path("/api/portfolio"))
@@ -1150,9 +1267,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/api/orders"))
             .and(query_param("action", "create_order"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "id":"fixture-order","symbol":"BTC/USDT","side":"sell","price":50000,"status":"submitted"
-            })))
+            .respond_with(order_reply)
             .expect(expected_orders)
             .mount(server)
             .await;
@@ -1805,6 +1920,243 @@ mod tests {
         );
         assert_eq!(current.regime_overlay.reentry_orders_total, 1);
         drop(current);
+        server.verify().await;
+    }
+
+    /// Gail's view of a binance BTC holding worth `value_usd` at 50,000.
+    fn btc_worth(value_usd: f64) -> OctobotPortfolio {
+        let balance = CurrencyBalance {
+            free: value_usd / 50_000.0,
+            locked: 0.0,
+            total: value_usd / 50_000.0,
+            value_usd: Some(value_usd),
+        };
+        let balances = HashMap::from([("BTC".to_string(), balance)]);
+        OctobotPortfolio {
+            currencies: balances.clone(),
+            total_value_usd: Some(value_usd),
+            exchange_currencies: HashMap::from([("binance".to_string(), balances)]),
+        }
+    }
+
+    fn metric_value(metrics: &str, series: &str) -> f64 {
+        metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("no {series} in {metrics}"))
+    }
+
+    #[tokio::test]
+    async fn a_live_exit_below_the_venue_minimum_releases_its_lease_and_waits_for_the_minimum() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = overlay_config(&server, &storage, RegimeOverlayMode::Live);
+        // OctoBot (overlay patch 0050) refuses $2.50 of BTC against a $5
+        // minimum notional with HTTP 422. Exactly one order request is made:
+        // no fallback endpoint is tried after the refusal.
+        mount_octobot_book_replying(
+            &server,
+            1,
+            &["BTC"],
+            (0.00005, 2.5),
+            ResponseTemplate::new(422).set_body_json(json!({
+                "error": "Order of 0.00005 BTC/USDT (cost 2.5) is below the minimal order size of binance",
+                "reason": "below_exchange_minimum",
+                "checked_by": "octobot",
+                "exchange": "binance",
+                "symbol": "BTC/USDT",
+                "side": "sell",
+                "order_quantity": 0.00005,
+                "order_cost": 2.5,
+                "min_amount": 0.00001,
+                "min_cost": 5.0,
+            })),
+        )
+        .await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        qualify_paper(&state, &config).await;
+        set_signal(&state, "BTC", RegimeSignal::Off).await;
+        {
+            let mut current = state.0.lock().await;
+            current.current_portfolio = Some(btc_worth(2.5));
+            let limits = overlay_limits(&current, &config);
+            current.regime_overlay.sync_exit_records(
+                &overlay_holdings(&btc_worth(2.5)),
+                &config.quantitative.regime_overlay,
+                &limits,
+                now_ts(),
+            );
+        }
+        assert!(actions_pending(&config, &state).await);
+
+        let mut exit = overlay_order(OverlayActionKind::Exit, RegimeOverlayMode::Live);
+        exit.amount_usd = 2.5;
+        let outcome = execute(&client, &exit, &state, &config, None).await;
+        let ExecutionOutcome::RejectedBelowVenueMinimum(rejection) = &outcome else {
+            panic!("expected a venue-minimum rejection, got {outcome:?}");
+        };
+        assert_eq!(rejection.min_cost, Some(5.0));
+        assert_eq!(rejection.min_amount, Some(0.00001));
+        assert_eq!(rejection.checked_by.as_deref(), Some("octobot"));
+        {
+            let current = state.0.lock().await;
+            // Nothing was created: the lease is released and nothing is booked.
+            assert!(current.in_flight_order_intents.is_empty());
+            assert_eq!(current.trade_count, 0);
+            assert_eq!(current.regime_overlay.exit_orders_total, 0);
+            assert_eq!(current.regime_overlay.venue_minimum_rejections_total, 1);
+            let entry = &current.regime_overlay.assets["BTC"];
+            assert_eq!(entry.exit.as_ref().unwrap().exited_usd, 0.0);
+            let block = entry.venue_minimum.as_ref().unwrap();
+            assert_eq!(block.kind, OverlayActionKind::Exit);
+            assert_eq!(block.rejected_usd, 2.5);
+            assert_eq!(block.min_cost_usd, Some(5.0));
+            assert!(current.activity_log.iter().any(|entry| {
+                entry.level == "warn"
+                    && entry.message.starts_with(
+                        "REGIME_OVERLAY_BELOW_VENUE_MINIMUM binance BTC/USDT exit $2.50",
+                    )
+            }));
+            assert!(
+                current
+                    .activity_log
+                    .iter()
+                    .any(|entry| entry.message.contains("intent lease released"))
+            );
+
+            // No pending order: the dust is reported as held back instead.
+            let status = status_json(&current, &config);
+            assert_eq!(status["pending_orders"], 0);
+            assert_eq!(status["pending_exit_usd"], 0.0);
+            assert_eq!(status["venue_minimum_held_orders"], 1);
+            assert!((status["venue_minimum_held_usd"].as_f64().unwrap() - 2.5).abs() < 1e-9);
+            assert_eq!(status["venue_minimum_rejections_total"], 1);
+            let metrics = prometheus_metrics(&current, &config);
+            assert_eq!(
+                metric_value(
+                    &metrics,
+                    "gail_trading_regime_overlay_venue_minimum_rejections_total"
+                ),
+                1.0
+            );
+            assert!(
+                (metric_value(
+                    &metrics,
+                    "gail_trading_regime_overlay_venue_minimum_held_usd{kind=\"exit\"}"
+                ) - 2.5)
+                    .abs()
+                    < 1e-9
+            );
+            assert_eq!(
+                metric_value(
+                    &metrics,
+                    "gail_trading_regime_overlay_pending_usd{kind=\"exit\"}"
+                ),
+                0.0
+            );
+            // Held back by the venue minimum, not only by the retry delay.
+            assert!(
+                current
+                    .regime_overlay
+                    .plan_actions(
+                        &current_holdings(&current),
+                        &config.quantitative.regime_overlay,
+                        &overlay_limits(&current, &config)
+                    )
+                    .is_empty()
+            );
+        }
+        assert!(!actions_pending(&config, &state).await);
+
+        // Planned again once the position reaches the minimum.
+        let mut current = state.0.lock().await;
+        current.current_portfolio = Some(btc_worth(6.0));
+        let actions = current.regime_overlay.plan_actions(
+            &current_holdings(&current),
+            &config.quantitative.regime_overlay,
+            &overlay_limits(&current, &config),
+        );
+        assert_eq!(actions.len(), 1);
+        assert!((actions[0].amount_usd - 6.0).abs() < 1e-9);
+        drop(current);
+        assert_eq!(order_posts(&server).await, 1);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_live_exit_accepted_but_unconfirmed_is_booked_once_and_never_resent() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = overlay_config(&server, &storage, RegimeOverlayMode::Live);
+        // OctoBot (overlay patch 0052): the venue accepted the order but its
+        // follow-up fetch failed, so the reply carries the venue's order id,
+        // no fill price and status accepted_unconfirmed, with HTTP 202.
+        mount_octobot_book_replying(
+            &server,
+            1,
+            &["BTC"],
+            (0.002, 100.0),
+            ResponseTemplate::new(202).set_body_json(json!({
+                "id": "1385293520781557760",
+                "order_id": "1385293520781557760",
+                "exchange_order_id": "1385293520781557760",
+                "octobot_order_id": null,
+                "symbol": "BTC/USDT",
+                "side": "sell",
+                "exchange": "binance",
+                "type": "SELL MARKET",
+                "amount": 0.0005,
+                "price": null,
+                "status": "accepted_unconfirmed",
+                "confirmed": false,
+                "detail": "binance accepted BTC/USDT order 1385293520781557760 but it could not be fetched: NetworkError 403 Forbidden",
+            })),
+        )
+        .await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        qualify_paper(&state, &config).await;
+        start_exits(&state, &config, &["BTC"]).await;
+
+        let exit = overlay_order(OverlayActionKind::Exit, RegimeOverlayMode::Live);
+        let outcome = execute(&client, &exit, &state, &config, None).await;
+        assert!(
+            matches!(
+                &outcome,
+                ExecutionOutcome::Placed { order_id, price, amount_usd }
+                    if order_id == "1385293520781557760"
+                        && *price == Some(50_000.0)
+                        && *amount_usd == 25.0
+            ),
+            "{outcome:?}"
+        );
+        {
+            let current = state.0.lock().await;
+            assert!(current.in_flight_order_intents.is_empty());
+            // Booked as an overlay exit, which the live-trial watchdog counts.
+            assert_eq!(current.trade_count, 1);
+            let trade = current.trade_history.back().unwrap();
+            assert_eq!(trade.regime_overlay, Some(OverlayActionKind::Exit));
+            assert_eq!(trade.order_id.as_deref(), Some("1385293520781557760"));
+            assert_eq!(current.regime_overlay.exit_orders_total, 1);
+            let record = current.regime_overlay.assets["BTC"].exit.as_ref().unwrap();
+            assert_eq!(record.exited_usd, 25.0);
+            assert_eq!(record.exit_orders, 1);
+            assert!(current.activity_log.iter().any(|entry| {
+                entry.message.starts_with("sell order placed")
+                    && entry.context["status"] == "accepted_unconfirmed"
+            }));
+        }
+
+        // The same exit again is a duplicate of a filled intent: never resent.
+        let outcome = execute(&client, &exit, &state, &config, None).await;
+        assert!(
+            matches!(outcome, ExecutionOutcome::NotExecuted),
+            "{outcome:?}"
+        );
+        assert_eq!(order_posts(&server).await, 1);
         server.verify().await;
     }
 

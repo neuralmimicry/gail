@@ -3647,7 +3647,7 @@ mod tests {
     // =======================================================================
 
     use crate::trading::backtest::{ApproachAssessment, BacktestEngine, BacktestSummary};
-    use crate::trading::octobot::{BacktestStartRequest, OctobotClient};
+    use crate::trading::octobot::{BacktestStartRequest, OctobotClient, OrderPlacementError};
     use std::time::Duration;
     use tempfile::tempdir;
     use wiremock::matchers::{body_string_contains, method, path, path_regex, query_param};
@@ -4732,6 +4732,178 @@ mod tests {
             .await
             .expect_err("non-positive quantity rejection should fail immediately");
         assert!(err.contains("quantity became non-positive after market adaptation"));
+        server.verify().await;
+    }
+
+    /// The pre-submit baseline reads an order makes until an endpoint has
+    /// acknowledged one directly, `orders` times.
+    async fn mount_order_baseline(server: &MockServer, orders: u64) {
+        for route in ["/api/orders", "/api/trades"] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+                .expect(orders)
+                .mount(server)
+                .await;
+        }
+    }
+
+    /// No fallback endpoint may be tried after the create_order reply.
+    async fn forbid_fallback_order_endpoints(server: &MockServer) {
+        for (matcher_path, body) in [
+            ("/api/orders", "\"action\":\"create_order\""),
+            ("/api/orders", "\"order_type\":\"market\""),
+            ("/api/user_command", "create_order"),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(matcher_path))
+                .and(body_string_contains(body))
+                .respond_with(ResponseTemplate::new(404).set_body_string("unsupported"))
+                .expect(0)
+                .with_priority(10)
+                .mount(server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/api/orders"))
+            .and(query_param("action", "create_orders"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("unsupported"))
+            .expect(0)
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    /// OctoBot's refusal of BNB dust below binance's $5 minimum notional
+    /// (overlay patch 0050, 4 Dec 2026).
+    fn below_exchange_minimum_body() -> serde_json::Value {
+        json!({
+            "error": "Order of 0.005 BNB/USDT (cost 2.548) is below the minimal order size of binance",
+            "reason": "below_exchange_minimum",
+            "checked_by": "octobot",
+            "exchange": "binance",
+            "symbol": "BNB/USDT",
+            "side": "sell",
+            "order_quantity": 0.005,
+            "order_cost": 2.548,
+            "min_amount": 0.001,
+            "min_cost": 5.0
+        })
+    }
+
+    #[tokio::test]
+    async fn octobot_client_reports_a_venue_minimum_refusal_without_fallbacks() {
+        let server = MockServer::start().await;
+        mount_order_baseline(&server, 2).await;
+        Mock::given(method("POST"))
+            .and(path("/api/orders"))
+            .and(query_param("action", "create_order"))
+            .respond_with(ResponseTemplate::new(422).set_body_json(below_exchange_minimum_body()))
+            .expect(2)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        forbid_fallback_order_endpoints(&server).await;
+
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let err = client
+            .place_order("binance", "BNB/USDT", "sell", 2.55)
+            .await
+            .expect_err("an order below the venue minimum is refused");
+        let OrderPlacementError::BelowVenueMinimum(rejection) = &err else {
+            panic!("expected a definite venue-minimum refusal, got {err:?}");
+        };
+        assert_eq!(rejection.min_cost, Some(5.0));
+        assert_eq!(rejection.min_amount, Some(0.001));
+        assert_eq!(rejection.order_quantity, Some(0.005));
+        assert_eq!(rejection.order_cost, Some(2.548));
+        assert_eq!(rejection.checked_by.as_deref(), Some("octobot"));
+        assert!(
+            rejection
+                .message
+                .contains("below the venue minimum order size")
+        );
+        assert!(
+            rejection
+                .message
+                .contains("is below the minimal order size of binance")
+        );
+
+        // The string API reports the same refusal, again with no fallback.
+        let message = client
+            .place_sell_order("binance", "BNB/USDT", 2.55)
+            .await
+            .expect_err("the string API reports the same refusal");
+        assert!(message.contains("below the venue minimum order size"));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn octobot_client_never_reads_a_server_error_as_a_venue_minimum_refusal() {
+        let server = MockServer::start().await;
+        mount_order_baseline(&server, 1).await;
+        // Only a 4xx proves that nothing was created, whatever the body says.
+        Mock::given(method("POST"))
+            .and(path("/api/orders"))
+            .and(query_param("action", "create_order"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(below_exchange_minimum_body()))
+            .expect(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        forbid_fallback_order_endpoints(&server).await;
+
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let err = client
+            .place_order("binance", "BNB/USDT", "sell", 2.55)
+            .await
+            .expect_err("a server error is not an acknowledgement");
+        assert!(
+            matches!(&err, OrderPlacementError::Failed(message) if message.contains("uncertain server error")),
+            "{err:?}"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn octobot_client_accepts_an_order_the_exchange_accepted_but_octobot_could_not_confirm() {
+        let server = MockServer::start().await;
+        mount_order_baseline(&server, 1).await;
+        // OctoBot (overlay patch 0052) after bitget accepted the order and the
+        // follow-up fetch got HTTP 403.
+        Mock::given(method("POST"))
+            .and(path("/api/orders"))
+            .and(query_param("action", "create_order"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(json!({
+                "id": "1385293520781557760",
+                "order_id": "1385293520781557760",
+                "exchange_order_id": "1385293520781557760",
+                "octobot_order_id": null,
+                "symbol": "SOL/USDT",
+                "side": "sell",
+                "exchange": "bitget",
+                "type": "SELL MARKET",
+                "amount": 0.2,
+                "price": null,
+                "status": "accepted_unconfirmed",
+                "confirmed": false,
+                "detail": "bitget accepted SOL/USDT order 1385293520781557760 but it could not be fetched: NetworkError 403 Forbidden"
+            })))
+            .expect(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        forbid_fallback_order_endpoints(&server).await;
+
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let order = client
+            .place_order("bitget", "SOL/USDT", "sell", 28.0)
+            .await
+            .expect("an order the exchange accepted is acknowledged");
+        assert_eq!(order.order_id, "1385293520781557760");
+        assert_eq!(order.status, "accepted_unconfirmed");
+        assert_eq!(order.side, "sell");
+        assert_eq!(order.price, None, "no fill price is known");
         server.verify().await;
     }
 

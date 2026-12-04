@@ -67,7 +67,7 @@ use economics::adverse_reprice_drift_bps;
 use fuzzy::{FuzzyEngine, FuzzyInputs};
 use octobot::{
     MarketSnapshot, OCTOBOT_MARKET_SNAPSHOT_HARD_LIMIT, OctobotClient, OctobotExchange,
-    OctobotLogEntry, OctobotPortfolio, OctobotTrade,
+    OctobotLogEntry, OctobotPortfolio, OctobotTrade, OrderPlacementError, VenueMinimumRejection,
 };
 use outcomes::TradeMarkout;
 use qualification::PaperQualificationPolicy;
@@ -4330,6 +4330,9 @@ pub(crate) enum ExecutionOutcome {
     /// The order failed or its acknowledgement was lost; the intent lease is
     /// retained until expiry.
     Uncertain,
+    /// OctoBot proved that the venue did not create the order because it is
+    /// below the venue's minimal order size; the intent lease was released.
+    RejectedBelowVenueMinimum(VenueMinimumRejection),
 }
 
 /// Paper-qualification state after one paper intent was observed.
@@ -5208,15 +5211,14 @@ async fn execute_if_warranted(
         return ExecutionOutcome::NotExecuted;
     }
 
-    let result = if side == "buy" {
-        octobot
-            .place_buy_order(&execution_exchange, &decision.symbol, execution_amount_usd)
-            .await
-    } else {
-        octobot
-            .place_sell_order(&execution_exchange, &decision.symbol, execution_amount_usd)
-            .await
-    };
+    let result = octobot
+        .place_order(
+            &execution_exchange,
+            &decision.symbol,
+            side,
+            execution_amount_usd,
+        )
+        .await;
 
     match result {
         Ok(order) => {
@@ -5314,7 +5316,45 @@ async fn execute_if_warranted(
                 order_id: order.order_id.clone(),
             }
         }
-        Err(err) => {
+        Err(OrderPlacementError::BelowVenueMinimum(rejection)) => {
+            // OctoBot proved that the venue did not create this order and
+            // would refuse it again, so no order is pending: release the
+            // lease. Retrying the same order is pointless; the regime overlay
+            // holds it back until the position reaches the venue minimum.
+            release_and_persist_execution_intent(state, &intent_key, config).await;
+            warn!(
+                side,
+                exchange = %execution_exchange,
+                symbol = %decision.symbol,
+                amount_usd = execution_amount_usd,
+                min_cost = ?rejection.min_cost,
+                min_amount = ?rejection.min_amount,
+                checked_by = ?rejection.checked_by,
+                "trading: order rejected below the venue minimum order size; nothing was created, intent lease released"
+            );
+            state
+                .log(
+                    "warn",
+                    "execute",
+                    format!(
+                        "{side} order rejected below the venue minimum order size: {}/{} ${:.2}; nothing was created, intent lease released",
+                        execution_exchange, decision.symbol, execution_amount_usd
+                    ),
+                    json!({
+                        "intent_key": intent_key,
+                        "min_cost": rejection.min_cost,
+                        "min_amount": rejection.min_amount,
+                        "order_cost": rejection.order_cost,
+                        "order_quantity": rejection.order_quantity,
+                        "checked_by": rejection.checked_by,
+                        "detail": rejection.message,
+                        "regime_overlay": overlay_intent,
+                    }),
+                )
+                .await;
+            ExecutionOutcome::RejectedBelowVenueMinimum(rejection)
+        }
+        Err(OrderPlacementError::Failed(err)) => {
             // A transport failure after request submission is ambiguous: the
             // exchange may have accepted the order even though Gail never saw
             // the acknowledgement. Retain the durable lease until expiry so

@@ -54,6 +54,13 @@ const WEEKLY_ANCHOR_WEEKDAY: i64 = 0;
 /// per asset every half hour, not one per evaluation tick.
 pub const NO_PROGRESS_RETRY_SECONDS: f64 = 1_800.0;
 
+/// After the venue refused an overlay order as below its minimal order size,
+/// the same kind of order for that asset is planned again only once it is at
+/// least this much (5 %) larger than the refused one, as well as at the venue
+/// minimum. This stops one order that market adaptation rounds just below the
+/// minimum from being refused again every retry.
+pub const VENUE_MINIMUM_REGROWTH_FRACTION: f64 = 0.05;
+
 /// Default per-order cap for overlay exits. The largest holding on 1 Dec 2026
 /// was about $57, so one or two orders leave any current position.
 pub const DEFAULT_EXIT_ORDER_MAX_USD: f64 = 60.0;
@@ -548,6 +555,38 @@ pub struct RegimeExitRecord {
     pub last_attempt_progressed: bool,
 }
 
+/// The venue refused this asset's last overlay order of `kind` as below its
+/// minimal order size. That order is not planned again until it reaches the
+/// minimum ([`Self::allows`]) or the regime switches.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VenueMinimumBlock {
+    pub kind: OverlayActionKind,
+    #[serde(default)]
+    pub rejected_at: f64,
+    /// Planned amount of the refused order.
+    #[serde(default)]
+    pub rejected_usd: f64,
+    /// Venue minimum cost (quote currency, USDT) and quantity, when known.
+    #[serde(default)]
+    pub min_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub min_amount: Option<f64>,
+}
+
+impl VenueMinimumBlock {
+    /// Whether an order of `amount_usd` for `quantity` units may be tried:
+    /// it is at the known venue minimums and has grown by
+    /// [`VENUE_MINIMUM_REGROWTH_FRACTION`] since the refusal.
+    pub fn allows(&self, amount_usd: f64, quantity: f64) -> bool {
+        amount_usd.is_finite()
+            && amount_usd >= self.rejected_usd * (1.0 + VENUE_MINIMUM_REGROWTH_FRACTION)
+            && self.min_cost_usd.is_none_or(|min| amount_usd >= min)
+            && self
+                .min_amount
+                .is_none_or(|min| quantity.is_finite() && quantity >= min)
+    }
+}
+
 /// Overlay view of one asset.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -564,11 +603,28 @@ pub struct RegimeAssetState {
     pub last_switch_at: Option<f64>,
     pub data_error: Option<String>,
     pub exit: Option<RegimeExitRecord>,
+    /// Set when the venue refused the asset's last overlay order as below its
+    /// minimal order size; cleared by a regime switch or an order going through.
+    pub venue_minimum: Option<VenueMinimumBlock>,
 }
 
 impl RegimeAssetState {
     pub fn signal(&self) -> RegimeSignal {
         self.evaluation.signal
+    }
+
+    /// Whether the venue minimum holds back an order of `kind` for
+    /// `amount_usd` at `price`.
+    pub fn held_below_venue_minimum(
+        &self,
+        kind: OverlayActionKind,
+        amount_usd: f64,
+        price: f64,
+    ) -> bool {
+        self.venue_minimum
+            .as_ref()
+            .filter(|block| block.kind == kind)
+            .is_some_and(|block| !block.allows(amount_usd, amount_usd / price))
     }
 }
 
@@ -685,6 +741,8 @@ pub struct RegimeOverlayState {
     pub exit_orders_total: u64,
     pub reentry_orders_total: u64,
     pub paper_intents_total: u64,
+    /// Overlay orders the venue refused as below its minimal order size.
+    pub venue_minimum_rejections_total: u64,
 }
 
 fn asset_key(asset: &str) -> String {
@@ -727,6 +785,9 @@ impl RegimeOverlayState {
         if previous == signal {
             return None;
         }
+        // A switch plans the other kind of order: a venue-minimum refusal of
+        // the previous kind no longer applies.
+        entry.venue_minimum = None;
         // The first known signal for an asset is an observation, not a switch.
         if previous != RegimeSignal::Unknown {
             entry.last_switch_at = Some(now);
@@ -859,12 +920,36 @@ impl RegimeOverlayState {
     }
 
     /// Staged overlay orders for the current holdings. Pure: it reads state
-    /// and never changes it. An `unknown` asset gets no action.
+    /// and never changes it. An `unknown` asset gets no action, and an order
+    /// the venue minimum holds back is left out.
     pub fn plan_actions(
         &self,
         holdings: &[OverlayHolding],
         config: &RegimeOverlayConfig,
         limits: &OverlayLimits,
+    ) -> Vec<OverlayAction> {
+        self.plan(holdings, config, limits, false)
+    }
+
+    /// The orders [`Self::plan_actions`] leaves out because the venue refused
+    /// them as below its minimal order size and they have not reached it.
+    pub fn venue_minimum_held_actions(
+        &self,
+        holdings: &[OverlayHolding],
+        config: &RegimeOverlayConfig,
+        limits: &OverlayLimits,
+    ) -> Vec<OverlayAction> {
+        self.plan(holdings, config, limits, true)
+    }
+
+    /// Staged orders the venue minimum holds back when `held` is true, the
+    /// others when it is false.
+    fn plan(
+        &self,
+        holdings: &[OverlayHolding],
+        config: &RegimeOverlayConfig,
+        limits: &OverlayLimits,
+        held: bool,
     ) -> Vec<OverlayAction> {
         if !config.enabled {
             return Vec::new();
@@ -891,6 +976,14 @@ impl RegimeOverlayState {
                     else {
                         continue;
                     };
+                    if entry.held_below_venue_minimum(
+                        OverlayActionKind::Exit,
+                        amount,
+                        holding.price,
+                    ) != held
+                    {
+                        continue;
+                    }
                     let stage = entry
                         .exit
                         .as_ref()
@@ -941,6 +1034,11 @@ impl RegimeOverlayState {
                     ) else {
                         continue;
                     };
+                    if entry.held_below_venue_minimum(OverlayActionKind::Reentry, amount, price)
+                        != held
+                    {
+                        continue;
+                    }
                     let stage = record.reentry_orders + 1;
                     let exchange = holding
                         .map(|holding| preferred_exchange(holding, entry))
@@ -1014,6 +1112,35 @@ impl RegimeOverlayState {
         }
     }
 
+    /// Note that the venue refused an overlay order of `kind` for
+    /// `amount_usd` at `price` as below its minimal order size. That order is
+    /// held back until it reaches the minimum or the regime switches.
+    pub fn record_venue_minimum_rejection(
+        &mut self,
+        asset: &str,
+        kind: OverlayActionKind,
+        amount_usd: f64,
+        min_cost_usd: Option<f64>,
+        min_amount: Option<f64>,
+        now: f64,
+    ) {
+        self.venue_minimum_rejections_total = self.venue_minimum_rejections_total.saturating_add(1);
+        let Some(entry) = self.assets.get_mut(&asset_key(asset)) else {
+            return;
+        };
+        entry.venue_minimum = Some(VenueMinimumBlock {
+            kind,
+            rejected_at: now,
+            rejected_usd: if amount_usd.is_finite() {
+                amount_usd.max(0.0)
+            } else {
+                0.0
+            },
+            min_cost_usd: min_cost_usd.filter(|value| value.is_finite() && *value > 0.0),
+            min_amount: min_amount.filter(|value| value.is_finite() && *value > 0.0),
+        });
+    }
+
     /// Count a live-mode overlay order that the global live gates held back
     /// as a paper intent. It does not move any quantity.
     pub fn record_gated_paper_intent(&mut self) {
@@ -1047,6 +1174,14 @@ impl RegimeOverlayState {
             OverlayActionKind::Reentry => {
                 self.reentry_orders_total = self.reentry_orders_total.saturating_add(1)
             }
+        }
+        if let Some(entry) = self.assets.get_mut(&asset_key(asset))
+            && entry
+                .venue_minimum
+                .as_ref()
+                .is_some_and(|block| block.kind == kind)
+        {
+            entry.venue_minimum = None;
         }
         let Some(record) = self
             .assets
@@ -1737,5 +1872,214 @@ mod tests {
             state.assets.keys().cloned().collect::<Vec<_>>(),
             vec!["BTC", "SOL"]
         );
+    }
+
+    /// SOL worth `value_usd` at 71.25.
+    fn sol_worth(value_usd: f64) -> OverlayHolding {
+        sol(value_usd / 71.25, 71.25)
+    }
+
+    #[test]
+    fn a_venue_minimum_refusal_holds_the_dust_exit_until_it_reaches_the_minimum() {
+        let config = enabled(RegimeOverlayMode::Live);
+        let mut state = RegimeOverlayState::default();
+        state.apply_evaluation("SOL", Some("bitget".into()), off_evaluation(), None, T0);
+        let dust = [sol_worth(2.5)];
+        state.sync_exit_records(&dust, &config, &limits(), T0);
+        let actions = state.plan_actions(&dust, &config, &limits());
+        assert_eq!(actions.len(), 1);
+        assert!((actions[0].amount_usd - 2.5).abs() < 1e-9);
+
+        // The venue refuses $2.50 against its $5 minimum: nothing was sold.
+        state.record_attempt("SOL", false, T0 + 10.0);
+        state.record_venue_minimum_rejection(
+            "SOL",
+            OverlayActionKind::Exit,
+            2.5,
+            Some(5.0),
+            Some(0.01),
+            T0 + 10.0,
+        );
+        assert_eq!(state.venue_minimum_rejections_total, 1);
+        let block = state.assets["SOL"].venue_minimum.clone().unwrap();
+        assert_eq!(block.kind, OverlayActionKind::Exit);
+        assert_eq!(block.rejected_usd, 2.5);
+        assert_eq!(block.min_cost_usd, Some(5.0));
+
+        // Held back however long Gail waits, while it stays below the minimum,
+        // and reported apart from the pending orders.
+        assert!(state.plan_actions(&dust, &config, &limits()).is_empty());
+        assert!(
+            state
+                .plan_actions_at(
+                    &dust,
+                    &config,
+                    &limits(),
+                    T0 + 10.0 * NO_PROGRESS_RETRY_SECONDS
+                )
+                .is_empty()
+        );
+        let held = state.venue_minimum_held_actions(&dust, &config, &limits());
+        assert_eq!(held.len(), 1);
+        assert!((held[0].remaining_usd - 2.5).abs() < 1e-9);
+        assert!(
+            state
+                .plan_actions(&[sol_worth(4.9)], &config, &limits())
+                .is_empty()
+        );
+
+        // Once the position reaches the minimum it is tried again, after the
+        // usual no-progress delay.
+        let grown = [sol_worth(6.0)];
+        let actions = state.plan_actions(&grown, &config, &limits());
+        assert_eq!(actions.len(), 1);
+        assert!((actions[0].amount_usd - 6.0).abs() < 1e-9);
+        assert!(
+            state
+                .venue_minimum_held_actions(&grown, &config, &limits())
+                .is_empty()
+        );
+        assert!(
+            state
+                .plan_actions_at(&grown, &config, &limits(), T0 + 60.0)
+                .is_empty()
+        );
+        assert_eq!(
+            state
+                .plan_actions_at(
+                    &grown,
+                    &config,
+                    &limits(),
+                    T0 + 10.0 + NO_PROGRESS_RETRY_SECONDS
+                )
+                .len(),
+            1
+        );
+        // The exit record is untouched.
+        let record = state.assets["SOL"].exit.as_ref().unwrap();
+        assert_eq!(record.exited_usd, 0.0);
+        assert_eq!(record.exit_orders, 0);
+        assert_eq!(state.exit_orders_total, 0);
+    }
+
+    #[test]
+    fn a_venue_minimum_refusal_needs_regrowth_as_well_as_the_known_minimum() {
+        // Market adaptation rounded a $5.05 order below the $5 minimum: the
+        // same size must not be refused again at every retry.
+        let rounded = VenueMinimumBlock {
+            kind: OverlayActionKind::Exit,
+            rejected_at: T0,
+            rejected_usd: 5.05,
+            min_cost_usd: Some(5.0),
+            min_amount: None,
+        };
+        assert!(!rounded.allows(5.05, 1.0));
+        assert!(!rounded.allows(5.3, 1.0));
+        assert!(rounded.allows(5.31, 1.0));
+        // Without known limits only regrowth counts.
+        let unknown = VenueMinimumBlock {
+            rejected_usd: 2.5,
+            min_cost_usd: None,
+            ..rounded.clone()
+        };
+        assert!(!unknown.allows(2.6, 1.0));
+        assert!(unknown.allows(2.63, 1.0));
+        // A known minimal quantity must be met too.
+        let quantity = VenueMinimumBlock {
+            rejected_usd: 2.5,
+            min_cost_usd: Some(5.0),
+            min_amount: Some(0.1),
+            ..rounded
+        };
+        assert!(!quantity.allows(6.0, 0.05));
+        assert!(quantity.allows(6.0, 0.1));
+        assert!(!quantity.allows(f64::NAN, 0.1));
+    }
+
+    #[test]
+    fn a_regime_switch_clears_the_venue_minimum_and_reentry_restores_the_sleeve() {
+        let config = enabled(RegimeOverlayMode::Live);
+        let mut state = RegimeOverlayState::default();
+        state.apply_evaluation("SOL", Some("bitget".into()), off_evaluation(), None, T0);
+        // $57 recorded, $50 sold in two orders, $2.50 of dust refused.
+        state.sync_exit_records(&[sol(0.8, 71.25)], &config, &limits(), T0);
+        state.record_execution("SOL", OverlayActionKind::Exit, 25.0, 71.25, false, T0);
+        state.record_execution("SOL", OverlayActionKind::Exit, 25.0, 71.25, false, T0);
+        let dust_quantity = 2.5 / 71.25;
+        state.record_venue_minimum_rejection(
+            "SOL",
+            OverlayActionKind::Exit,
+            2.5,
+            Some(5.0),
+            None,
+            T0 + 1.0,
+        );
+        assert!(
+            state
+                .plan_actions(&[sol(dust_quantity, 71.25)], &config, &limits())
+                .is_empty()
+        );
+
+        // Back on: the switch clears the refusal and re-entry restores the
+        // recorded sleeve minus what is still held.
+        state.apply_evaluation("SOL", None, on_evaluation(), None, T0 + DAY_SECONDS);
+        assert!(state.assets["SOL"].venue_minimum.is_none());
+        let holding = [sol(dust_quantity, 80.0)];
+        let actions = state.plan_actions(&holding, &config, &limits());
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].kind, OverlayActionKind::Reentry);
+        assert_eq!(actions[0].amount_usd, 25.0);
+        assert!((actions[0].remaining_usd - (57.0 - dust_quantity * 80.0)).abs() < 1e-9);
+
+        // A re-entry refusal holds only re-entries; the next switch clears it.
+        state.record_venue_minimum_rejection(
+            "SOL",
+            OverlayActionKind::Reentry,
+            25.0,
+            Some(30.0),
+            None,
+            T0 + DAY_SECONDS,
+        );
+        assert!(state.plan_actions(&holding, &config, &limits()).is_empty());
+        state.apply_evaluation("SOL", None, off_evaluation(), None, T0 + 2.0 * DAY_SECONDS);
+        assert!(state.assets["SOL"].venue_minimum.is_none());
+        assert_eq!(state.venue_minimum_rejections_total, 2);
+    }
+
+    #[test]
+    fn an_order_that_goes_through_clears_its_venue_minimum() {
+        let mut state = RegimeOverlayState::default();
+        state.apply_evaluation("SOL", None, off_evaluation(), None, T0);
+        state.sync_exit_records(
+            &[sol(0.8, 71.25)],
+            &enabled(RegimeOverlayMode::Live),
+            &limits(),
+            T0,
+        );
+        state.record_venue_minimum_rejection(
+            "SOL",
+            OverlayActionKind::Exit,
+            2.5,
+            Some(5.0),
+            None,
+            T0,
+        );
+        // A re-entry going through leaves an exit refusal in place.
+        state.record_execution("SOL", OverlayActionKind::Reentry, 25.0, 80.0, false, T0);
+        assert!(state.assets["SOL"].venue_minimum.is_some());
+        state.record_execution("SOL", OverlayActionKind::Exit, 6.0, 71.25, false, T0);
+        assert!(state.assets["SOL"].venue_minimum.is_none());
+        // Persisted with the rest of the state.
+        state.record_venue_minimum_rejection(
+            "SOL",
+            OverlayActionKind::Exit,
+            2.5,
+            None,
+            Some(0.01),
+            T0,
+        );
+        let json = serde_json::to_string(&state).unwrap();
+        let restored: RegimeOverlayState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, state);
     }
 }

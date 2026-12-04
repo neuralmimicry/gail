@@ -33,6 +33,9 @@ use crate::{
 };
 
 const OCTOBOT_API: &str = "octobot";
+/// `reason` of OctoBot's HTTP 4xx refusal of an order below the venue's
+/// minimal order size (overlay patch 0050).
+const OCTOBOT_REJECTION_BELOW_EXCHANGE_MINIMUM: &str = "below_exchange_minimum";
 const MAX_PARALLEL_MARKET_SNAPSHOT_REQUESTS: usize = 8;
 const MARKET_SNAPSHOT_RETRY_ATTEMPTS: usize = 3;
 const MAX_ORDER_POLL_ATTEMPTS: usize = 4;
@@ -156,6 +159,49 @@ pub struct OctobotOrderResult {
     pub amount: f64,
     pub price: Option<f64>,
     pub status: String,
+}
+
+/// OctoBot's refusal of an order below the venue's minimal order size: an
+/// HTTP 4xx whose JSON body has `reason: "below_exchange_minimum"`. OctoBot
+/// either refused it before sending it or the venue refused it, so no order
+/// exists and the same order would be refused again.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VenueMinimumRejection {
+    /// Minimal order cost in the quote currency (USDT), when known.
+    pub min_cost: Option<f64>,
+    /// Minimal order quantity in the base asset, when known.
+    pub min_amount: Option<f64>,
+    /// The refused order's quantity and cost after market adaptation.
+    pub order_quantity: Option<f64>,
+    pub order_cost: Option<f64>,
+    /// `octobot` (refused before sending) or `exchange` (the venue refused it).
+    pub checked_by: Option<String>,
+    pub message: String,
+}
+
+/// Why an order was not acknowledged.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OrderPlacementError {
+    /// OctoBot proved that the venue did not create the order and would
+    /// refuse it again: it is below the venue's minimal order size.
+    BelowVenueMinimum(VenueMinimumRejection),
+    /// Anything else. The order may or may not exist on the venue.
+    Failed(String),
+}
+
+impl std::fmt::Display for OrderPlacementError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BelowVenueMinimum(rejection) => formatter.write_str(&rejection.message),
+            Self::Failed(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl From<String> for OrderPlacementError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1178,7 +1224,9 @@ impl OctobotClient {
         symbol: &str,
         amount_usd: f64,
     ) -> Result<OctobotOrderResult, String> {
-        self.place_order(exchange, symbol, "buy", amount_usd).await
+        self.place_order(exchange, symbol, "buy", amount_usd)
+            .await
+            .map_err(|err| err.to_string())
     }
 
     pub async fn place_sell_order(
@@ -1187,16 +1235,21 @@ impl OctobotClient {
         symbol: &str,
         amount_usd: f64,
     ) -> Result<OctobotOrderResult, String> {
-        self.place_order(exchange, symbol, "sell", amount_usd).await
+        self.place_order(exchange, symbol, "sell", amount_usd)
+            .await
+            .map_err(|err| err.to_string())
     }
 
-    async fn place_order(
+    /// Place a market order for `side` (`buy` or `sell`). Unlike
+    /// [`Self::place_buy_order`] and [`Self::place_sell_order`], the error
+    /// says when OctoBot proved that the venue did not create the order.
+    pub async fn place_order(
         &self,
         exchange: &str,
         symbol: &str,
         side: &str,
         amount_usd: f64,
-    ) -> Result<OctobotOrderResult, String> {
+    ) -> Result<OctobotOrderResult, OrderPlacementError> {
         let order_path_started = Instant::now();
         let normalized_side = normalize_order_side(side)
             .ok_or_else(|| format!("Unsupported trade side `{side}`: expected buy or sell"))?;
@@ -1204,7 +1257,8 @@ impl OctobotClient {
         if !amount_usd.is_finite() || amount_usd <= 0.0 {
             return Err(format!(
                 "Invalid trade amount `{amount_usd}`: expected a positive finite USD value"
-            ));
+            )
+            .into());
         }
 
         let rounded_amount = ((amount_usd * 100.0).round() / 100.0).max(0.01);
@@ -1332,6 +1386,26 @@ impl OctobotClient {
                         break;
                     }
 
+                    OrderSubmissionAttempt::RejectedBelowVenueMinimum(mut rejection) => {
+                        warn!(
+                            ?mode,
+                            exchange = %exchange,
+                            symbol = %symbol,
+                            side = %normalized_side,
+                            amount_usd = submission_amount,
+                            min_cost = ?rejection.min_cost,
+                            min_amount = ?rejection.min_amount,
+                            checked_by = ?rejection.checked_by,
+                            "trading: OctoBot refused order below the venue minimum order size; nothing was created, skipping fallback endpoints"
+                        );
+                        rejection.message = format!(
+                            "OctoBot refused {normalized_side} order for {exchange} {symbol} ${submission_amount:.2}: below the venue minimum order size ({}). Tried: {}",
+                            rejection.message,
+                            attempts.join(" | ")
+                        );
+                        return Err(OrderPlacementError::BelowVenueMinimum(rejection));
+                    }
+
                     OrderSubmissionAttempt::RejectedNonPositiveQuantity => {
                         warn!(
                             ?mode,
@@ -1344,7 +1418,8 @@ impl OctobotClient {
                         return Err(format!(
                             "OctoBot rejected {normalized_side} order for {exchange} {symbol} ${submission_amount:.2}: quantity became non-positive after market adaptation. Tried: {}",
                             attempts.join(" | ")
-                        ));
+                        )
+                        .into());
                     }
 
                     OrderSubmissionAttempt::AmbiguousAccepted => {
@@ -1360,7 +1435,8 @@ impl OctobotClient {
                         return Err(format!(
                             "OctoBot order submission via {mode:?} had no order acknowledgement or returned an uncertain server error. Refusing to try additional mutating endpoints to avoid duplicate orders. Tried: {}",
                             attempts.join(" | ")
-                        ));
+                        )
+                        .into());
                     }
                 }
             }
@@ -1389,7 +1465,8 @@ impl OctobotClient {
             return Err(format!(
                 "OctoBot order placement failed for {exchange} {symbol} {normalized_side} ${submission_amount:.2}. Tried: {}",
                 attempts.join(" | ")
-            ));
+            )
+            .into());
         }
     }
 
@@ -1431,6 +1508,14 @@ impl OctobotClient {
                 status.as_u16(),
                 summarized
             ));
+
+            // A definite refusal of this order, not a failing endpoint: keep
+            // the endpoint preferred and never try another one.
+            if status.is_client_error()
+                && let Some(rejection) = venue_minimum_rejection_from_body(&body)
+            {
+                return Ok(OrderSubmissionAttempt::RejectedBelowVenueMinimum(rejection));
+            }
 
             // If the cached preferred mode starts failing, forget it so future
             // calls can re-discover a working mode.
@@ -2278,6 +2363,10 @@ enum OrderSubmissionAttempt {
     /// to a non-positive value. Retrying equivalent endpoints is unnecessary.
     RejectedNonPositiveQuantity,
 
+    /// OctoBot refused the order as below the venue's minimal order size
+    /// (HTTP 4xx, `reason: "below_exchange_minimum"`). Nothing was created.
+    RejectedBelowVenueMinimum(VenueMinimumRejection),
+
     /// The endpoint returned an unacknowledged HTTP success or an uncertain
     /// server error. No safe acknowledgement was observed.
     ///
@@ -2510,6 +2599,34 @@ fn body_has_portfolio_negative_rejection(body: &Value) -> bool {
         let lowered = message.to_ascii_lowercase();
         lowered.contains("portfolionegativevalueerror")
             || (lowered.contains("trying to update") && lowered.contains("quantity was"))
+    })
+}
+
+/// OctoBot's machine-readable refusal of an order below the venue's minimal
+/// order size, from the JSON body of an HTTP 4xx. Free text never counts.
+fn venue_minimum_rejection_from_body(body: &Value) -> Option<VenueMinimumRejection> {
+    let object = body.as_object()?;
+    if object.get("reason").and_then(Value::as_str)
+        != Some(OCTOBOT_REJECTION_BELOW_EXCHANGE_MINIMUM)
+    {
+        return None;
+    }
+    let number = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    };
+    Some(VenueMinimumRejection {
+        min_cost: number("min_cost").filter(|value| *value > 0.0),
+        min_amount: number("min_amount").filter(|value| *value > 0.0),
+        order_quantity: number("order_quantity"),
+        order_cost: number("order_cost"),
+        checked_by: object
+            .get("checked_by")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        message: extract_attempt_message(body).unwrap_or_default(),
     })
 }
 
