@@ -54,6 +54,18 @@ which fallback paths are used, and how to validate behavior in production.
   - `POST /api/orders` with action body
   - `POST /api/orders` with canonical order body
   - `POST /api/user_command` variants (`trading`, `gail_trading`, `trading_bridge`)
+- Order replies (NeuralMimicry OctoBot overlay):
+  - 2xx with an order id: acknowledged. Gail books the order once and never
+    sends it again. HTTP 202 with `status: "accepted_unconfirmed"` and
+    `price: null` means the exchange accepted the order (the id is its
+    exchange order id) but OctoBot could not fetch or register it (patch
+    0052); the holding is reconciled from the portfolio.
+  - 4xx with `reason: "below_exchange_minimum"` (HTTP 422, patch 0050): the
+    order is below the venue's minimal order size and was not created. Gail
+    releases the intent lease and tries no other endpoint.
+  - 5xx, or a 2xx without an id that has no observable side effect:
+    uncertain. Gail keeps the intent lease and tries no other endpoint.
+  - Other 4xx: the next placement mode is tried.
 - Order cancellation:
   - `POST /api/orders?action=cancel_order`
 
