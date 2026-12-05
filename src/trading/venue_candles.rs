@@ -24,6 +24,7 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
+use super::quantitative::maker_grid::{MINUTE_SECONDS, MinuteBar};
 use super::quantitative::regime::{DAY_SECONDS, DailyBar};
 
 /// After a failed request for a series, wait this long before asking again.
@@ -418,6 +419,178 @@ impl VenueCandleClient {
     }
 }
 
+// ---------------------------------------------------------------------------
+// One-minute candles and price ticks (maker grid)
+// ---------------------------------------------------------------------------
+
+/// Most one-minute bars one request may ask for (both venues accept 1000;
+/// the grid needs about 61 for one hour of returns).
+pub const MINUTE_REQUEST_MAX_LIMIT: usize = 1_000;
+
+fn minute_bar_from(open_ms: Option<&Value>, row: &[Value]) -> Option<MinuteBar> {
+    let bar = MinuteBar {
+        open_time: json_number(open_ms)? / 1_000.0,
+        open: json_number(row.get(1))?,
+        high: json_number(row.get(2))?,
+        low: json_number(row.get(3))?,
+        close: json_number(row.get(4))?,
+    };
+    bar.is_valid().then_some(bar)
+}
+
+/// Keep completed bars only (closed by `now`), oldest first, one per minute.
+fn completed_minute_bars(mut bars: Vec<MinuteBar>, now: f64) -> Vec<MinuteBar> {
+    bars.retain(|bar| bar.close_time() <= now);
+    bars.sort_by(|left, right| left.open_time.total_cmp(&right.open_time));
+    bars.dedup_by(|later, earlier| (later.open_time - earlier.open_time).abs() < 1.0);
+    bars
+}
+
+/// Parse `GET /api/v2/spot/market/candles?granularity=1min`. Rows are
+/// `[open time ms, open, high, low, close, base volume, USDT volume, quote
+/// volume]`; the newest is in progress and is dropped.
+pub fn parse_bitget_minute_candles(body: &Value, now: f64) -> Result<Vec<MinuteBar>, String> {
+    if let Some(code) = body.get("code").and_then(Value::as_str)
+        && code != "00000"
+    {
+        let message = body.get("msg").and_then(Value::as_str).unwrap_or_default();
+        return Err(format!("bitget candle response code {code} {message}"));
+    }
+    let rows = body
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "bitget candle response has no data array".to_string())?;
+    let bars = rows
+        .iter()
+        .filter_map(|row| {
+            let row = row.as_array()?;
+            minute_bar_from(row.first(), row)
+        })
+        .collect();
+    Ok(completed_minute_bars(bars, now))
+}
+
+/// Parse `GET /api/v3/klines?interval=1m`; only one-minute rows count.
+pub fn parse_binance_minute_klines(body: &Value, now: f64) -> Result<Vec<MinuteBar>, String> {
+    let rows = body
+        .as_array()
+        .ok_or_else(|| "binance kline response is not an array".to_string())?;
+    let bars = rows
+        .iter()
+        .filter_map(|row| {
+            let row = row.as_array()?;
+            let bar = minute_bar_from(row.first(), row)?;
+            let close_time = (json_number(row.get(6))? + 1.0) / 1_000.0;
+            ((close_time - bar.open_time - MINUTE_SECONDS).abs() < 1.0).then_some(bar)
+        })
+        .collect();
+    Ok(completed_minute_bars(bars, now))
+}
+
+/// Price tick of a Bitget spot pair from `GET /api/v2/spot/public/symbols`.
+pub fn parse_bitget_price_tick(body: &Value, pair: &str) -> Option<f64> {
+    let row = body
+        .get("data")?
+        .as_array()?
+        .iter()
+        .find(|row| row.get("symbol").and_then(Value::as_str) == Some(pair))?;
+    let precision = json_number(row.get("pricePrecision"))?;
+    (0.0..=18.0)
+        .contains(&precision)
+        .then(|| 10f64.powi(-(precision as i32)))
+}
+
+/// Price tick of a Binance spot pair from `GET /api/v3/exchangeInfo`.
+pub fn parse_binance_price_tick(body: &Value, pair: &str) -> Option<f64> {
+    let row = body
+        .get("symbols")?
+        .as_array()?
+        .iter()
+        .find(|row| row.get("symbol").and_then(Value::as_str) == Some(pair))?;
+    row.get("filters")?
+        .as_array()?
+        .iter()
+        .find(|filter| filter.get("filterType").and_then(Value::as_str) == Some("PRICE_FILTER"))
+        .and_then(|filter| json_number(filter.get("tickSize")))
+        .filter(|tick| *tick > 0.0)
+}
+
+impl VenueCandleClient {
+    /// The latest completed one-minute bars of `asset`/USDT, oldest first.
+    /// Never cached: every call reads the venue.
+    pub async fn minute_bars(
+        &self,
+        exchange: &str,
+        asset: &str,
+        limit: usize,
+    ) -> Result<Vec<MinuteBar>, String> {
+        let venue = exchange.trim().to_ascii_lowercase();
+        let (api, base_url) = self
+            .endpoints
+            .get(&venue)
+            .cloned()
+            .ok_or_else(|| format!("no public candle API configured for {venue:?}"))?;
+        let pair = usdt_pair(asset).ok_or_else(|| format!("unsupported asset {asset:?}"))?;
+        let limit = limit.clamp(2, MINUTE_REQUEST_MAX_LIMIT);
+        let path = match api {
+            CandleApi::Binance => format!("/api/v3/klines?symbol={pair}&interval=1m&limit={limit}"),
+            CandleApi::Bitget => {
+                format!("/api/v2/spot/market/candles?symbol={pair}&granularity=1min&limit={limit}")
+            }
+        };
+        let body = self.get_body(&format!("{base_url}{path}")).await?;
+        let now = now_ts();
+        let bars = match api {
+            CandleApi::Binance => parse_binance_minute_klines(&body, now)?,
+            CandleApi::Bitget => parse_bitget_minute_candles(&body, now)?,
+        };
+        if bars.is_empty() {
+            return Err("response contained no completed one-minute bars".to_string());
+        }
+        Ok(bars)
+    }
+
+    /// The venue's price tick for `asset`/USDT.
+    pub async fn price_tick(&self, exchange: &str, asset: &str) -> Result<f64, String> {
+        let venue = exchange.trim().to_ascii_lowercase();
+        let (api, base_url) = self
+            .endpoints
+            .get(&venue)
+            .cloned()
+            .ok_or_else(|| format!("no public candle API configured for {venue:?}"))?;
+        let pair = usdt_pair(asset).ok_or_else(|| format!("unsupported asset {asset:?}"))?;
+        let (path, parse): (String, fn(&Value, &str) -> Option<f64>) = match api {
+            CandleApi::Binance => (
+                format!("/api/v3/exchangeInfo?symbol={pair}"),
+                parse_binance_price_tick,
+            ),
+            CandleApi::Bitget => (
+                format!("/api/v2/spot/public/symbols?symbol={pair}"),
+                parse_bitget_price_tick,
+            ),
+        };
+        let body = self.get_body(&format!("{base_url}{path}")).await?;
+        parse(&body, &pair).ok_or_else(|| format!("no price tick for {pair} on {venue}"))
+    }
+
+    async fn get_body(&self, url: &str) -> Result<Value, String> {
+        let response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|error| format!("request failed: {error}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("HTTP {status}"));
+        }
+        response
+            .json::<Value>()
+            .await
+            .map_err(|error| format!("invalid JSON: {error}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,5 +878,95 @@ mod tests {
         let error = client.daily_bars("bitget", "XRP", 62).await.unwrap_err();
         assert!(error.contains("HTTP 400"));
         assert!(client.daily_bars("kucoin", "XRP", 62).await.is_err());
+    }
+
+    #[test]
+    fn minute_candles_parse_and_drop_the_bar_in_progress() {
+        // Bitget rows are newest first; the 22:31 bar is still open at 22:31:30.
+        let body = json!({"code":"00000","msg":"success","data":[
+            ["1796164260000","73.10","73.20","73.00","73.15","10","731","731"],
+            ["1796164200000","73.00","73.12","72.95","73.10","12","876","876"],
+            ["1796164140000","73.05","73.08","72.90","73.00","9","657","657"],
+            ["1796164080000","bad","73.08","72.90","73.00","9","657","657"]
+        ]});
+        let bars = parse_bitget_minute_candles(&body, 1_796_164_290.0).unwrap();
+        assert_eq!(bars.len(), 2);
+        assert!(bars[0].open_time < bars[1].open_time, "oldest first");
+        assert_eq!(bars[1].close, 73.10);
+        assert!(parse_bitget_minute_candles(&json!({"code":"40034","msg":"x"}), 0.0).is_err());
+
+        let binance = json!([
+            [
+                1796164140000_u64,
+                "73.05",
+                "73.08",
+                "72.90",
+                "73.00",
+                "9",
+                1796164199999_u64,
+                "657",
+                1,
+                "0",
+                "0",
+                "0"
+            ],
+            [
+                1796164200000_u64,
+                "73.00",
+                "73.12",
+                "72.95",
+                "73.10",
+                "9",
+                1796164259999_u64,
+                "657",
+                1,
+                "0",
+                "0",
+                "0"
+            ],
+            [
+                1796164260000_u64,
+                "73.10",
+                "73.20",
+                "73.00",
+                "73.15",
+                "9",
+                1796164319999_u64,
+                "657",
+                1,
+                "0",
+                "0",
+                "0"
+            ],
+            [
+                1796164260000_u64,
+                "73.10",
+                "73.20",
+                "73.00",
+                "73.15",
+                "9",
+                1796167859999_u64,
+                "657",
+                1,
+                "0",
+                "0",
+                "0"
+            ]
+        ]);
+        let bars = parse_binance_minute_klines(&binance, 1_796_164_290.0).unwrap();
+        assert_eq!(bars.len(), 2, "in-progress and non-minute rows dropped");
+        assert_eq!(bars[0].open_time, 1_796_164_140.0);
+    }
+
+    #[test]
+    fn price_ticks_parse_from_both_venues() {
+        let bitget = json!({"code":"00000","data":[{"symbol":"SOLUSDT","pricePrecision":"2"}]});
+        assert_eq!(parse_bitget_price_tick(&bitget, "SOLUSDT"), Some(0.01));
+        assert_eq!(parse_bitget_price_tick(&bitget, "BTCUSDT"), None);
+        let binance = json!({"symbols":[{"symbol":"SOLUSDT","filters":[
+            {"filterType":"LOT_SIZE","stepSize":"0.001"},
+            {"filterType":"PRICE_FILTER","tickSize":"0.01000000"}
+        ]}]});
+        assert_eq!(parse_binance_price_tick(&binance, "SOLUSDT"), Some(0.01));
     }
 }

@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use tracing::warn;
 
+use super::bgb_float::BgbFeeFloatConfig;
 use super::quantitative::QuantitativeConfig;
+use super::quantitative::maker_grid::MakerGridConfig;
 use super::venue_assets::{
     MAX_EXCLUDED_BASE_ASSETS, default_venue_asset_endpoints, normalize_excluded_base_assets,
 };
@@ -266,6 +268,15 @@ pub struct TradingConfig {
     /// settings.  This stack remains governed by the shadow migration gate.
     pub quantitative: QuantitativeConfig,
 
+    /// Volatility-gated maker grid with its own one-minute loop. Off by
+    /// default; paper (simulated fills) by default when on. Live mode needs
+    /// an explicit `mode: live` and never switches itself on.
+    pub maker_grid: MakerGridConfig,
+
+    /// Keep a small BGB float so Bitget takes spot fees in BGB at a discount.
+    /// Off by default.
+    pub bgb_fee_float: BgbFeeFloatConfig,
+
     /// Template for Refiner research queries.
     /// Supports `{currency}`, `{exchange}`, `{date}` placeholders.
     pub research_query_template: String,
@@ -521,6 +532,8 @@ impl Default for TradingConfig {
             quant_migration_max_downside_regression_bps: 25.0,
             quant_migration_required_streak: 3,
             quantitative: QuantitativeConfig::default(),
+            maker_grid: MakerGridConfig::default(),
+            bgb_fee_float: BgbFeeFloatConfig::default(),
             research_query_template: "cryptocurrency market sentiment {currency} {exchange} {date}"
                 .to_string(),
             research_index_name: "crypto".to_string(),
@@ -721,6 +734,9 @@ impl TradingConfig {
             .clamp(0.0, 2_500.0);
         self.quant_migration_required_streak = self.quant_migration_required_streak.clamp(1, 100);
         self.quantitative.normalise();
+        self.maker_grid
+            .normalise(self.micro_trade_min_usd, self.micro_trade_max_usd);
+        self.bgb_fee_float.normalise();
         self.max_open_positions = self.max_open_positions.clamp(1, 50);
         self.log_ring_size = self.log_ring_size.clamp(10, 10_000);
         self.trade_ring_size = self.trade_ring_size.clamp(10, 5_000);

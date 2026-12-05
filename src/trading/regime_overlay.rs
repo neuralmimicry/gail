@@ -131,7 +131,7 @@ pub(super) fn effective_overlay<'a>(
     config: &'a TradingConfig,
 ) -> Cow<'a, RegimeOverlayConfig> {
     let overlay = &config.quantitative.regime_overlay;
-    match excluded_assets_override(state) {
+    let effective = match excluded_assets_override(state) {
         // The API validates the override; a hand-edited state file is only
         // normalised, and an invalid entry is ignored.
         Some(entries) => Cow::Owned(RegimeOverlayConfig {
@@ -139,6 +139,21 @@ pub(super) fn effective_overlay<'a>(
             ..overlay.clone()
         }),
         None => Cow::Borrowed(overlay),
+    };
+    // The BGB fee float is a cost of trading, not a position: the overlay
+    // never exits or re-enters it.
+    match super::bgb_float::protected_asset(config) {
+        Some(asset)
+            if !effective
+                .excluded_assets
+                .iter()
+                .any(|excluded| excluded.eq_ignore_ascii_case(asset)) =>
+        {
+            let mut owned = effective.into_owned();
+            owned.excluded_assets.push(asset.to_ascii_uppercase());
+            Cow::Owned(owned)
+        }
+        _ => effective,
     }
 }
 

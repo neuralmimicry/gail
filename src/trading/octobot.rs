@@ -204,6 +204,113 @@ impl From<String> for OrderPlacementError {
     }
 }
 
+/// A limit order for the maker grid. `quantity` is in the base asset.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LimitOrderRequest {
+    pub exchange: String,
+    /// `BASE/QUOTE`, e.g. `SOL/USDT`.
+    pub symbol: String,
+    pub side: String,
+    pub quantity: f64,
+    pub price: f64,
+    /// Ask the venue to refuse the order rather than take liquidity.
+    pub post_only: bool,
+}
+
+/// OctoBot's acknowledgement of a limit order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlacedLimitOrder {
+    /// The id to poll and cancel with: OctoBot's id, or the exchange id when
+    /// OctoBot only saw the venue accept the order.
+    pub order_id: String,
+    pub exchange_order_id: Option<String>,
+    /// `submitted` (HTTP 200) or `accepted_unconfirmed` (HTTP 202).
+    pub status: String,
+}
+
+/// Why a limit order was not acknowledged.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LimitOrderError {
+    /// Below the venue's minimal order size; no order exists.
+    BelowVenueMinimum(VenueMinimumRejection),
+    /// OctoBot or the venue refused it (HTTP 4xx); no order exists. This
+    /// includes a post-only order that would have taken liquidity.
+    Refused(String),
+    /// No definite answer: the order may exist. Reconcile before retrying.
+    Uncertain(String),
+}
+
+impl std::fmt::Display for LimitOrderError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BelowVenueMinimum(rejection) => formatter.write_str(&rejection.message),
+            Self::Refused(message) => write!(formatter, "refused: {message}"),
+            Self::Uncertain(message) => write!(formatter, "uncertain: {message}"),
+        }
+    }
+}
+
+/// An order's lifecycle as OctoBot reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderLifecycle {
+    /// Resting, partially filled or with a cancel pending.
+    Open,
+    Filled,
+    Cancelled,
+    Closed,
+    Unknown,
+}
+
+impl OrderLifecycle {
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "open" | "partially_filled" | "pending_creation" | "canceling" => Self::Open,
+            "filled" => Self::Filled,
+            "cancelled" | "canceled" => Self::Cancelled,
+            "closed" => Self::Closed,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Filled | Self::Cancelled | Self::Closed)
+    }
+}
+
+/// One order's state (`get_order`, overlay patch 0055). Quantities are in
+/// the base asset.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OrderStatusReport {
+    pub id: String,
+    pub exchange_order_id: Option<String>,
+    pub symbol: String,
+    pub side: String,
+    pub order_type: String,
+    pub status: OrderLifecycle,
+    pub price: Option<f64>,
+    pub amount: Option<f64>,
+    pub filled: f64,
+    pub remaining: Option<f64>,
+    pub average: Option<f64>,
+    pub cost: Option<f64>,
+    pub timestamp: Option<f64>,
+}
+
+/// What a cancel request achieved.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CancelOutcome {
+    Cancelled,
+    /// The venue accepted the cancel but has not confirmed it.
+    Pending,
+    /// Nothing left to cancel: filled, cancelled, closed, or unknown to
+    /// OctoBot (`Unknown`: an order accepted but not yet synced may still
+    /// rest on the venue; check again later).
+    NothingToCancel {
+        order_status: OrderLifecycle,
+    },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TradingPairActivationStatus {
     pub ready: bool,
@@ -1470,19 +1577,86 @@ impl OctobotClient {
         }
     }
 
+    /// Cancel one order. `Ok` when it is cancelled, the cancel is pending, or
+    /// nothing is left to cancel.
     pub async fn cancel_order(&self, order_id: &str) -> Result<(), String> {
+        self.cancel_order_detailed(order_id).await.map(|_| ())
+    }
+
+    /// Cancel one order by OctoBot or exchange id (overlay patch 0055).
+    pub async fn cancel_order_detailed(&self, order_id: &str) -> Result<CancelOutcome, String> {
+        let order_id = order_id.trim();
+        if order_id.is_empty() {
+            return Err("cancel order: empty order id".to_string());
+        }
         let body = json!({ "id": order_id });
-        let (status, _) = self
+        let (status, reply) = self
             .post_json_with_status("/api/orders?action=cancel_order", &body, "cancel order")
             .await?;
-        if status.is_success() || status == StatusCode::NOT_FOUND {
-            Ok(())
-        } else {
-            Err(format!(
-                "OctoBot cancel order failed: HTTP {}",
-                status.as_u16()
-            ))
+        parse_cancel_reply(status, &reply)
+    }
+
+    /// Rest a limit order (overlay patches 0012 and 0055). Exactly one
+    /// request on the direct route: a resting order must never be duplicated
+    /// by a fallback, so an uncertain outcome is returned as such and the
+    /// caller reconciles against open orders before trying again.
+    pub async fn place_limit_order(
+        &self,
+        request: &LimitOrderRequest,
+    ) -> Result<PlacedLimitOrder, LimitOrderError> {
+        let body = limit_order_body(request)?;
+        let (status, reply) = self
+            .post_json_with_status(
+                "/api/orders?action=create_order",
+                &body,
+                "create limit order",
+            )
+            .await
+            .map_err(LimitOrderError::Uncertain)?;
+        parse_limit_order_reply(status, &reply)
+    }
+
+    /// One order's state by OctoBot or exchange id (overlay patch 0055).
+    /// `Ok(None)` when OctoBot has no record of it.
+    pub async fn get_order_status(
+        &self,
+        order_id: &str,
+    ) -> Result<Option<OrderStatusReport>, String> {
+        let order_id = order_id.trim();
+        if order_id.is_empty() {
+            return Err("get order: empty order id".to_string());
         }
+        let encoded: String = form_urlencoded::byte_serialize(order_id.as_bytes()).collect();
+        let path = format!("/api/orders?action=get_order&id={encoded}");
+        let url = format!("{}{}", self.base_url, path);
+        let response = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|error| format!("OctoBot get order request failed: {error}"))?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        let reply: Value = if text.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text).unwrap_or_else(|_| json!({ "message": text }))
+        };
+        // An unknown id is an answer, not an API failure.
+        if status.is_success() || status == StatusCode::NOT_FOUND {
+            self.observe_success("GET", "/api/orders?action=get_order", "get order", &reply)
+                .await;
+        } else {
+            self.observe_failure(
+                "GET",
+                "/api/orders?action=get_order",
+                "get order",
+                Some(status.as_u16()),
+                text.trim(),
+            )
+            .await;
+        }
+        parse_order_status_reply(status, &reply)
     }
 
     async fn attempt_order_submission(
@@ -2600,6 +2774,162 @@ fn body_has_portfolio_negative_rejection(body: &Value) -> bool {
         lowered.contains("portfolionegativevalueerror")
             || (lowered.contains("trying to update") && lowered.contains("quantity was"))
     })
+}
+
+fn reply_string(body: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        let value = body.get(*key)?;
+        let text = match value {
+            Value::String(text) => text.trim().to_string(),
+            Value::Number(number) => number.to_string(),
+            _ => return None,
+        };
+        (!text.is_empty()).then_some(text)
+    })
+}
+
+fn reply_number(body: &Value, key: &str) -> Option<f64> {
+    let value = body.get(key)?;
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse::<f64>().ok())
+        .filter(|number| number.is_finite())
+}
+
+/// The JSON body of a limit order (overlay patch 0012 reads `quantity`,
+/// `price` and `type`; 0055 adds `post_only`).
+fn limit_order_body(request: &LimitOrderRequest) -> Result<Value, LimitOrderError> {
+    let side = normalize_order_side(&request.side)
+        .ok_or_else(|| LimitOrderError::Refused(format!("unsupported side {:?}", request.side)))?;
+    let valid_symbol = request.symbol.split_once('/').is_some_and(|(base, quote)| {
+        !base.is_empty()
+            && !quote.is_empty()
+            && base.chars().all(|ch| ch.is_ascii_alphanumeric())
+            && quote.chars().all(|ch| ch.is_ascii_alphanumeric())
+    });
+    if !valid_symbol || request.exchange.trim().is_empty() {
+        return Err(LimitOrderError::Refused(format!(
+            "invalid market {}:{}",
+            request.exchange, request.symbol
+        )));
+    }
+    if !(request.quantity.is_finite() && request.quantity > 0.0)
+        || !(request.price.is_finite() && request.price > 0.0)
+    {
+        return Err(LimitOrderError::Refused(format!(
+            "invalid quantity {} or price {}",
+            request.quantity, request.price
+        )));
+    }
+    Ok(json!({
+        "exchange": request.exchange.trim(),
+        "symbol": request.symbol,
+        "side": side,
+        "type": "limit",
+        "order_type": "limit",
+        "quantity": request.quantity,
+        "price": request.price,
+        "post_only": request.post_only,
+    }))
+}
+
+fn parse_limit_order_reply(
+    status: StatusCode,
+    body: &Value,
+) -> Result<PlacedLimitOrder, LimitOrderError> {
+    if status == StatusCode::ACCEPTED {
+        // Overlay patch 0052: the venue accepted it, OctoBot has not
+        // confirmed it; `id` is the exchange's id.
+        let id = reply_string(body, &["exchange_order_id", "id", "order_id"]).ok_or_else(|| {
+            LimitOrderError::Uncertain("order accepted without an id".to_string())
+        })?;
+        return Ok(PlacedLimitOrder {
+            order_id: id.clone(),
+            exchange_order_id: Some(id),
+            status: "accepted_unconfirmed".to_string(),
+        });
+    }
+    if status.is_success() {
+        let order_id = reply_string(body, &["order_id", "id"]).ok_or_else(|| {
+            LimitOrderError::Uncertain("order acknowledged without an id".to_string())
+        })?;
+        return Ok(PlacedLimitOrder {
+            order_id,
+            exchange_order_id: reply_string(body, &["exchange_order_id"]),
+            status: "submitted".to_string(),
+        });
+    }
+    let message =
+        extract_attempt_message(body).unwrap_or_else(|| summarize_order_attempt_body(body));
+    if status.is_client_error() {
+        if let Some(rejection) = venue_minimum_rejection_from_body(body) {
+            return Err(LimitOrderError::BelowVenueMinimum(rejection));
+        }
+        return Err(LimitOrderError::Refused(format!(
+            "HTTP {} {message}",
+            status.as_u16()
+        )));
+    }
+    Err(LimitOrderError::Uncertain(format!(
+        "HTTP {} {message}",
+        status.as_u16()
+    )))
+}
+
+fn parse_order_status_reply(
+    status: StatusCode,
+    body: &Value,
+) -> Result<Option<OrderStatusReport>, String> {
+    if status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(format!(
+            "OctoBot get order failed: HTTP {} {}",
+            status.as_u16(),
+            summarize_order_attempt_body(body)
+        ));
+    }
+    let id = reply_string(body, &["id", "order_id"])
+        .ok_or_else(|| "OctoBot get order reply has no id (route unsupported?)".to_string())?;
+    let lifecycle = body
+        .get("status")
+        .and_then(Value::as_str)
+        .map(OrderLifecycle::parse)
+        .ok_or_else(|| "OctoBot get order reply has no status".to_string())?;
+    Ok(Some(OrderStatusReport {
+        id,
+        exchange_order_id: reply_string(body, &["exchange_order_id"]),
+        symbol: reply_string(body, &["symbol"]).unwrap_or_default(),
+        side: reply_string(body, &["side"]).unwrap_or_default(),
+        order_type: reply_string(body, &["type"]).unwrap_or_default(),
+        status: lifecycle,
+        price: reply_number(body, "price"),
+        amount: reply_number(body, "amount"),
+        filled: reply_number(body, "filled").unwrap_or(0.0).max(0.0),
+        remaining: reply_number(body, "remaining"),
+        average: reply_number(body, "average").filter(|value| *value > 0.0),
+        cost: reply_number(body, "cost"),
+        timestamp: reply_number(body, "timestamp"),
+    }))
+}
+
+fn parse_cancel_reply(status: StatusCode, body: &Value) -> Result<CancelOutcome, String> {
+    let order_status = body
+        .get("order_status")
+        .and_then(Value::as_str)
+        .map(OrderLifecycle::parse)
+        .unwrap_or(OrderLifecycle::Unknown);
+    match status {
+        StatusCode::OK => Ok(CancelOutcome::Cancelled),
+        StatusCode::ACCEPTED => Ok(CancelOutcome::Pending),
+        StatusCode::NOT_FOUND => Ok(CancelOutcome::NothingToCancel { order_status }),
+        other => Err(format!(
+            "OctoBot cancel order failed: HTTP {} {}",
+            other.as_u16(),
+            summarize_order_attempt_body(body)
+        )),
+    }
 }
 
 /// OctoBot's machine-readable refusal of an order below the venue's minimal
@@ -6137,5 +6467,211 @@ mod trailing_day_tests {
         let last = rows.last().unwrap();
         assert_eq!(last.volume_24h, Some((7..=30).sum::<i32>() as f64));
         assert_eq!(last.low_24h, Some(105.0));
+    }
+}
+
+#[cfg(test)]
+mod limit_order_tests {
+    use super::*;
+    use wiremock::matchers::{body_partial_json, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn request() -> LimitOrderRequest {
+        LimitOrderRequest {
+            exchange: "bitget".into(),
+            symbol: "SOL/USDT".into(),
+            side: "buy".into(),
+            quantity: 0.1,
+            price: 70.5,
+            post_only: true,
+        }
+    }
+
+    #[test]
+    fn limit_order_body_is_explicit_and_validated() {
+        let body = limit_order_body(&request()).unwrap();
+        assert_eq!(body["type"], "limit");
+        assert_eq!(body["order_type"], "limit");
+        assert_eq!(body["quantity"], 0.1);
+        assert_eq!(body["price"], 70.5);
+        assert_eq!(body["post_only"], true);
+        assert!(
+            body.get("amount_usd").is_none(),
+            "a limit order is sized in the base asset"
+        );
+        for bad in [
+            LimitOrderRequest {
+                side: "hold".into(),
+                ..request()
+            },
+            LimitOrderRequest {
+                symbol: "SOLUSDT".into(),
+                ..request()
+            },
+            LimitOrderRequest {
+                symbol: "SOL/USDT&x=1".into(),
+                ..request()
+            },
+            LimitOrderRequest {
+                quantity: 0.0,
+                ..request()
+            },
+            LimitOrderRequest {
+                price: f64::NAN,
+                ..request()
+            },
+        ] {
+            assert!(matches!(
+                limit_order_body(&bad),
+                Err(LimitOrderError::Refused(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn limit_order_replies_separate_definite_and_uncertain_outcomes() {
+        let ok = parse_limit_order_reply(
+            StatusCode::OK,
+            &json!({"id": "uuid-1", "order_id": "uuid-1", "exchange_order_id": "12345"}),
+        )
+        .unwrap();
+        assert_eq!(ok.order_id, "uuid-1");
+        assert_eq!(ok.exchange_order_id.as_deref(), Some("12345"));
+        let accepted = parse_limit_order_reply(
+            StatusCode::ACCEPTED,
+            &json!({"id": "12345", "status": "accepted_unconfirmed"}),
+        )
+        .unwrap();
+        assert_eq!(accepted.order_id, "12345");
+        assert_eq!(accepted.status, "accepted_unconfirmed");
+        assert!(matches!(
+            parse_limit_order_reply(
+                StatusCode::BAD_REQUEST,
+                &json!({"reason": "below_exchange_minimum", "min_cost": 1.0})
+            ),
+            Err(LimitOrderError::BelowVenueMinimum(_))
+        ));
+        assert!(matches!(
+            parse_limit_order_reply(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &json!({"reason": "post_only_would_take"})
+            ),
+            Err(LimitOrderError::Refused(_))
+        ));
+        assert!(matches!(
+            parse_limit_order_reply(StatusCode::INTERNAL_SERVER_ERROR, &json!({"error": "boom"})),
+            Err(LimitOrderError::Uncertain(_))
+        ));
+        assert!(matches!(
+            parse_limit_order_reply(StatusCode::OK, &json!({"status": "submitted"})),
+            Err(LimitOrderError::Uncertain(_))
+        ));
+    }
+
+    #[test]
+    fn order_status_and_cancel_replies_parse() {
+        let report = parse_order_status_reply(
+            StatusCode::OK,
+            &json!({"id": "uuid-1", "exchange_order_id": "12345", "symbol": "SOL/USDT", "side": "buy",
+                    "type": "limit", "status": "open", "octobot_status": "partially_filled",
+                    "price": 70.5, "amount": 0.1, "filled": 0.04, "remaining": 0.06,
+                    "average": 70.5, "cost": 2.82, "timestamp": 1796164260.0}),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.status, OrderLifecycle::Open);
+        assert_eq!(report.filled, 0.04);
+        assert_eq!(report.remaining, Some(0.06));
+        let filled = parse_order_status_reply(
+            StatusCode::OK,
+            &json!({"id": "x", "status": "filled", "average": null}),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(filled.status, OrderLifecycle::Filled);
+        assert_eq!(filled.average, None);
+        assert_eq!(
+            parse_order_status_reply(StatusCode::NOT_FOUND, &json!({"status": "not_found"}))
+                .unwrap(),
+            None
+        );
+        assert!(
+            parse_order_status_reply(StatusCode::OK, &json!([{"id": "a"}])).is_err(),
+            "old OctoBot lists orders"
+        );
+
+        assert_eq!(
+            parse_cancel_reply(StatusCode::OK, &json!({"status": "cancelled"})).unwrap(),
+            CancelOutcome::Cancelled
+        );
+        assert_eq!(
+            parse_cancel_reply(StatusCode::ACCEPTED, &json!({})).unwrap(),
+            CancelOutcome::Pending
+        );
+        assert_eq!(
+            parse_cancel_reply(
+                StatusCode::NOT_FOUND,
+                &json!({"status": "not_found", "order_status": "filled"})
+            )
+            .unwrap(),
+            CancelOutcome::NothingToCancel {
+                order_status: OrderLifecycle::Filled
+            }
+        );
+        assert!(
+            parse_cancel_reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"status": "cancel_failed"})
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_client_rests_polls_and_cancels_one_limit_order() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/orders"))
+            .and(query_param("action", "create_order"))
+            .and(body_partial_json(
+                json!({"type": "limit", "price": 70.5, "post_only": true}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"id": "uuid-1", "order_id": "uuid-1", "exchange_order_id": "777"}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/orders"))
+            .and(query_param("action", "get_order"))
+            .and(query_param("id", "uuid-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"id": "uuid-1", "status": "filled", "filled": 0.1, "average": 70.5}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/orders"))
+            .and(query_param("action", "cancel_order"))
+            .and(body_partial_json(json!({"id": "uuid-1"})))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(json!({"status": "not_found", "order_status": "filled"})),
+            )
+            .mount(&server)
+            .await;
+        let client = OctobotClient::new(&server.uri(), None, 5.0);
+        let placed = client.place_limit_order(&request()).await.unwrap();
+        assert_eq!(placed.order_id, "uuid-1");
+        let status = client.get_order_status("uuid-1").await.unwrap().unwrap();
+        assert_eq!(status.status, OrderLifecycle::Filled);
+        assert_eq!(
+            client.cancel_order_detailed("uuid-1").await.unwrap(),
+            CancelOutcome::NothingToCancel {
+                order_status: OrderLifecycle::Filled
+            }
+        );
+        assert!(client.cancel_order("uuid-1").await.is_ok());
     }
 }

@@ -986,6 +986,7 @@ mod tests {
                 ai_confidence: 0.9,
                 source: TradeRecordSource::Gail,
                 regime_overlay: None,
+                strategy: None,
             });
         }
         assert_eq!(
@@ -1018,6 +1019,7 @@ mod tests {
             ai_confidence: 0.9,
             source: TradeRecordSource::Gail,
             regime_overlay: None,
+            strategy: None,
         });
         let imported = || {
             vec![
@@ -1036,6 +1038,7 @@ mod tests {
                     ai_confidence: 0.0,
                     source: TradeRecordSource::OctobotImported,
                     regime_overlay: None,
+                    strategy: None,
                 },
                 ExecutedTrade {
                     ts: 20.0,
@@ -1052,6 +1055,7 @@ mod tests {
                     ai_confidence: 0.0,
                     source: TradeRecordSource::OctobotImported,
                     regime_overlay: None,
+                    strategy: None,
                 },
             ]
         };
@@ -1090,6 +1094,7 @@ mod tests {
             ai_confidence: 0.8,
             source: TradeRecordSource::Gail,
             regime_overlay: None,
+            strategy: None,
         });
         assert_eq!(state.last_trade_at, Some(12345.0));
     }
@@ -1220,6 +1225,7 @@ mod tests {
                 ai_confidence: 0.9,
                 source: TradeRecordSource::Gail,
                 regime_overlay: None,
+                strategy: None,
             });
             s.in_flight_order_intents.insert(
                 "BUY|ETH/USDT".to_string(),
@@ -6294,6 +6300,7 @@ mod tests {
                 ai_confidence: 0.8,
                 source: TradeRecordSource::Gail,
                 regime_overlay: None,
+                strategy: None,
             });
         }
         assert!(

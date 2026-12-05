@@ -177,7 +177,7 @@ pub(super) async fn run_configured_backtest(
     // OctoBot's catalog/collector HTTP routes before reading the local lake.
     let lake = lake.ok_or("Native replay requires the market datalake")?;
     let mut native_config = config.quantitative.native_backtest.clone();
-    native_config.fee_bps = config.estimated_fee_bps;
+    native_config.fee_bps = super::bgb_float::effective_fee_bps(&config);
     native_config.slippage_bps = config.estimated_slippage_bps;
     let frames = lake.native_backtest_frames(&native_config).await?;
     let parameter_sets = state.0.lock().await.quant_migration.parameter_sets.clone();
