@@ -2512,7 +2512,7 @@ async fn plan_non_portfolio_discovery_cycle(
     );
     // Assets the regime overlay has off cannot be bought, so they are not
     // worth an advisory round.
-    let overlay_off = regime_overlay::overlay_managed_assets(config, state).await;
+    let overlay_off = regime_overlay::overlay_off_assets(config, state).await;
     if !overlay_off.is_empty() {
         let before = candidates.len();
         candidates.retain(|snapshot| {
@@ -3992,6 +3992,27 @@ fn propose_backtest_tuning_candidate(
     }
 }
 
+/// Overrides after a reverted tuning trial: the ones from before the trial,
+/// except the owner's regime-overlay exclusions, which tuning never sets.
+/// They keep their current value, so a revert cannot undo a coin the owner
+/// excluded (or re-included) while the trial ran.
+fn revert_tuning_overrides(
+    previous: Option<TradingConfigOverride>,
+    current: Option<&TradingConfigOverride>,
+) -> Option<TradingConfigOverride> {
+    let excluded = current.and_then(|current| current.regime_overlay_excluded_assets.clone());
+    match previous {
+        Some(mut previous) => {
+            previous.regime_overlay_excluded_assets = excluded;
+            Some(previous)
+        }
+        None => excluded.map(|excluded| TradingConfigOverride {
+            regime_overlay_excluded_assets: Some(excluded),
+            ..TradingConfigOverride::default()
+        }),
+    }
+}
+
 fn apply_backtest_auto_tuning(
     config: &TradingConfig,
     state: &mut TradingState,
@@ -4052,7 +4073,10 @@ fn apply_backtest_auto_tuning(
                         "Reverted adaptive tuning profile (validation mean {:+.2}% vs baseline {:+.2}%)",
                         validation_stats.mean, trial.baseline_mean_profit_pct
                     );
-                    state.config_overrides = trial.previous_overrides.clone();
+                    state.config_overrides = revert_tuning_overrides(
+                        trial.previous_overrides.clone(),
+                        state.config_overrides.as_ref(),
+                    );
                     state.backtest_auto_tune.active_trial = None;
                     state.backtest_auto_tune.cooldown_until =
                         Some(now + BACKTEST_AUTOTUNE_COOLDOWN_SECONDS);

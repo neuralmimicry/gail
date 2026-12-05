@@ -719,7 +719,13 @@ and mandatory paper-to-live sequence, see
 [Secure production rollout](docs/SECURE_PRODUCTION_ROLLOUT.md).
 
 Runtime-mutable fields (via `POST /v1/trading/config`, no restart required):
-`evaluation_interval_seconds`, `micro_trade_max_usd`, `micro_trade_min_usd`, `max_open_positions`, `fuzzy_confidence_threshold`, `target_exchanges`, `target_currencies`.
+`evaluation_interval_seconds`, `micro_trade_max_usd`, `micro_trade_min_usd`, `max_open_positions`, `fuzzy_confidence_threshold`, `target_exchanges`, `target_currencies`, `regime_overlay_excluded_assets`.
+A POST replaces the whole override set, so send back the current `overrides`
+from `GET /v1/trading/config` with your change. `regime_overlay_excluded_assets`
+(base-asset codes such as `["ZEC"]`; `[]` excludes nothing) replaces
+`trading.quantitative.regime_overlay.excluded_assets`, the coins the regime
+overlay leaves alone; an invalid list is refused with HTTP 400. See
+[Leaving coins alone](docs/trading-regime-overlay.md#leaving-coins-alone).
 
 ### NMC / Continuum Integration
 
