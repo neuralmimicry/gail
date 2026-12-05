@@ -16,11 +16,13 @@
 pub mod advisor;
 pub mod backtest;
 mod backtest_worker;
+pub mod bgb_float;
 pub mod config;
 pub mod datalake;
 pub mod decision;
 pub mod economics;
 pub mod fuzzy;
+pub mod maker_grid;
 pub mod octobot;
 pub mod outcomes;
 pub mod qualification;
@@ -175,6 +177,7 @@ fn imported_trade_from_octobot(trade: OctobotTrade) -> Option<ExecutedTrade> {
         ai_confidence: 0.0,
         source: TradeRecordSource::OctobotImported,
         regime_overlay: None,
+        strategy: None,
     })
 }
 
@@ -233,6 +236,8 @@ pub struct TradingBridgeHandle {
 pub struct TradingBridge {
     pub state: SharedTradingState,
     pub config: Arc<TradingConfig>,
+    /// The maker-grid trial, run by its own one-minute loop.
+    pub maker_grid: maker_grid::SharedMakerGrid,
     evaluation_tx: mpsc::Sender<()>,
     backtest_requests: backtest_worker::BacktestRequests,
     _runtime: Arc<TradingBridgeRuntime>,
@@ -256,9 +261,20 @@ impl TradingBridge {
             _shutdown_tx: shutdown_tx,
         });
         let config = Arc::new(config);
+        let grid_state = maker_grid::SharedMakerGrid::default();
+        // Both loops are independent of the evaluation loop and never block it.
+        let _maker_grid_task = maker_grid::spawn_loop(
+            config.clone(),
+            state.clone(),
+            grid_state.clone(),
+            shutdown_rx.clone(),
+        );
+        let _bgb_float_task =
+            bgb_float::spawn_loop(config.clone(), state.clone(), shutdown_rx.clone());
         let bridge = Self {
             state: state.clone(),
             config: config.clone(),
+            maker_grid: grid_state,
             evaluation_tx,
             backtest_requests: backtest_requests.clone(),
             _runtime: runtime.clone(),
@@ -479,7 +495,7 @@ async fn run_evaluation_loop(
                     "advisor_early_quorum": config.advisor_early_quorum,
                     "market_snapshot_ttl_seconds": config.market_snapshot_ttl_seconds,
                     "advisory_ttl_seconds": config.advisory_ttl_seconds,
-                    "round_trip_cost_bps": 2.0 * (config.estimated_fee_bps + config.estimated_slippage_bps),
+                    "round_trip_cost_bps": 2.0 * (bgb_float::effective_fee_bps(&config) + config.estimated_slippage_bps),
                     "minimum_net_edge_bps": config.minimum_net_edge_bps,
                     "markout_horizon_seconds": config.markout_horizon_seconds,
                 }),
@@ -1220,13 +1236,15 @@ async fn run_single_evaluation(
                         snapshot,
                         entry_side,
                         config.micro_trade_max_usd,
-                        config.estimated_fee_bps,
+                        bgb_float::effective_fee_bps(config),
                         config.estimated_slippage_bps,
                         &config.quantitative.execution_telemetry,
                     )
                     .round_trip_cost_bps
             })
-            .unwrap_or_else(|| 2.0 * (config.estimated_fee_bps + config.estimated_slippage_bps));
+            .unwrap_or_else(|| {
+                2.0 * (bgb_float::effective_fee_bps(config) + config.estimated_slippage_bps)
+            });
         current.quant_edge_calibration.gate_signal(
             &mut signal,
             regime_label,
@@ -1255,7 +1273,7 @@ async fn run_single_evaluation(
                     snapshot,
                     "buy",
                     config.micro_trade_max_usd,
-                    config.estimated_fee_bps,
+                    bgb_float::effective_fee_bps(config),
                     config.estimated_slippage_bps,
                     &config.quantitative.execution_telemetry,
                 );
@@ -1263,7 +1281,7 @@ async fn run_single_evaluation(
                     snapshot,
                     "sell",
                     config.micro_trade_max_usd,
-                    config.estimated_fee_bps,
+                    bgb_float::effective_fee_bps(config),
                     config.estimated_slippage_bps,
                     &config.quantitative.execution_telemetry,
                 );
@@ -2003,7 +2021,7 @@ async fn record_quant_edge_observations(
             snapshot,
             entry_side,
             config.micro_trade_max_usd,
-            config.estimated_fee_bps,
+            bgb_float::effective_fee_bps(config),
             config.estimated_slippage_bps,
             &config.quantitative.execution_telemetry,
         )
@@ -4278,7 +4296,8 @@ async fn resolve_trade_markouts(
     if snapshots.is_empty() {
         return;
     }
-    let round_trip_cost_bps = 2.0 * (config.estimated_fee_bps + config.estimated_slippage_bps);
+    let round_trip_cost_bps =
+        2.0 * (bgb_float::effective_fee_bps(config) + config.estimated_slippage_bps);
     let mut state = state.0.lock().await;
     let resolved = state
         .outcome_ledger
@@ -4313,6 +4332,10 @@ fn paper_decision_fingerprint(
         // Credential rotation must not enter a public qualification fingerprint.
         fields.remove("octobot_password");
         fields.remove("refiner_api_token");
+        // The maker grid has its own paper record and readiness verdict and
+        // never touches the decision path, so switching it on or off must not
+        // reset this build's qualification (and pause overlay orders).
+        fields.remove("maker_grid");
     }
     let material = serde_json::json!({
         "fingerprint_version": 2,
@@ -4490,6 +4513,21 @@ async fn execute_if_warranted(
                     "side": side,
                     "regime_overlay": overlay_intent,
                 }),
+            )
+            .await;
+        return ExecutionOutcome::NotExecuted;
+    }
+
+    // The BGB fee float is a cost of trading, not a position: no decision
+    // path may buy or sell it (its own top-ups do not come through here).
+    if let Some(reason) = bgb_float::execution_block_reason(config, &decision.symbol) {
+        info!("trading: {reason}");
+        state
+            .log(
+                "warn",
+                "bgb_fee_float",
+                format!("Trade skipped: {reason}"),
+                json!({ "exchange": decision.exchange, "symbol": decision.symbol, "side": side }),
             )
             .await;
         return ExecutionOutcome::NotExecuted;
@@ -4891,7 +4929,7 @@ async fn execute_if_warranted(
                 &fresh_snapshot,
                 side,
                 execution_amount_usd,
-                config.estimated_fee_bps,
+                bgb_float::effective_fee_bps(config),
                 config.estimated_slippage_bps,
                 &config.quantitative.execution_telemetry,
             )
@@ -5266,6 +5304,7 @@ async fn execute_if_warranted(
                 ai_confidence: decision.ai_confidence,
                 source: TradeRecordSource::Gail,
                 regime_overlay: overlay_intent.map(|intent| intent.kind),
+                strategy: None,
             };
             {
                 let mut s = state.0.lock().await;
@@ -5282,7 +5321,7 @@ async fn execute_if_warranted(
                         execution_amount_usd,
                         reference_price,
                         fill_price,
-                        config.estimated_fee_bps,
+                        bgb_float::effective_fee_bps(config),
                         &config.quantitative.execution_telemetry,
                     );
                 }

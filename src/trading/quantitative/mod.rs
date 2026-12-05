@@ -10,6 +10,7 @@
 
 pub mod backtest;
 pub mod calibration;
+pub mod maker_grid;
 pub mod portfolio;
 pub mod regime;
 pub mod selection;

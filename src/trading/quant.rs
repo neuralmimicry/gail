@@ -480,7 +480,7 @@ impl QuantMigrationState {
                 continue;
             }
             let round_trip_cost_bps =
-                2.0 * (config.estimated_fee_bps + config.estimated_slippage_bps);
+                2.0 * (super::bgb_float::effective_fee_bps(config) + config.estimated_slippage_bps);
             let candidate_outcomes = pending
                 .predictions
                 .iter()
