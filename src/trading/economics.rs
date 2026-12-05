@@ -53,7 +53,7 @@ pub fn estimate_trade_economics(
         * calibration_multiplier;
     // A markout must cover entering now and eventually unwinding the position.
     let estimated_round_trip_cost_bps =
-        2.0 * (config.estimated_fee_bps + config.estimated_slippage_bps);
+        2.0 * (super::bgb_float::effective_fee_bps(config) + config.estimated_slippage_bps);
     TradeEconomics {
         expected_gross_edge_bps,
         estimated_round_trip_cost_bps,

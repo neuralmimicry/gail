@@ -137,6 +137,11 @@ pub struct ExecutedTrade {
     /// per-trade signal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regime_overlay: Option<OverlayActionKind>,
+    /// Set when another strategy placed the order (`maker_grid`,
+    /// `bgb_fee_float`), so the live-trial watchdog can account it apart from
+    /// the per-trade signal path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
 }
 
 fn trade_identity(trade: &ExecutedTrade) -> String {
@@ -401,6 +406,9 @@ pub struct TradingState {
     /// sizes of the book-level regime overlay.
     #[serde(default)]
     pub regime_overlay: RegimeOverlayState,
+    /// Accounting of the BGB fee float (`trading.bgb_fee_float`).
+    #[serde(default)]
+    pub bgb_float: super::bgb_float::BgbFloatState,
     /// Unacknowledged fail-safe restore (see [`StateRestoreFailure`]).
     /// Cleared when an operator resumes trading.
     #[serde(default)]
@@ -480,6 +488,7 @@ impl TradingState {
             alpha_sleeves: AlphaSleevesState::default(),
             llm_risk_overlay: LlmRiskOverlayState::default(),
             regime_overlay: RegimeOverlayState::default(),
+            bgb_float: super::bgb_float::BgbFloatState::default(),
             state_restore_failure: None,
             unmoved_unreadable_state: None,
             asset_exclusions: None,

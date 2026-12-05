@@ -264,6 +264,7 @@ pub fn build_router_with_alexa(service: GailService, alexa: Arc<AlexaRuntime>) -
         .route("/metrics", get(prometheus_metrics))
         // Trading bridge endpoints
         .route("/v1/trading/status", get(trading_status))
+        .route("/v1/trading/maker-grid", get(trading_maker_grid))
         .route("/v1/trading/portfolio", get(trading_portfolio))
         .route("/v1/trading/positions", get(trading_positions))
         .route("/v1/trading/history", get(trading_history))
@@ -1180,6 +1181,17 @@ async fn prometheus_metrics(State(service): State<GailService>, headers: HeaderM
                 &bridge.config,
             ));
         }
+        if let Ok(grid) = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            bridge.maker_grid.lock(),
+        )
+        .await
+        {
+            rendered.push_str(&crate::trading::maker_grid::prometheus_metrics(
+                &grid,
+                &bridge.config,
+            ));
+        }
     }
     ([(CONTENT_TYPE, "text/plain; version=0.0.4")], rendered).into_response()
 }
@@ -1249,7 +1261,39 @@ pub(crate) async fn trading_status(
                 crate::trading::decision::DecisionEngine::policy_status(&state, &bridge.config);
             response["regime_overlay"] =
                 crate::trading::regime_overlay::status_json(&state, &bridge.config);
+            response["bgb_fee_float"] =
+                crate::trading::bgb_float::status_json(&state.bgb_float, &bridge.config);
+            drop(state);
+            // The grid trial has its own lock; a status read never waits on a
+            // cycle in progress for long.
+            response["maker_grid"] = match tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                bridge.maker_grid.lock(),
+            )
+            .await
+            {
+                Ok(grid) => crate::trading::maker_grid::summary_json(&grid, &bridge.config),
+                Err(_) => json!({ "busy": true }),
+            };
             Json(response).into_response()
+        }
+    }
+}
+
+/// The maker-grid trial: status plus its recent paper and live round trips.
+async fn trading_maker_grid(State(service): State<GailService>, headers: HeaderMap) -> Response {
+    if let Some(err_resp) = require_trading_scope(&service, &headers) {
+        return err_resp;
+    }
+    match service.trading_bridge() {
+        None => trading_unavailable(),
+        Some(bridge) => {
+            let grid = bridge.maker_grid.lock().await;
+            Json(crate::trading::maker_grid::detail_json(
+                &grid,
+                &bridge.config,
+            ))
+            .into_response()
         }
     }
 }

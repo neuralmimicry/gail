@@ -343,7 +343,9 @@ trading:
   market_snapshot_ttl_seconds: 1200
   advisory_ttl_seconds: 120
   max_reprice_drift_bps: 35
-  estimated_fee_bps: 10
+  # Bitget spot fee per side: the account is on the 0.2 % tier (5 Dec 2026).
+  # With trading.bgb_fee_float active the cost model uses 20 % less.
+  estimated_fee_bps: 20
   estimated_slippage_bps: 12
   expected_move_bps: 250
   minimum_net_edge_bps: 15
@@ -510,6 +512,51 @@ trading:
       # POST /v1/trading/config {"regime_overlay_excluded_assets": [...]}
       # replaces this list (admin only; [] excludes nothing).
       excluded_assets: []
+  # Volatility-gated maker grid on its own one-minute loop (independent of the
+  # evaluation loop). Per coin: limit buys rest only while one-hour realised
+  # volatility is at least vol_gate_bps, spaced spacing_sigma_multiple x that
+  # volatility below an anchor; each fill rests a limit sell one spacing
+  # above it; lots older than lot_max_age_minutes (or a close stop_spacings
+  # below the deepest level) sell at market. Paper mode simulates fills on
+  # public one-minute candles (a limit fills only when the price trades
+  # THROUGH it by at least one tick; a shadow book uses 5 bps) and places no
+  # order. Live mode needs mode: live explicitly, operator live permission,
+  # the paper verdict (> readiness_min_net_bps over readiness_min_trades round
+  # trips) unless live_requires_readiness is false; it never switches on by
+  # itself. Status: /v1/trading/status (maker_grid) and /v1/trading/maker-grid.
+  maker_grid:
+    enabled: false
+    mode: paper
+    exchange: bitget
+    assets: []                       # e.g. [BTC, ETH, SOL, SUI, ZEC]
+    vol_gate_bps: 100
+    spacing_sigma_multiple: 3.0
+    spacing_floor_bps: 40
+    levels: 3
+    level_usd: 8                     # clamped into the micro-trade limits
+    inventory_cap_usd: 25            # per coin
+    max_total_inventory_usd: 100
+    lot_max_age_minutes: 1440
+    stop_spacings: 5
+    fee_bps: 20                      # 0.2 % per side
+    bgb_fee_bps: 16                  # 0.16 % paid in BGB
+    daily_loss_limit_usd: 2          # no new buys for the UTC day after this loss
+    readiness_min_trades: 300
+    readiness_min_net_bps: 10
+  # Keep a small BGB float on Bitget so spot fees are paid in BGB at 20 % off.
+  # Turn "pay fees with BGB" on for the account in the Bitget app or website
+  # first (the API switch exists only for unified trading accounts), then set
+  # venue_deduction_enabled. mode: paper only reports the top-ups it would
+  # place. The float is never traded by any other path and the overlay
+  # leaves it alone.
+  bgb_fee_float:
+    enabled: false
+    mode: paper
+    exchange: bitget
+    asset: BGB
+    min_usd: 3
+    target_usd: 5
+    venue_deduction_enabled: false
   research_query_template: "cryptocurrency market sentiment {currency} {exchange} {date}"
   research_index_name: "crypto"
   research_site_hints: ["bloomberg.com", "reuters.com", "cnbc.com"]
