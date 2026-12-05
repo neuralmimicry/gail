@@ -1419,16 +1419,50 @@ async fn trading_get_config(State(service): State<GailService>, headers: HeaderM
 async fn trading_set_config(
     State(service): State<GailService>,
     headers: HeaderMap,
-    Json(overrides): Json<TradingConfigOverride>,
+    Json(mut overrides): Json<TradingConfigOverride>,
 ) -> Response {
     if let Some(err_resp) = require_trading_admin(&service, &headers) {
         return err_resp;
+    }
+    if let Err(error) = overrides.validate() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "message": "config override refused; nothing was changed",
+                "error": error
+            })),
+        )
+            .into_response();
     }
     match service.trading_bridge() {
         None => trading_unavailable(),
         Some(bridge) => {
             {
                 let mut state = bridge.state.0.lock().await;
+                let previous_exclusions = state
+                    .config_overrides
+                    .as_ref()
+                    .and_then(|current| current.regime_overlay_excluded_assets.clone());
+                if previous_exclusions != overrides.regime_overlay_excluded_assets {
+                    state.log(
+                        "info",
+                        "regime_overlay",
+                        match &overrides.regime_overlay_excluded_assets {
+                            Some(excluded) => format!(
+                                "Regime overlay excluded assets set via API: [{}]",
+                                excluded.join(", ")
+                            ),
+                            None => "Regime overlay excluded-assets override cleared via API; \
+                                     the configured list applies"
+                                .to_string(),
+                        },
+                        json!({
+                            "previous": previous_exclusions,
+                            "current": overrides.regime_overlay_excluded_assets,
+                        }),
+                    );
+                }
                 state.config_overrides = Some(overrides);
                 state.log_info("config", "Runtime config overrides updated via API");
             }
@@ -4825,6 +4859,144 @@ mod tests {
         assert!(payload["config"].get("octobot_password").is_none());
         assert!(payload["config"].get("refiner_api_token").is_none());
         assert_eq!(payload["config"]["octobot_base_url"], upstream.uri());
+    }
+
+    #[tokio::test]
+    async fn trading_config_override_validates_and_persists_overlay_exclusions() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&upstream)
+            .await;
+        let directory = tempfile::tempdir().unwrap();
+        let state_path = directory.path().join("state.json");
+        let mut config = GailConfig::default();
+        config.trading.enabled = true;
+        config.trading.admin_client_ids = vec!["test".into()];
+        config.trading.octobot_base_url = upstream.uri();
+        config.trading.refiner_base_url = upstream.uri();
+        config.trading.data_path = state_path.display().to_string();
+        // Loopback only: no venue API, and every file under the temp dir.
+        config.trading.venue_ticker_endpoints = std::collections::HashMap::new();
+        config.trading.venue_asset_metadata_endpoints = std::collections::HashMap::new();
+        config.trading.market_datalake_enabled = false;
+        config.trading.market_datalake_file_path =
+            directory.path().join("lake.jsonl").display().to_string();
+        config.trading.backtesting_enabled = false;
+        config.trading.backtest_data_collection_enabled = false;
+        config.trading.backtest_data_catalog_path =
+            directory.path().join("catalog.json").display().to_string();
+        let service = test_service_with_config(config).await;
+        let bridge = service.trading_bridge().unwrap().clone();
+        let app = build_router(service);
+        let post = |body: Value, token: Option<&str>| {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/v1/trading/config")
+                .header("content-type", "application/json");
+            if let Some(token) = token {
+                request = request.header("authorization", format!("Bearer {token}"));
+            }
+            request
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        // Admin auth comes first, then validation; a refusal changes nothing.
+        let unauthenticated = app
+            .clone()
+            .oneshot(post(
+                json!({"regime_overlay_excluded_assets": ["ZEC"]}),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        for invalid in [json!(["ZEC/USDT"]), json!([""]), json!(["Z", "BTC-1"])] {
+            let (status, payload) = read_response_json(
+                app.clone()
+                    .oneshot(post(
+                        json!({"regime_overlay_excluded_assets": invalid}),
+                        Some("secret"),
+                    ))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+            assert_eq!(payload["ok"], false);
+            assert!(
+                payload["error"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("regime_overlay_excluded_assets:")
+            );
+        }
+        assert!(bridge.state.0.lock().await.config_overrides.is_none());
+
+        let applied = read_json(
+            app.clone()
+                .oneshot(post(
+                    json!({"regime_overlay_excluded_assets": ["zec", "ZEC", "sol"]}),
+                    Some("secret"),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(applied["ok"], true);
+        {
+            let state = bridge.state.0.lock().await;
+            assert_eq!(
+                state
+                    .config_overrides
+                    .as_ref()
+                    .unwrap()
+                    .regime_overlay_excluded_assets,
+                Some(vec!["ZEC".to_string(), "SOL".to_string()])
+            );
+            assert!(state.activity_log.iter().any(|entry| {
+                entry.category == "regime_overlay"
+                    && entry.message == "Regime overlay excluded assets set via API: [ZEC, SOL]"
+            }));
+        }
+        let persisted: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["config_overrides"]["regime_overlay_excluded_assets"],
+            json!(["ZEC", "SOL"])
+        );
+        let read = |uri: &'static str| {
+            Request::builder()
+                .uri(uri)
+                .header("authorization", "Bearer secret")
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let config = read_json(
+            app.clone()
+                .oneshot(read("/v1/trading/config"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            config["overrides"]["regime_overlay_excluded_assets"],
+            json!(["ZEC", "SOL"])
+        );
+        assert_eq!(
+            config["config"]["quantitative"]["regime_overlay"]["excluded_assets"],
+            json!([])
+        );
+        let status = read_json(app.oneshot(read("/v1/trading/status")).await.unwrap()).await;
+        assert_eq!(
+            status["regime_overlay"]["excluded_assets"],
+            json!(["ZEC", "SOL"])
+        );
+        assert_eq!(
+            status["regime_overlay"]["excluded_assets_source"],
+            "runtime_override"
+        );
     }
 
     #[tokio::test]

@@ -502,6 +502,14 @@ trading:
       # within execution_lease_seconds is a duplicate. No other gate changes.
       # Set false to count signal intents only.
       paper_intents_qualify: true
+      # Coins the overlay leaves alone, as base-asset codes in any case
+      # (e.g. [ZEC], not ZEC/USDT): no exit or re-entry orders, any exit
+      # record is dropped, and status shows them as `excluded`. Gail's own
+      # buys of an `off` coin stay blocked. An invalid entry is ignored and
+      # reported, and the overlay falls back to paper mode. At runtime,
+      # POST /v1/trading/config {"regime_overlay_excluded_assets": [...]}
+      # replaces this list (admin only; [] excludes nothing).
+      excluded_assets: []
   research_query_template: "cryptocurrency market sentiment {currency} {exchange} {date}"
   research_index_name: "crypto"
   research_site_hints: ["bloomberg.com", "reuters.com", "cnbc.com"]

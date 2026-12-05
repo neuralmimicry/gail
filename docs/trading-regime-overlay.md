@@ -168,7 +168,9 @@ Buy-and-hold ended at **$223.48**. The rule made 18 switches in that period.
      pre-exit sleeve minus the current holding. Any other OctoBot failure
      stays uncertain and keeps its lease.
    - **Advisory round.** Signal pruning skips coins the overlay is exiting.
-3. **Buys of `off` coins are blocked everywhere.**
+     It does not skip an excluded coin, which the overlay is not exiting
+     (see [Leaving coins alone](#leaving-coins-alone)).
+3. **Buys of `off` coins are blocked everywhere**, excluded coins included.
    - `execute_if_warranted` refuses the buy. This covers primary evaluation,
      discovery and every other path.
    - Discovery leaves `off` coins out of its advisory round. Before it
@@ -232,6 +234,91 @@ Buy-and-hold ended at **$223.48**. The rule made 18 switches in that period.
 
    Overlay orders are kept out of the markout ledger, so provider, symbol and
    ROI calibration describe the per-trade signals only.
+
+## Leaving coins alone
+
+`excluded_assets` names coins the overlay must not trade, such as a coin the
+owner bought by hand. On 4 Dec 2026 the owner bought about $212 of ZEC on the
+exchange website while ZEC was below its 50-day SMA. The overlay picked the
+new holding up at once and queued the whole position for exit in $60 orders,
+which would have undone the owner's decision.
+
+For an excluded coin:
+
+- no exit and no re-entry order is planned, in either mode;
+- an overlay order already planned for it is dropped at execution
+  (`overlay exit of ZEC dropped: ZEC is excluded from the regime overlay`).
+  It never reaches OctoBot and never counts as a paper intent for paper
+  qualification;
+- an exit record it had is dropped at the next review or refresh, with a log
+  line (`ZEC: excluded from the overlay; dropped its exit record …`);
+- its signal is still evaluated and shown;
+- `/v1/trading/status` shows it with `state: excluded`, its regime in
+  `signal`, `excluded: true` and `excluded_reason`, and no `pending` order.
+
+If the exclusion is lifted, the overlay starts afresh from the holding at that
+time: an `off` holding gets a new pre-exit record and is exited, an `on`
+holding is left as it is, and nothing is bought back towards an old sleeve.
+
+What it does not change:
+
+- Gail's own buys of an `off` coin stay blocked whether or not it is excluded,
+  and discovery still leaves it out. An operator override is still not
+  blocked.
+- **Signal pruning can still sell an excluded holding.** With
+  `portfolio_pruning_enabled`, the advisory pruning review treats an excluded
+  coin as it treats any holding when the overlay is off: it may sell it on a
+  bearish composite score through the normal gates. Pruning skips only coins
+  whose exit the overlay owns. The exclusion keeps a coin away from the
+  overlay, not away from Gail.
+- Limits, order sizes, gates, `mode` and the other coins are unchanged. With
+  the list empty (the default) the overlay behaves exactly as before.
+
+**Codes.** Base-asset codes such as `ZEC`, in any case: 1-32 letters or
+digits, at most 64 of them. A pair such as `ZEC/USDT` is not a code. In the
+configuration, an invalid entry is ignored and reported in `config_errors`,
+and the overlay falls back to `mode: paper`, so a mistyped exclusion can never
+let it sell that coin live. Blank entries are skipped.
+
+**In the configuration** (restart needed):
+
+```yaml
+trading:
+  quantitative:
+    regime_overlay:
+      excluded_assets: [ZEC]
+```
+
+The configured list is part of the trading configuration, so changing it opens
+a fresh paper-qualification window, like any other overlay setting.
+
+**At runtime** (no restart): `POST /v1/trading/config` with
+`regime_overlay_excluded_assets`, using a token that may change trading
+settings (`trading` scope and, when `admin_client_ids` is set, an admin client).
+
+- While it is set, it replaces the configured list. `[]` excludes nothing;
+  `null` or leaving it out uses the configured list.
+- The request is refused with HTTP 400, and nothing changes, if an entry is
+  empty or not a code as above, or there are more than 64 entries. Accepted
+  codes are stored upper-case and de-duplicated, persisted with the other
+  overrides in the state file, and logged (category `regime_overlay`).
+- `POST /v1/trading/config` replaces the **whole** override set, as it always
+  has. Send back the current `overrides` from `GET /v1/trading/config` with
+  this field added; otherwise the other overrides, such as a micro-trade
+  minimum raised to the exchange minimum, are cleared.
+- Runtime overrides are not part of the paper-qualification fingerprint, so
+  this does not reset qualification.
+- A backtest auto-tuning trial that is reverted restores the previous tuning
+  profile but keeps the current exclusion list.
+
+```bash
+# TOKEN: a trading-admin bearer token; GAIL: the Gail base URL.
+curl -fsS -H "Authorization: Bearer $TOKEN" "$GAIL/v1/trading/config" \
+  | jq '(.overrides // {}) | .regime_overlay_excluded_assets = ["ZEC"]' > overrides.json
+curl -fsS -X POST -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' --data @overrides.json \
+  "$GAIL/v1/trading/config"
+```
 
 ## Paper qualification
 
@@ -350,6 +437,7 @@ count signal intents only, as before.
 | `data_refresh_seconds` | `900` | Clamped to 60-21,600. |
 | `live_exits_exempt_from_backtest_gate` | unset | Unset means `true` in live mode. It never applies in paper mode. |
 | `paper_intents_qualify` | `true` | Overlay paper intents that passed every read-only execution gate count towards paper qualification. See [Paper qualification](#paper-qualification). |
+| `excluded_assets` | `[]` | Coins the overlay leaves alone. Base-asset codes, any case, 1-32 letters or digits, at most 64. An invalid entry is ignored and reported, and the mode becomes `paper`. The runtime override `regime_overlay_excluded_assets` replaces the list while set. See [Leaving coins alone](#leaving-coins-alone). |
 
 `config_errors` is reported in status and cannot be set. Order limits come from
 the effective `micro_trade_min_usd` and `micro_trade_max_usd`, including any
@@ -407,9 +495,15 @@ quantitative settings keep their defaults when they are omitted.
   - `pending_orders`;
   - `venue_minimum_rejections_total`;
   - `venue_minimum_held_orders` and `venue_minimum_held_usd`: orders held
-    back below the venue minimum, which the pending totals leave out.
+    back below the venue minimum, which the pending totals leave out;
+  - `excluded_assets` (the list in force), `excluded_assets_source`
+    (`config` or `runtime_override`) and `excluded_holdings_usd`, which the
+    pending totals leave out.
 
-  An `assets` list gives each asset's state (`on`, `off` or `unknown`) with:
+  An `assets` list gives each asset's state (`on`, `off`, `unknown`, or
+  `excluded` for a coin the overlay leaves alone) with:
+  - `signal` (`on`, `off` or `unknown`, excluded or not), `excluded` and,
+    for an excluded coin, `excluded_reason`;
   - whether it is held, and the value and exchange of the holding;
   - the close (`price`), `sma` or `trailing_return`, and
     `signal_bar_close_at`;
@@ -440,7 +534,9 @@ quantitative settings keep their defaults when they are omitted.
   - `gail_trading_regime_overlay_exit_orders_total`;
   - `gail_trading_regime_overlay_reentry_orders_total`;
   - `gail_trading_regime_overlay_paper_intents_total`;
-  - `gail_trading_regime_overlay_last_refresh_timestamp_seconds`.
+  - `gail_trading_regime_overlay_last_refresh_timestamp_seconds`;
+  - `gail_trading_regime_overlay_excluded_assets`, the number of excluded
+    coins. `asset_state` still shows an excluded coin's signal.
 
   Suggested alerts:
   - the refresh timestamp falls more than three `data_refresh_seconds`
@@ -463,7 +559,9 @@ quantitative settings keep their defaults when they are omitted.
   history. Rolling back does not undo them, and the next decisions see the
   resulting USDT balance.
 - **Code rollback.** Older builds ignore the `regime_overlay` keys in the
-  configuration and the state file.
+  configuration and the state file. Builds before `excluded_assets` also
+  ignore it and the `regime_overlay_excluded_assets` override, so after such
+  a rollback the overlay manages, and may exit, excluded coins again.
 
 ## First live cycle on 1 Dec 2026
 

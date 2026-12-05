@@ -65,6 +65,12 @@ pub const VENUE_MINIMUM_REGROWTH_FRACTION: f64 = 0.05;
 /// was about $57, so one or two orders leave any current position.
 pub const DEFAULT_EXIT_ORDER_MAX_USD: f64 = 60.0;
 
+/// Most base assets `excluded_assets` (or its runtime override) may name.
+pub const MAX_EXCLUDED_ASSETS: usize = 64;
+
+/// Longest base-asset code accepted in `excluded_assets`.
+pub const MAX_EXCLUDED_ASSET_LEN: usize = 32;
+
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
@@ -190,6 +196,19 @@ pub struct RegimeOverlayConfig {
     /// stays exits-only) and `mode` are unchanged, and every live order still
     /// passes its own gates.
     pub paper_intents_qualify: bool,
+    /// Base assets the overlay leaves alone, as case-insensitive codes such
+    /// as `ZEC` (not pairs). An excluded asset gets no exit and no re-entry
+    /// order, any exit record it had is dropped, and status shows it as
+    /// `excluded`. Its signal is still evaluated and shown, and the buy block
+    /// for `off` assets still applies to Gail's own buys. Default empty: every
+    /// holding is managed. The runtime override
+    /// `regime_overlay_excluded_assets` replaces this list while it is set.
+    ///
+    /// An entry that is not 1-[`MAX_EXCLUDED_ASSET_LEN`] letters or digits,
+    /// or beyond [`MAX_EXCLUDED_ASSETS`], is dropped and reported, and the
+    /// overlay falls back to `paper` mode, so a mistyped exclusion can never
+    /// let it sell the coin live.
+    pub excluded_assets: Vec<String>,
     /// Problems found by [`Self::normalise`]. Read-only: it is reported, never
     /// read from configuration.
     #[serde(skip_deserializing)]
@@ -209,6 +228,7 @@ impl Default for RegimeOverlayConfig {
             data_refresh_seconds: 900,
             live_exits_exempt_from_backtest_gate: None,
             paper_intents_qualify: true,
+            excluded_assets: Vec::new(),
             config_errors: Vec::new(),
         }
     }
@@ -216,8 +236,9 @@ impl Default for RegimeOverlayConfig {
 
 impl RegimeOverlayConfig {
     /// Clamp numbers and fail safe on unrecognised names: an unknown rule or
-    /// cadence disables the overlay, an unknown mode becomes `paper` and an
-    /// unknown re-entry policy becomes `off`.
+    /// cadence disables the overlay, an unknown mode becomes `paper`, an
+    /// unknown re-entry policy becomes `off`, and an invalid `excluded_assets`
+    /// entry is dropped and makes the mode `paper`.
     pub fn normalise(&mut self) {
         self.config_errors.clear();
         if let RegimeRule::Unrecognised(value) = &self.rule {
@@ -244,6 +265,16 @@ impl RegimeOverlayConfig {
             ));
             self.reentry = RegimeReentry::Off;
         }
+        let (excluded, refused) = normalise_excluded_assets(&self.excluded_assets);
+        self.excluded_assets = excluded;
+        if !refused.is_empty() {
+            self.config_errors.push(format!(
+                "excluded_assets: ignored {refused:?} (expected at most {MAX_EXCLUDED_ASSETS} \
+                 base-asset codes of 1-{MAX_EXCLUDED_ASSET_LEN} letters or digits, such as ZEC); \
+                 using paper so a coin meant to be excluded is never sold live"
+            ));
+            self.mode = RegimeOverlayMode::Paper;
+        }
         self.lookback_days = self.lookback_days.clamp(2, 365);
         self.exit_order_max_usd = if self.exit_order_max_usd.is_finite() {
             self.exit_order_max_usd.clamp(1.0, 10_000.0)
@@ -264,6 +295,11 @@ impl RegimeOverlayConfig {
 
     pub fn reentry_enabled(&self) -> bool {
         self.reentry == RegimeReentry::Restore
+    }
+
+    /// Whether the overlay leaves `asset` alone. Case-insensitive.
+    pub fn excludes(&self, asset: &str) -> bool {
+        self.excluded_assets.contains(&asset_key(asset))
     }
 
     /// Completed bars the rule needs before it can say `on` or `off`.
@@ -292,6 +328,61 @@ fn required_bars(rule: &RegimeRule, lookback: usize) -> usize {
         RegimeRule::Tsmom => lookback + 1,
         _ => lookback,
     }
+}
+
+fn valid_excluded_asset(asset: &str) -> bool {
+    !asset.is_empty()
+        && asset.len() <= MAX_EXCLUDED_ASSET_LEN
+        && asset.chars().all(|ch| ch.is_ascii_alphanumeric())
+}
+
+/// Lenient form for configuration: blank entries are skipped, the rest are
+/// trimmed, upper-cased and de-duplicated. Returns the accepted codes and the
+/// refused entries (not letters and digits, too long, or beyond
+/// [`MAX_EXCLUDED_ASSETS`]).
+pub fn normalise_excluded_assets(entries: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut accepted: Vec<String> = Vec::new();
+    let mut refused = Vec::new();
+    for entry in entries {
+        let asset = asset_key(entry);
+        if asset.is_empty() || accepted.contains(&asset) {
+            continue;
+        }
+        if !valid_excluded_asset(&asset) || accepted.len() >= MAX_EXCLUDED_ASSETS {
+            refused.push(entry.trim().chars().take(64).collect());
+            continue;
+        }
+        accepted.push(asset);
+    }
+    (accepted, refused)
+}
+
+/// Strict form for the runtime override: every entry must be a non-empty
+/// code of 1-[`MAX_EXCLUDED_ASSET_LEN`] letters or digits (any case; stored
+/// upper-case and de-duplicated), and there may be at most
+/// [`MAX_EXCLUDED_ASSETS`]. Returns the stored list or why it is refused.
+pub fn validate_excluded_assets(entries: &[String]) -> Result<Vec<String>, String> {
+    if entries.len() > MAX_EXCLUDED_ASSETS {
+        return Err(format!(
+            "at most {MAX_EXCLUDED_ASSETS} assets may be excluded, got {}",
+            entries.len()
+        ));
+    }
+    let mut accepted: Vec<String> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let asset = asset_key(entry);
+        if !valid_excluded_asset(&asset) {
+            let shown = entry.trim().chars().take(64).collect::<String>();
+            return Err(format!(
+                "{shown:?} is not a base-asset code: use 1-{MAX_EXCLUDED_ASSET_LEN} letters or \
+                 digits, such as ZEC (not a pair such as ZEC/USDT)"
+            ));
+        }
+        if !accepted.contains(&asset) {
+            accepted.push(asset);
+        }
+    }
+    Ok(accepted)
 }
 
 // ---------------------------------------------------------------------------
@@ -835,6 +926,9 @@ impl RegimeOverlayState {
     /// * A record made in the other mode is discarded.
     /// * `on` with a record: the record is retired once re-entry is complete,
     ///   or straight away when re-entry is off.
+    /// * An excluded asset never gets a record, and a record it has is
+    ///   dropped: the overlay hands the holding back to its owner, and starts
+    ///   afresh from the holding at that time if the exclusion is lifted.
     pub fn sync_exit_records(
         &mut self,
         holdings: &[OverlayHolding],
@@ -870,6 +964,16 @@ impl RegimeOverlayState {
                 events.push(format!(
                     "{key}: discarded exit record from another overlay mode"
                 ));
+            }
+            if config.excludes(&key) {
+                if let Some(record) = entry.exit.take() {
+                    events.push(format!(
+                        "{key}: excluded from the overlay; dropped its exit record (pre-exit \
+                         ${:.2}, exited ${:.2}, re-entered ${:.2})",
+                        record.pre_exit_value_usd, record.exited_usd, record.reentered_usd
+                    ));
+                }
+                continue;
             }
             match entry.signal() {
                 RegimeSignal::Off => {
@@ -920,8 +1024,8 @@ impl RegimeOverlayState {
     }
 
     /// Staged overlay orders for the current holdings. Pure: it reads state
-    /// and never changes it. An `unknown` asset gets no action, and an order
-    /// the venue minimum holds back is left out.
+    /// and never changes it. An `unknown` or excluded asset gets no action,
+    /// and an order the venue minimum holds back is left out.
     pub fn plan_actions(
         &self,
         holdings: &[OverlayHolding],
@@ -960,6 +1064,9 @@ impl RegimeOverlayState {
             .collect::<BTreeMap<_, _>>();
         let mut actions = Vec::new();
         for (key, entry) in &self.assets {
+            if config.excludes(key) {
+                continue;
+            }
             let holding = holdings_by_asset.get(key).copied();
             match entry.signal() {
                 RegimeSignal::Off => {
@@ -2081,5 +2188,213 @@ mod tests {
         let json = serde_json::to_string(&state).unwrap();
         let restored: RegimeOverlayState = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, state);
+    }
+
+    fn zec(quantity: f64, price: f64) -> OverlayHolding {
+        OverlayHolding {
+            asset: "ZEC".into(),
+            exchange: "binance".into(),
+            quantity,
+            price,
+        }
+    }
+
+    fn excluding(mode: RegimeOverlayMode, assets: &[&str]) -> RegimeOverlayConfig {
+        let mut config = RegimeOverlayConfig {
+            excluded_assets: assets.iter().map(|asset| asset.to_string()).collect(),
+            ..enabled(mode)
+        };
+        config.normalise();
+        config
+    }
+
+    #[test]
+    fn an_excluded_holding_gets_no_exit_and_no_exit_record() {
+        // 4 Dec 2026: the owner bought ~$212 of ZEC by hand while ZEC was
+        // below its 50-day SMA. Listed in any case, it is left alone.
+        for listed in ["ZEC", "zec", " Zec "] {
+            for mode in [RegimeOverlayMode::Paper, RegimeOverlayMode::Live] {
+                let config = excluding(mode.clone(), &[listed]);
+                assert_eq!(config.excluded_assets, vec!["ZEC".to_string()]);
+                assert!(config.config_errors.is_empty());
+                assert!(config.excludes("ZEC") && config.excludes("zec"));
+                assert!(!config.excludes("SOL"));
+                let mut state = RegimeOverlayState::default();
+                state.apply_evaluation("ZEC", None, off_evaluation(), None, T0);
+                state.apply_evaluation("SOL", None, off_evaluation(), None, T0);
+                let holdings = vec![zec(3.0, 70.7), sol(0.8, 71.25)];
+
+                let events = state.sync_exit_records(&holdings, &config, &limits(), T0);
+                assert_eq!(events.len(), 1, "{events:?}");
+                assert!(events[0].starts_with("SOL:"));
+                assert!(state.assets["ZEC"].exit.is_none(), "no ZEC sleeve recorded");
+                let actions = state.plan_actions(&holdings, &config, &limits());
+                assert_eq!(actions.len(), 1);
+                assert_eq!(actions[0].asset, "SOL", "only SOL is exited");
+                assert!(
+                    state
+                        .plan_actions_at(&holdings, &config, &limits(), T0)
+                        .iter()
+                        .all(|action| action.asset != "ZEC")
+                );
+                // Still evaluated: the signal is kept for status and the buy gate.
+                assert_eq!(state.signal_for("ZEC"), RegimeSignal::Off);
+            }
+        }
+    }
+
+    #[test]
+    fn excluding_an_asset_drops_its_exit_record_and_stops_its_reentry() {
+        let managed = enabled(RegimeOverlayMode::Live);
+        let config = excluding(RegimeOverlayMode::Live, &["zec"]);
+        let mut state = RegimeOverlayState::default();
+        state.apply_evaluation("ZEC", None, off_evaluation(), None, T0);
+        let held = [zec(3.0, 70.7)]; // $212.10
+        state.sync_exit_records(&held, &managed, &limits(), T0);
+        assert!(state.assets["ZEC"].exit.is_some());
+        // One $25 exit went through before the owner excluded ZEC.
+        state.record_execution("ZEC", OverlayActionKind::Exit, 25.0, 70.7, false, T0);
+        let held = [zec(3.0 - 25.0 / 70.7, 70.7)];
+        assert_eq!(
+            state.plan_actions(&held, &managed, &limits())[0].stage,
+            2,
+            "a pending exit stage for ZEC"
+        );
+
+        // Excluded: the pending exit is gone at once, and the record is
+        // dropped at the next sync, with a log line saying so.
+        assert!(state.plan_actions(&held, &config, &limits()).is_empty());
+        let events = state.sync_exit_records(&held, &config, &limits(), T0);
+        assert_eq!(events.len(), 1);
+        assert!(events[0].contains("ZEC: excluded from the overlay"));
+        assert!(events[0].contains("exited $25.00"));
+        assert!(state.assets["ZEC"].exit.is_none());
+        assert_eq!(state.retry_after("ZEC"), None);
+
+        // Back on: no re-entry towards the old sleeve, with or without a
+        // record (a record from before the exclusion is never acted on).
+        state.apply_evaluation("ZEC", None, on_evaluation(), None, T0 + DAY_SECONDS);
+        assert!(state.plan_actions(&[], &config, &limits()).is_empty());
+        state.assets.get_mut("ZEC").unwrap().exit = Some(RegimeExitRecord {
+            mode: "live".into(),
+            exchange: "binance".into(),
+            pre_exit_value_usd: 212.1,
+            ..RegimeExitRecord::default()
+        });
+        assert!(
+            !state.plan_actions(&[], &managed, &limits()).is_empty(),
+            "a managed ZEC would be re-bought"
+        );
+        assert!(state.plan_actions(&[], &config, &limits()).is_empty());
+        assert!(
+            state
+                .venue_minimum_held_actions(&[], &config, &limits())
+                .is_empty()
+        );
+        state.sync_exit_records(&[], &config, &limits(), T0);
+        assert!(state.assets["ZEC"].exit.is_none());
+
+        // Lifting the exclusion hands ZEC back: an `off` holding is then
+        // recorded afresh from what is held at that time.
+        state.apply_evaluation("ZEC", None, off_evaluation(), None, T0 + 2.0 * DAY_SECONDS);
+        let events = state.sync_exit_records(&held, &managed, &limits(), T0);
+        assert!(events[0].contains("recorded pre-exit sleeve"));
+        let record = state.assets["ZEC"].exit.as_ref().unwrap();
+        assert!((record.pre_exit_value_usd - (212.1 - 25.0)).abs() < 1e-6);
+        assert_eq!(record.exit_orders, 0);
+    }
+
+    #[test]
+    fn an_empty_or_unrelated_exclusion_list_changes_nothing() {
+        let holdings = vec![zec(3.0, 70.7), sol(0.8, 71.25)];
+        let run = |config: &RegimeOverlayConfig| {
+            let mut state = RegimeOverlayState::default();
+            state.apply_evaluation("ZEC", None, off_evaluation(), None, T0);
+            state.apply_evaluation("SOL", None, off_evaluation(), None, T0);
+            let events = state.sync_exit_records(&holdings, config, &limits(), T0);
+            let actions = state.plan_actions(&holdings, config, &limits());
+            (events, actions, state)
+        };
+        for mode in [RegimeOverlayMode::Paper, RegimeOverlayMode::Live] {
+            let default = enabled(mode.clone());
+            assert!(
+                default.excluded_assets.is_empty(),
+                "nothing excluded by default"
+            );
+            let baseline = run(&default);
+            assert_eq!(baseline.1.len(), 2, "both holdings are exited");
+            assert_eq!(run(&excluding(mode.clone(), &[])), baseline);
+            assert_eq!(run(&excluding(mode.clone(), &["", "  "])), baseline);
+            assert_eq!(run(&excluding(mode.clone(), &["DOGE"])), baseline);
+        }
+        // An omitted key parses as empty.
+        let omitted: RegimeOverlayConfig = serde_yaml::from_str("enabled: true\n").unwrap();
+        assert!(omitted.excluded_assets.is_empty());
+    }
+
+    #[test]
+    fn excluded_assets_config_is_normalised_and_fails_safe() {
+        let mut parsed: RegimeOverlayConfig = serde_yaml::from_str(
+            "enabled: true\nmode: live\nexcluded_assets: [zec, ' ZEC ', Btc, '', 1INCH]\n",
+        )
+        .unwrap();
+        parsed.normalise();
+        assert_eq!(parsed.excluded_assets, vec!["ZEC", "BTC", "1INCH"]);
+        assert!(parsed.config_errors.is_empty());
+        assert!(parsed.is_live(), "a valid list keeps the mode");
+
+        // A pair, a symbol or an overlong code is refused and reported, and
+        // the overlay drops to paper so it cannot sell the coin live.
+        for bad in ["ZEC/USDT", "ZEC-USDT", "Z EC", &"A".repeat(33)] {
+            let mut config = RegimeOverlayConfig {
+                mode: RegimeOverlayMode::Live,
+                excluded_assets: vec!["SOL".into(), bad.to_string()],
+                ..RegimeOverlayConfig::default()
+            };
+            config.normalise();
+            assert_eq!(config.excluded_assets, vec!["SOL"], "{bad}");
+            assert_eq!(config.mode, RegimeOverlayMode::Paper, "{bad}");
+            assert_eq!(config.config_errors.len(), 1);
+            assert!(config.config_errors[0].starts_with("excluded_assets:"));
+        }
+        // The list is bounded.
+        let mut long = RegimeOverlayConfig {
+            mode: RegimeOverlayMode::Live,
+            excluded_assets: (0..=MAX_EXCLUDED_ASSETS)
+                .map(|index| format!("C{index}"))
+                .collect(),
+            ..RegimeOverlayConfig::default()
+        };
+        long.normalise();
+        assert_eq!(long.excluded_assets.len(), MAX_EXCLUDED_ASSETS);
+        assert_eq!(long.mode, RegimeOverlayMode::Paper);
+        assert!(long.config_errors[0].contains(&format!("C{MAX_EXCLUDED_ASSETS}")));
+    }
+
+    #[test]
+    fn the_runtime_exclusion_list_is_validated_strictly() {
+        assert_eq!(
+            validate_excluded_assets(&["zec".into(), "ZEC".into(), " sol ".into()]),
+            Ok(vec!["ZEC".to_string(), "SOL".to_string()])
+        );
+        assert_eq!(validate_excluded_assets(&[]), Ok(Vec::new()));
+        for bad in ["", "  ", "ZEC/USDT", "ZEC_1", "ZÉC", &"A".repeat(33)] {
+            let error = validate_excluded_assets(&["SOL".into(), bad.to_string()]).unwrap_err();
+            assert!(error.contains("is not a base-asset code"), "{bad}: {error}");
+        }
+        let too_many = (0..=MAX_EXCLUDED_ASSETS)
+            .map(|index| format!("C{index}"))
+            .collect::<Vec<_>>();
+        assert!(
+            validate_excluded_assets(&too_many)
+                .unwrap_err()
+                .contains("at most 64")
+        );
+        assert_eq!(
+            validate_excluded_assets(&too_many[..MAX_EXCLUDED_ASSETS])
+                .unwrap()
+                .len(),
+            MAX_EXCLUDED_ASSETS
+        );
     }
 }

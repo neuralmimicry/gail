@@ -11,9 +11,11 @@
 //! * the serial execution owner runs those through `execute_if_warranted` and
 //!   books the result ([`execute`]);
 //! * discovery and execution refuse buys of `off` assets;
+//! * assets the owner excluded ([`effective_overlay`]) get no overlay order;
 //! * `/v1/trading/status` and `/metrics` report the overlay.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashSet},
     path::PathBuf,
     sync::Arc,
@@ -30,7 +32,8 @@ use super::decision::{RegimeOverlayIntent, TradeDecision};
 use super::octobot::{MarketSnapshot, OctobotClient, OctobotPortfolio, VenueMinimumRejection};
 use super::quantitative::regime::{
     DAY_SECONDS, OverlayAction, OverlayActionKind, OverlayHolding, OverlayLimits, RegimeEvaluation,
-    RegimeOverlayState, RegimeSignal, RegimeSwitch, evaluate_regime,
+    RegimeOverlayConfig, RegimeOverlayState, RegimeSignal, RegimeSwitch, evaluate_regime,
+    normalise_excluded_assets,
 };
 use super::state::{SharedTradingState, TradeAction, TradingState};
 use super::venue_candles::VenueCandleClient;
@@ -110,6 +113,46 @@ pub(super) fn overlay_limits(state: &TradingState, config: &TradingConfig) -> Ov
     }
 }
 
+/// The runtime `regime_overlay_excluded_assets` override, when the owner set
+/// one.
+fn excluded_assets_override(state: &TradingState) -> Option<&Vec<String>> {
+    state
+        .config_overrides
+        .as_ref()
+        .and_then(|overrides| overrides.regime_overlay_excluded_assets.as_ref())
+}
+
+/// The overlay configuration in force: `trading.quantitative.regime_overlay`
+/// with the runtime `regime_overlay_excluded_assets` override, while it is
+/// set, in place of `excluded_assets`. Nothing else differs, so `mode` and
+/// every other setting read from the static configuration agree with it.
+pub(super) fn effective_overlay<'a>(
+    state: &TradingState,
+    config: &'a TradingConfig,
+) -> Cow<'a, RegimeOverlayConfig> {
+    let overlay = &config.quantitative.regime_overlay;
+    match excluded_assets_override(state) {
+        // The API validates the override; a hand-edited state file is only
+        // normalised, and an invalid entry is ignored.
+        Some(entries) => Cow::Owned(RegimeOverlayConfig {
+            excluded_assets: normalise_excluded_assets(entries).0,
+            ..overlay.clone()
+        }),
+        None => Cow::Borrowed(overlay),
+    }
+}
+
+/// Why the overlay leaves an excluded asset alone, for status and logs.
+fn exclusion_reason(state: &TradingState) -> &'static str {
+    if excluded_assets_override(state).is_some() {
+        "excluded by the runtime override regime_overlay_excluded_assets: the overlay places no \
+         exit or re-entry order for it"
+    } else {
+        "excluded by trading.quantitative.regime_overlay.excluded_assets: the overlay places no \
+         exit or re-entry order for it"
+    }
+}
+
 fn current_holdings(state: &TradingState) -> Vec<OverlayHolding> {
     state
         .current_portfolio
@@ -127,15 +170,38 @@ pub(super) async fn actions_pending(config: &TradingConfig, state: &SharedTradin
     }
     let current = state.0.lock().await;
     let limits = overlay_limits(&current, config);
+    let overlay = effective_overlay(&current, config);
     !current
         .regime_overlay
-        .plan_actions_at(&current_holdings(&current), overlay, &limits, now_ts())
+        .plan_actions_at(&current_holdings(&current), &overlay, &limits, now_ts())
         .is_empty()
 }
 
-/// Assets whose exit the overlay owns. Signal-based pruning skips them, so a
-/// slow advisory round is not spent on a holding the rule is already selling.
+/// Assets whose exit the overlay owns: `off` and not excluded. Signal-based
+/// pruning skips them, so a slow advisory round is not spent on a holding the
+/// rule is already selling. An excluded holding is not the overlay's, so
+/// pruning treats it as it would with the overlay off.
 pub(super) async fn overlay_managed_assets(
+    config: &TradingConfig,
+    state: &SharedTradingState,
+) -> HashSet<String> {
+    if !config.quantitative.regime_overlay.enabled {
+        return HashSet::new();
+    }
+    let current = state.0.lock().await;
+    let overlay = effective_overlay(&current, config);
+    current
+        .regime_overlay
+        .assets
+        .iter()
+        .filter(|(asset, entry)| entry.signal() == RegimeSignal::Off && !overlay.excludes(asset))
+        .map(|(asset, _)| asset.clone())
+        .collect()
+}
+
+/// Assets the overlay has `off`, excluded ones included: their buys are
+/// blocked, so discovery leaves them out of its advisory round.
+pub(super) async fn overlay_off_assets(
     config: &TradingConfig,
     state: &SharedTradingState,
 ) -> HashSet<String> {
@@ -341,9 +407,10 @@ pub(super) async fn refresh(
                 .push(log_switch(&mut current, &switch, config));
         }
     }
+    let effective = effective_overlay(&current, config);
     let events = current
         .regime_overlay
-        .sync_exit_records(&holdings, overlay, &limits, now);
+        .sync_exit_records(&holdings, &effective, &limits, now);
     for event in events {
         info!("trading: regime overlay {event}");
         current.log(
@@ -442,12 +509,14 @@ pub(super) async fn plan_decisions(
     let draft = {
         let mut current = state.0.lock().await;
         let limits = overlay_limits(&current, config);
+        let effective = effective_overlay(&current, config);
         let now = now_ts();
         // Record pre-exit sleeves for holdings that turned `off` since the
-        // last refresh, so every planned exit is booked against a record.
+        // last refresh, so every planned exit is booked against a record, and
+        // drop the records of assets the owner has since excluded.
         for event in current
             .regime_overlay
-            .sync_exit_records(&holdings, overlay, &limits, now)
+            .sync_exit_records(&holdings, &effective, &limits, now)
         {
             current.log(
                 "info",
@@ -458,7 +527,7 @@ pub(super) async fn plan_decisions(
         }
         current
             .regime_overlay
-            .plan_actions_at(&holdings, overlay, &limits, now)
+            .plan_actions_at(&holdings, &effective, &limits, now)
     };
     if draft.is_empty() {
         return Vec::new();
@@ -514,9 +583,11 @@ pub(super) async fn plan_decisions(
     let (actions, intents) = {
         let current = state.0.lock().await;
         let limits = overlay_limits(&current, config);
-        let actions = current
-            .regime_overlay
-            .plan_actions_at(&repriced, overlay, &limits, now_ts());
+        let effective = effective_overlay(&current, config);
+        let actions =
+            current
+                .regime_overlay
+                .plan_actions_at(&repriced, &effective, &limits, now_ts());
         let intents = actions
             .iter()
             .map(|action| {
@@ -693,9 +764,10 @@ pub(super) async fn buy_block_reason(
 }
 
 /// Execution-time check for every decision. Returns why it must not run:
-/// a non-overlay buy of an `off` asset, or an overlay order whose signal
-/// changed (or whose overlay was disabled) since it was planned. Operator
-/// overrides are never blocked; a buy of an `off` asset is logged instead.
+/// a non-overlay buy of an `off` asset, or an overlay order whose asset was
+/// excluded, or whose signal changed (or whose overlay was disabled), since
+/// it was planned. Operator overrides are never blocked; a buy of an `off`
+/// asset is logged instead.
 pub(super) async fn execution_block_reason(
     config: &TradingConfig,
     state: &SharedTradingState,
@@ -708,7 +780,21 @@ pub(super) async fn execution_block_reason(
         return intent.map(|_| "regime overlay is disabled; overlay order dropped".to_string());
     }
     let asset = symbol_base_asset(&decision.symbol)?.to_ascii_uppercase();
-    let signal = state.0.lock().await.regime_overlay.signal_for(&asset);
+    let (signal, excluded) = {
+        let current = state.0.lock().await;
+        (
+            current.regime_overlay.signal_for(&asset),
+            effective_overlay(&current, config).excludes(&asset),
+        )
+    };
+    if let Some(intent) = intent
+        && excluded
+    {
+        return Some(format!(
+            "overlay {} of {asset} dropped: {asset} is excluded from the regime overlay",
+            intent.kind.as_str()
+        ));
+    }
     match intent.map(|intent| intent.kind) {
         Some(OverlayActionKind::Exit) => (signal != RegimeSignal::Off).then(|| {
             format!(
@@ -928,7 +1014,8 @@ fn record_venue_minimum_rejection(
 
 /// `regime_overlay` section of `/v1/trading/status`.
 pub fn status_json(state: &TradingState, config: &TradingConfig) -> Value {
-    let overlay = &config.quantitative.regime_overlay;
+    let overlay = effective_overlay(state, config);
+    let overlay = overlay.as_ref();
     let holdings = current_holdings(state);
     let limits = overlay_limits(state, config);
     let actions = state
@@ -941,6 +1028,7 @@ pub fn status_json(state: &TradingState, config: &TradingConfig) -> Value {
         .iter()
         .map(|holding| (holding.asset.clone(), holding))
         .collect::<BTreeMap<_, _>>();
+    let excluded_reason = exclusion_reason(state);
     let assets = state
         .regime_overlay
         .assets
@@ -948,10 +1036,15 @@ pub fn status_json(state: &TradingState, config: &TradingConfig) -> Value {
         .map(|(asset, entry)| {
             let holding = held.get(asset);
             let pending = actions.iter().find(|action| &action.asset == asset);
+            let excluded = overlay.excludes(asset);
             json!({
                 "asset": asset,
                 "symbol": entry.symbol,
-                "state": entry.signal().as_str(),
+                // `excluded` wins: the overlay acts on nothing else for it.
+                "state": if excluded { "excluded" } else { entry.signal().as_str() },
+                "signal": entry.signal().as_str(),
+                "excluded": excluded,
+                "excluded_reason": excluded.then_some(excluded_reason),
                 "held": holding.is_some(),
                 "holding_usd": holding.map(|holding| holding.value_usd()),
                 "holding_exchange": holding.map(|holding| holding.exchange.clone()),
@@ -1000,6 +1093,17 @@ pub fn status_json(state: &TradingState, config: &TradingConfig) -> Value {
         "data_refresh_seconds": overlay.data_refresh_seconds,
         "live_exits_exempt_from_backtest_gate": overlay.exits_exempt_from_backtest_gate(),
         "paper_intents_qualify": overlay.paper_intents_qualify,
+        "excluded_assets": overlay.excluded_assets,
+        "excluded_assets_source": if excluded_assets_override(state).is_some() {
+            "runtime_override"
+        } else {
+            "config"
+        },
+        "excluded_holdings_usd": holdings
+            .iter()
+            .filter(|holding| overlay.excludes(&holding.asset))
+            .map(OverlayHolding::value_usd)
+            .sum::<f64>(),
         "config_errors": overlay.config_errors,
         "min_order_usd": limits.min_order_usd,
         "entry_order_max_usd": limits.entry_order_max_usd,
@@ -1034,7 +1138,8 @@ fn metric_label(value: &str) -> String {
 /// `gail_trading_regime_overlay_last_refresh_timestamp_seconds` falling more
 /// than a few refresh intervals behind while the overlay is enabled.
 pub fn prometheus_metrics(state: &TradingState, config: &TradingConfig) -> String {
-    let overlay = &config.quantitative.regime_overlay;
+    let overlay = effective_overlay(state, config);
+    let overlay = overlay.as_ref();
     let overlay_state: &RegimeOverlayState = &state.regime_overlay;
     let mut out = String::new();
     out.push_str("# HELP gail_trading_regime_overlay_enabled Regime overlay enabled (1) or not (0), by mode.\n# TYPE gail_trading_regime_overlay_enabled gauge\n");
@@ -1122,6 +1227,12 @@ pub fn prometheus_metrics(state: &TradingState, config: &TradingConfig) -> Strin
             "gauge",
             "Unix time of the last daily-bar refresh; 0 if none.",
             overlay_state.last_refresh_at.unwrap_or(0.0),
+        ),
+        (
+            "gail_trading_regime_overlay_excluded_assets",
+            "gauge",
+            "Assets the overlay leaves alone (excluded_assets or its runtime override).",
+            overlay.excluded_assets.len() as f64,
         ),
     ] {
         out.push_str(&format!(
@@ -2732,6 +2843,297 @@ mod tests {
         assert!((holdings[0].value_usd() - 57.0).abs() < 1e-9);
     }
 
+    /// The overlay fixture with `excluded` in `excluded_assets`.
+    fn excluding_config(
+        server: &MockServer,
+        storage: &tempfile::TempDir,
+        mode: RegimeOverlayMode,
+        excluded: &[&str],
+    ) -> TradingConfig {
+        let mut config = overlay_config(server, storage, mode);
+        config.quantitative.regime_overlay.excluded_assets =
+            excluded.iter().map(|asset| asset.to_string()).collect();
+        config.normalize();
+        assert!(config.quantitative.regime_overlay.config_errors.is_empty());
+        config
+    }
+
+    fn status_asset<'a>(status: &'a Value, asset: &str) -> &'a Value {
+        status["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["asset"] == asset)
+            .unwrap()
+    }
+
+    async fn set_runtime_exclusions(state: &SharedTradingState, excluded: Option<&[&str]>) {
+        let mut overrides = crate::trading::config::TradingConfigOverride {
+            regime_overlay_excluded_assets: excluded
+                .map(|assets| assets.iter().map(|asset| asset.to_string()).collect()),
+            ..Default::default()
+        };
+        overrides.validate().unwrap();
+        state.0.lock().await.config_overrides = Some(overrides);
+    }
+
+    #[tokio::test]
+    async fn an_excluded_holding_is_left_alone_and_reported_as_excluded() {
+        // 4 Dec 2026: the owner bought ZEC by hand while it was below its
+        // 50-day SMA; the overlay queued it for exit in $60 chunks.
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = excluding_config(&server, &storage, RegimeOverlayMode::Live, &["zec"]);
+        assert_eq!(
+            config.quantitative.regime_overlay.excluded_assets,
+            vec!["ZEC".to_string()]
+        );
+        assert!(config.quantitative.regime_overlay.is_live());
+        mount_octobot_book(&server, 0, &["BTC", "ZEC"]).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        let portfolio = book_portfolio(&["BTC", "ZEC"]);
+        state.0.lock().await.current_portfolio = Some(portfolio.clone());
+        set_signal(&state, "ZEC", RegimeSignal::Off).await;
+
+        // ZEC alone is off: nothing for the overlay to do.
+        set_signal(&state, "BTC", RegimeSignal::On).await;
+        assert!(!actions_pending(&config, &state).await);
+        assert!(
+            plan_decisions(&config, &state, &client, &portfolio)
+                .await
+                .is_empty()
+        );
+
+        set_signal(&state, "BTC", RegimeSignal::Off).await;
+        assert!(actions_pending(&config, &state).await);
+        assert_eq!(
+            overlay_managed_assets(&config, &state).await,
+            HashSet::from(["BTC".to_string()]),
+            "signal pruning treats ZEC as it would with the overlay off"
+        );
+        assert_eq!(
+            overlay_off_assets(&config, &state).await,
+            HashSet::from(["BTC".to_string(), "ZEC".to_string()]),
+            "discovery still leaves out every off asset"
+        );
+        let decisions = plan_decisions(&config, &state, &client, &portfolio).await;
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].symbol, "BTC/USDT");
+        {
+            let current = state.0.lock().await;
+            assert!(current.regime_overlay.assets["ZEC"].exit.is_none());
+            assert!(current.regime_overlay.assets["BTC"].exit.is_some());
+        }
+
+        let current = state.0.lock().await;
+        let status = status_json(&current, &config);
+        assert_eq!(status["excluded_assets"], json!(["ZEC"]));
+        assert_eq!(status["excluded_assets_source"], "config");
+        assert_eq!(status["excluded_holdings_usd"], 100.0);
+        assert_eq!(status["pending_orders"], 1);
+        assert_eq!(status["pending_exit_usd"], 100.0, "BTC only");
+        let zec = status_asset(&status, "ZEC");
+        assert_eq!(zec["state"], "excluded");
+        assert_eq!(zec["signal"], "off");
+        assert_eq!(zec["excluded"], true);
+        assert!(
+            zec["excluded_reason"]
+                .as_str()
+                .unwrap()
+                .contains("trading.quantitative.regime_overlay.excluded_assets")
+        );
+        assert_eq!(zec["held"], true);
+        assert_eq!(zec["holding_usd"], 100.0);
+        assert_eq!(zec["sma"], 55_000.0, "the signal is still shown");
+        assert!(zec["pending"].is_null());
+        assert!(zec["exit_record"].is_null());
+        let btc = status_asset(&status, "BTC");
+        assert_eq!(btc["state"], "off");
+        assert_eq!(btc["excluded"], false);
+        assert!(btc["excluded_reason"].is_null());
+        assert_eq!(btc["pending"]["kind"], "exit");
+
+        let metrics = prometheus_metrics(&current, &config);
+        assert!(metrics.contains("gail_trading_regime_overlay_excluded_assets 1\n"));
+        assert!(metrics.contains("gail_trading_regime_overlay_pending_usd{kind=\"exit\"} 100\n"));
+        assert!(metrics.contains("gail_trading_regime_overlay_asset_state{asset=\"ZEC\"} 0\n"));
+        drop(current);
+        assert_eq!(order_posts(&server).await, 0);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_queued_overlay_order_for_an_excluded_asset_is_dropped_and_never_counts() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = overlay_config(&server, &storage, RegimeOverlayMode::Paper);
+        mount_octobot_book(&server, 0, &["ZEC"]).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        state.0.lock().await.current_portfolio = Some(book_portfolio(&["ZEC"]));
+        start_exits(&state, &config, &["ZEC"]).await;
+
+        // Managed: the first staged paper exit counts as an intent.
+        let first =
+            staged_overlay_order("ZEC", OverlayActionKind::Exit, RegimeOverlayMode::Paper, 1);
+        let outcome = execute(&client, &first, &state, &config, None).await;
+        assert!(
+            matches!(outcome, ExecutionOutcome::Paper { .. }),
+            "{outcome:?}"
+        );
+        let (intents, paper_total) = {
+            let current = state.0.lock().await;
+            (
+                current.paper_qualification.validated_intents,
+                current.regime_overlay.paper_intents_total,
+            )
+        };
+        assert_eq!((intents, paper_total), (1, 1));
+
+        // The owner excludes ZEC (lower case) at runtime while stage 2 is
+        // queued: it is dropped at execution and is no evidence.
+        set_runtime_exclusions(&state, Some(&["zec"])).await;
+        for (kind, stage) in [
+            (OverlayActionKind::Exit, 2),
+            (OverlayActionKind::Reentry, 1),
+        ] {
+            let queued = staged_overlay_order("ZEC", kind, RegimeOverlayMode::Paper, stage);
+            let outcome = execute(&client, &queued, &state, &config, None).await;
+            assert_eq!(outcome, ExecutionOutcome::NotExecuted, "{kind:?}");
+        }
+        {
+            let current = state.0.lock().await;
+            assert_eq!(current.paper_qualification.validated_intents, intents);
+            assert_eq!(current.regime_overlay.paper_intents_total, paper_total);
+            assert_eq!(current.regime_overlay.exit_orders_total, 1);
+            assert_eq!(current.regime_overlay.reentry_orders_total, 0);
+            assert!(current.activity_log.iter().any(|entry| {
+                entry.category == "regime_overlay"
+                    && entry
+                        .message
+                        .contains("overlay exit of ZEC dropped: ZEC is excluded")
+            }));
+            assert!(current.activity_log.iter().any(|entry| {
+                entry
+                    .message
+                    .contains("overlay reentry of ZEC dropped: ZEC is excluded")
+            }));
+        }
+        // The next review plans nothing for ZEC and drops its exit record.
+        assert!(!actions_pending(&config, &state).await);
+        assert!(
+            plan_decisions(&config, &state, &client, &book_portfolio(&["ZEC"]))
+                .await
+                .is_empty()
+        );
+        let current = state.0.lock().await;
+        assert!(current.regime_overlay.assets["ZEC"].exit.is_none());
+        assert!(current.activity_log.iter().any(|entry| {
+            entry
+                .message
+                .contains("ZEC: excluded from the overlay; dropped its exit record")
+        }));
+        drop(current);
+
+        // The exclusion changes no other gate: a signal sell of ZEC is not the
+        // overlay's to stop, and Gail's own buy of an off ZEC stays blocked.
+        let sell = TradeDecision {
+            symbol: "ZEC/USDT".into(),
+            ..signal_order(TradeAction::Sell)
+        };
+        assert!(
+            execution_block_reason(&config, &state, &sell, "sell")
+                .await
+                .is_none()
+        );
+        let buy = TradeDecision {
+            symbol: "ZEC/USDT".into(),
+            ..signal_order(TradeAction::Buy)
+        };
+        let reason = execution_block_reason(&config, &state, &buy, "buy").await;
+        assert!(reason.unwrap().contains("buy of ZEC blocked"));
+        assert_eq!(order_posts(&server).await, 0, "paper mode never orders");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn the_runtime_override_replaces_the_configured_exclusions() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = excluding_config(&server, &storage, RegimeOverlayMode::Paper, &["ZEC"]);
+        let state = SharedTradingState::new(100, 100);
+        state.0.lock().await.current_portfolio = Some(book_portfolio(&["BTC", "ZEC"]));
+        set_signal(&state, "BTC", RegimeSignal::Off).await;
+        set_signal(&state, "ZEC", RegimeSignal::Off).await;
+        let managed = |assets: &[&str]| {
+            assets
+                .iter()
+                .map(|asset| asset.to_string())
+                .collect::<HashSet<_>>()
+        };
+        let read_status = || async { status_json(&*state.0.lock().await, &config) };
+
+        // Configured list; an override without the field keeps it.
+        for overrides in [None, Some(None)] {
+            if let Some(excluded) = overrides {
+                set_runtime_exclusions(&state, excluded).await;
+            }
+            assert_eq!(
+                overlay_managed_assets(&config, &state).await,
+                managed(&["BTC"])
+            );
+            let status = read_status().await;
+            assert_eq!(status["excluded_assets_source"], "config");
+            assert_eq!(status_asset(&status, "ZEC")["state"], "excluded");
+        }
+
+        // `[]` excludes nothing, whatever the configuration lists.
+        set_runtime_exclusions(&state, Some(&[])).await;
+        assert_eq!(
+            overlay_managed_assets(&config, &state).await,
+            managed(&["BTC", "ZEC"])
+        );
+        let status = read_status().await;
+        assert_eq!(status["excluded_assets"], json!([]));
+        assert_eq!(status["excluded_assets_source"], "runtime_override");
+        assert_eq!(status_asset(&status, "ZEC")["state"], "off");
+        assert_eq!(status["pending_orders"], 2);
+
+        // A different list replaces it.
+        set_runtime_exclusions(&state, Some(&["btc"])).await;
+        assert_eq!(
+            overlay_managed_assets(&config, &state).await,
+            managed(&["ZEC"])
+        );
+        let status = read_status().await;
+        assert_eq!(status["excluded_assets"], json!(["BTC"]));
+        let btc = status_asset(&status, "BTC");
+        assert_eq!(btc["state"], "excluded");
+        assert!(
+            btc["excluded_reason"]
+                .as_str()
+                .unwrap()
+                .contains("runtime override regime_overlay_excluded_assets")
+        );
+        assert_eq!(status_asset(&status, "ZEC")["pending"]["kind"], "exit");
+
+        // A hand-edited state file is normalised: invalid entries are ignored.
+        state
+            .0
+            .lock()
+            .await
+            .config_overrides
+            .as_mut()
+            .unwrap()
+            .regime_overlay_excluded_assets = Some(vec!["zec".into(), "BTC/USDT".into()]);
+        assert_eq!(
+            overlay_managed_assets(&config, &state).await,
+            managed(&["BTC"])
+        );
+        assert_eq!(read_status().await["excluded_assets"], json!(["ZEC"]));
+    }
+
     #[test]
     fn repository_config_documents_the_overlay_with_safe_defaults() {
         let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/gail.yaml"))
@@ -2754,6 +3156,10 @@ mod tests {
         assert!(
             raw.contains("paper_intents_qualify:"),
             "gail.yaml documents the qualification switch"
+        );
+        assert!(
+            parsed.excluded_assets.is_empty() && raw.contains("excluded_assets:"),
+            "gail.yaml documents the exclusion list, empty"
         );
         assert!(parsed.config_errors.is_empty());
 

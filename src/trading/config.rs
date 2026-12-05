@@ -846,4 +846,21 @@ pub struct TradingConfigOverride {
     pub decision_roi_feedback_max_confidence_boost: Option<f64>,
     pub target_exchanges: Option<Vec<String>>,
     pub target_currencies: Option<Vec<String>>,
+    /// Replaces `trading.quantitative.regime_overlay.excluded_assets` while
+    /// set: the base assets the regime overlay leaves alone. `[]` excludes
+    /// nothing, even if the configuration lists assets; unset (`null` or
+    /// omitted) uses the configuration. Checked by [`Self::validate`].
+    pub regime_overlay_excluded_assets: Option<Vec<String>>,
+}
+
+impl TradingConfigOverride {
+    /// Check an override sent to `POST /v1/trading/config` and normalise it
+    /// in place. Returns why it is refused; nothing is stored then.
+    pub fn validate(&mut self) -> Result<(), String> {
+        if let Some(entries) = self.regime_overlay_excluded_assets.as_mut() {
+            *entries = super::quantitative::regime::validate_excluded_assets(entries)
+                .map_err(|error| format!("regime_overlay_excluded_assets: {error}"))?;
+        }
+        Ok(())
+    }
 }

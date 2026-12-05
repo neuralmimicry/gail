@@ -281,6 +281,7 @@ and a matching in-progress count.
 | `trading.quantitative.regime_overlay.reentry` | `restore` | Re-buy up to the recorded pre-exit size when back `on`; `off` disables. |
 | `trading.quantitative.regime_overlay.data_refresh_seconds` | `900` | Daily-bar refresh interval (clamped 60-21,600). |
 | `trading.quantitative.regime_overlay.live_exits_exempt_from_backtest_gate` | unset (`true` when live) | Live overlay exits skip the backtest-profitability gate. |
+| `trading.quantitative.regime_overlay.excluded_assets` | `[]` | Coins the overlay leaves alone (no exit, no re-entry, shown as `excluded`); runtime override `regime_overlay_excluded_assets`. See [Leaving coins alone](trading-regime-overlay.md#leaving-coins-alone). |
 
 Environment overrides are available as
 `GAIL_PROMPT_COMPACTION_ENABLED`, `GAIL_LOCAL_CONTEXT_WINDOW_TOKENS`,

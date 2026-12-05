@@ -655,6 +655,132 @@ mod tests {
         assert!(ov.decision_roi_feedback_max_confidence_boost.is_none());
         assert!(ov.target_exchanges.is_none());
         assert!(ov.target_currencies.is_none());
+        assert!(ov.regime_overlay_excluded_assets.is_none());
+    }
+
+    #[test]
+    fn regime_overlay_exclusion_override_is_validated_and_normalised() {
+        let mut ov: TradingConfigOverride = serde_json::from_value(serde_json::json!({
+            "micro_trade_max_usd": 20.0,
+            "regime_overlay_excluded_assets": ["zec", " ZEC ", "Sol"]
+        }))
+        .unwrap();
+        ov.validate().unwrap();
+        assert_eq!(
+            ov.regime_overlay_excluded_assets,
+            Some(vec!["ZEC".to_string(), "SOL".to_string()])
+        );
+        assert_eq!(ov.micro_trade_max_usd, Some(20.0), "other fields untouched");
+
+        // Unset and empty are both valid, and differ: empty excludes nothing.
+        let mut unset = TradingConfigOverride::default();
+        assert!(unset.validate().is_ok());
+        assert_eq!(unset.regime_overlay_excluded_assets, None);
+        let mut empty = TradingConfigOverride {
+            regime_overlay_excluded_assets: Some(Vec::new()),
+            ..TradingConfigOverride::default()
+        };
+        assert!(empty.validate().is_ok());
+        assert_eq!(empty.regime_overlay_excluded_assets, Some(Vec::new()));
+
+        for bad in [
+            serde_json::json!(["ZEC/USDT"]),
+            serde_json::json!([""]),
+            serde_json::json!(["ZEC", "BTC USDT"]),
+            serde_json::json!(["A".repeat(33)]),
+            serde_json::json!((0..65).map(|index| format!("C{index}")).collect::<Vec<_>>()),
+        ] {
+            let mut ov: TradingConfigOverride = serde_json::from_value(
+                serde_json::json!({ "regime_overlay_excluded_assets": bad.clone() }),
+            )
+            .unwrap();
+            let error = ov.validate().unwrap_err();
+            assert!(
+                error.starts_with("regime_overlay_excluded_assets:"),
+                "{bad}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reverted_tuning_trial_keeps_the_owners_overlay_exclusions() {
+        use crate::trading::backtest::{ApproachAssessment, BacktestSummary};
+        use crate::trading::state::TradingState;
+
+        fn summary(ts: f64, profit: f64, assessment: ApproachAssessment) -> BacktestSummary {
+            BacktestSummary {
+                run_at: ts,
+                assessment,
+                profitability_pct: Some(profit),
+                market_avg_pct: Some(0.0),
+                beats_market: Some(profit > 0.0),
+                total_trades: 8,
+                errors_count: 0,
+                symbols: vec!["BTC/USDT".to_string()],
+                notes: "test".to_string(),
+                run_id: None,
+            }
+        }
+
+        // Excluded before the trial, during the trial, and cleared during it.
+        for (before, during) in [
+            (Some(vec!["ZEC".to_string()]), None::<Option<Vec<String>>>),
+            (None, Some(Some(vec!["ZEC".to_string()]))),
+            (Some(vec!["ZEC".to_string()]), Some(None)),
+        ] {
+            let config = TradingConfig::default();
+            let mut state = TradingState::new(200, 200);
+            state.config_overrides = before.clone().map(|excluded| TradingConfigOverride {
+                regime_overlay_excluded_assets: Some(excluded),
+                ..TradingConfigOverride::default()
+            });
+            let mut ts = 2_000.0;
+            for profit in [-2.6, -2.3, -2.1, -1.9, -1.8] {
+                state.record_backtest(summary(ts, profit, ApproachAssessment::Marginal));
+                ts += 1.0;
+            }
+            let latest = state.backtest_history.back().cloned().unwrap();
+            crate::trading::apply_backtest_auto_tuning(&config, &mut state, &latest);
+            assert!(state.backtest_auto_tune.active_trial.is_some());
+            assert_eq!(
+                state
+                    .config_overrides
+                    .as_ref()
+                    .and_then(|ov| ov.regime_overlay_excluded_assets.clone()),
+                before,
+                "the trial candidate carries the exclusions"
+            );
+            let expected = match &during {
+                Some(changed) => {
+                    state
+                        .config_overrides
+                        .as_mut()
+                        .unwrap()
+                        .regime_overlay_excluded_assets = changed.clone();
+                    changed.clone()
+                }
+                None => before.clone(),
+            };
+
+            for profit in [-2.5, -2.7] {
+                let validation = summary(ts, profit, ApproachAssessment::Unprofitable);
+                ts += 1.0;
+                state.record_backtest(validation.clone());
+                crate::trading::apply_backtest_auto_tuning(&config, &mut state, &validation);
+            }
+
+            assert!(state.backtest_auto_tune.active_trial.is_none(), "reverted");
+            let overrides = state.config_overrides.clone().unwrap_or_default();
+            assert_eq!(overrides.regime_overlay_excluded_assets, expected);
+            assert_eq!(
+                TradingConfigOverride {
+                    regime_overlay_excluded_assets: None,
+                    ..overrides
+                },
+                TradingConfigOverride::default(),
+                "the tuning profile itself is reverted"
+            );
+        }
     }
 
     #[test]
