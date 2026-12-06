@@ -399,16 +399,30 @@ impl TradingAdvisor {
             let service = self.service.clone();
             let advisory_score = provider_advisor_score(&profile);
             join_set.spawn(async move {
+                // direct_complete refuses a trained model that has not passed
+                // comparative validation for the active snapshot before any
+                // work is done. Selecting one spends an advisor slot on a
+                // certain failure, and each failure lowers the round's
+                // coverage (so its confidence) and marks it partial evidence.
+                if !service.trained_candidate_is_admitted(&profile).await {
+                    debug!(
+                        provider = %profile.name,
+                        model = ?profile.model,
+                        "trading: skipping trained provider not admitted for the active snapshot"
+                    );
+                    return None;
+                }
                 let (profile, runtime_score, healthy) = service
                     .provider_runtime_routing_score(profile, "trading", "assistant")
                     .await;
-                (profile, advisory_score + runtime_score, healthy)
+                Some((profile, advisory_score + runtime_score, healthy))
             });
         }
         let mut ranked = Vec::new();
         while let Some(result) = join_set.join_next().await {
             match result {
-                Ok(item) => ranked.push(item),
+                Ok(Some(item)) => ranked.push(item),
+                Ok(None) => {}
                 Err(error) => {
                     debug!(error = %error, "trading: provider ranking task failed");
                 }
@@ -2254,6 +2268,51 @@ mod tests {
             1
         );
         assert_eq!(ranked[1].price, 2_001.0);
+    }
+
+    #[tokio::test]
+    async fn unadmitted_trained_provider_is_not_selected_as_an_advisor() {
+        // Live 6 Dec 2026: gail-inhouse (not admitted for the active
+        // snapshot) was picked every round, refused at once, and halved
+        // every round's coverage.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut config = crate::config::GailConfig::default();
+        config.storage.metrics_path = temp.path().join("metrics.json").display().to_string();
+        config.storage.adaptive_schema_path =
+            temp.path().join("adaptive.json").display().to_string();
+        config.storage.api_issues_path = temp.path().join("issues.json").display().to_string();
+        config.storage.llm_ledger_path = temp.path().join("ledger.jsonl").display().to_string();
+        config.storage.trainer_output_path = temp.path().join("training").display().to_string();
+        config.comparative_validation.enabled = true;
+        // Unroutable endpoints: health checks fail fast; selection still
+        // ranks unhealthy profiles, so only admission can exclude one.
+        config.providers = vec![
+            ProviderProfile {
+                name: "GailTrained".to_string(),
+                provider_type: "openai".to_string(),
+                model: Some("gail-inhouse:latest".to_string()),
+                base_url: Some("http://127.0.0.1:9/v1".to_string()),
+                api_key: Some("test-key".to_string()),
+                source: Some("ansible_llamacpp_trained".to_string()),
+                weight: 0.9,
+                ..ProviderProfile::default()
+            },
+            ProviderProfile {
+                name: "LlamaCpp".to_string(),
+                provider_type: "openai".to_string(),
+                model: Some("qwen3.5:9b".to_string()),
+                base_url: Some("http://127.0.0.1:9/v1".to_string()),
+                api_key: Some("test-key".to_string()),
+                source: Some("ansible_llamacpp".to_string()),
+                weight: 0.1,
+                ..ProviderProfile::default()
+            },
+        ];
+        let service = GailService::new(config).await.expect("service");
+        let advisor = TradingAdvisor::new(service, 30.0, 60.0, 1, 8);
+        let selected = advisor.select_providers(3).await;
+        let names: Vec<&str> = selected.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["LlamaCpp"]);
     }
 
     #[tokio::test]

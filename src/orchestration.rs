@@ -1616,7 +1616,7 @@ impl GailService {
         Ok(profile)
     }
 
-    async fn trained_candidate_is_admitted(&self, profile: &ProviderProfile) -> bool {
+    pub(crate) async fn trained_candidate_is_admitted(&self, profile: &ProviderProfile) -> bool {
         if !is_trained_llamacpp_profile(profile) {
             return true;
         }
