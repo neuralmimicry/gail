@@ -317,6 +317,238 @@ pub struct TrainerConfig {
     /// list preserves the legacy single Ollama/qc01 publication path.
     pub serving_targets: Vec<TrainerServingTarget>,
     pub output_root: String,
+    /// Optional teacher stage (off by default): a larger model answers the
+    /// ledger prompts of a snapshot and its accepted answers become
+    /// training targets. See `docs/trainer-teacher-distillation.md`.
+    /// An invalid section never stops Gail from loading: it becomes a
+    /// disabled teacher that carries the error (see
+    /// [`TrainerTeacherConfig::config_error`]).
+    #[serde(default, deserialize_with = "deserialize_teacher_leniently")]
+    pub teacher: TrainerTeacherConfig,
+}
+
+/// Parse `trainer.teacher` without ever failing the whole configuration.
+///
+/// The serve role runs trading and live traffic and shares this file with the
+/// trainer, so a typo in the teacher section (an unknown `mode`, a string
+/// where a number belongs) must not take it down. A section that does not
+/// parse becomes a disabled teacher carrying the parse error; a missing or
+/// empty section is the default (disabled) teacher.
+fn deserialize_teacher_leniently<'de, D>(
+    deserializer: D,
+) -> std::result::Result<TrainerTeacherConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_yaml::Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Ok(TrainerTeacherConfig::default());
+    }
+    Ok(
+        serde_yaml::from_value::<TrainerTeacherConfig>(value).unwrap_or_else(|error| {
+            TrainerTeacherConfig::invalid(format!("trainer.teacher could not be parsed: {error}"))
+        }),
+    )
+}
+
+/// How accepted teacher answers enter a training snapshot.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TeacherMode {
+    /// The teacher's answer replaces the recorded response as the target.
+    #[default]
+    Relabel,
+    /// The recorded example is kept and the teacher's answer is added as a
+    /// second example for the same prompt.
+    Augment,
+}
+
+impl TeacherMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Relabel => "relabel",
+            Self::Augment => "augment",
+        }
+    }
+}
+
+/// `trainer.teacher`: distillation from a larger teacher model.
+///
+/// The trainer worker sends each selected ledger prompt to the serve role's
+/// teacher gateway (`POST /v1/internal/teacher/completions`). The gateway
+/// resolves `model` through Gail's normal routing, refuses or preempts the
+/// call whenever live traffic is in flight, and keeps teacher traffic out of
+/// the ledger, the AARNN mirror and the request metrics. A teacher answer
+/// replaces or joins an example only if it passes the quality checks; the
+/// recorded response is kept otherwise.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainerTeacherConfig {
+    /// Off by default. Both roles read it: the trainer runs the stage, and
+    /// the serve role's teacher gateway refuses every call while it is false.
+    pub enabled: bool,
+    /// Model string resolved by Gail's routing exactly like a request model
+    /// (for example the model-rotation alias `qwen-latest`). Orchestrated
+    /// names (`gail-auto`, `auto`) fan out and are refused.
+    pub model: String,
+    pub mode: TeacherMode,
+    /// Base URL of the Gail serve role, which hosts the teacher gateway.
+    pub gail_base_url: Option<String>,
+    /// Environment variable holding a Gail bearer token with the `teacher`
+    /// scope. The token is never read from this file.
+    pub gail_token_env: String,
+    /// Upper bound on teacher calls per snapshot. Other rows keep their
+    /// recorded response.
+    pub max_examples_per_snapshot: usize,
+    /// Teacher calls in flight from the trainer (1..=4). The gateway also
+    /// caps concurrent teacher calls at this value.
+    pub concurrency: usize,
+    /// Per-call deadline, enforced by the trainer and by the gateway.
+    pub request_timeout_seconds: u64,
+    /// Wall-clock budget for the whole stage. When it runs out, the
+    /// remaining rows keep their recorded response and the snapshot proceeds.
+    pub stage_budget_seconds: u64,
+    pub max_tokens: u32,
+    pub temperature: f32,
+    /// Rows whose system prompt plus prompt exceed this are not sent.
+    pub max_prompt_chars: usize,
+    /// Pause between two teacher calls, even when Gail is idle.
+    pub min_interval_ms: u64,
+    /// Back-off after a busy answer (429/503, live traffic, preemption).
+    /// Doubles per consecutive busy answer up to `busy_backoff_max_ms`; a
+    /// longer `Retry-After` wins.
+    pub busy_backoff_initial_ms: u64,
+    pub busy_backoff_max_ms: u64,
+    /// Consecutive non-busy failures (errors, timeouts) that end the stage.
+    pub max_consecutive_errors: u32,
+    /// Minimum `provider_admission::response_quality` (0..1] a teacher
+    /// answer must reach. It must also score at least as high as the
+    /// recorded response.
+    pub quality_floor: f64,
+    /// A teacher answer is used only when the model that actually answered
+    /// contains one of these strings (case-insensitive), so a family alias
+    /// that fell back to an older generation is not recorded as the
+    /// teacher. Empty accepts any model.
+    pub require_resolved_model: Vec<String>,
+    /// Set when the section is invalid (it does not parse, or it is enabled
+    /// with a fan-out model). The teacher is then off on every role: the
+    /// serve role logs a warning and its gateway refuses every call
+    /// (`teacher_config_invalid`), and the trainer logs an error, records
+    /// the reason in the snapshot lineage and trains on the recorded
+    /// responses. Never read from the file.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub config_error: Option<String>,
+}
+
+impl Default for TrainerTeacherConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: "qwen-latest".to_string(),
+            mode: TeacherMode::Relabel,
+            gail_base_url: None,
+            gail_token_env: "GAIL_TEACHER_TOKEN".to_string(),
+            max_examples_per_snapshot: 32,
+            concurrency: 1,
+            request_timeout_seconds: 300,
+            stage_budget_seconds: 1_800,
+            max_tokens: 2_048,
+            temperature: 0.2,
+            max_prompt_chars: 24_000,
+            min_interval_ms: 2_000,
+            busy_backoff_initial_ms: 5_000,
+            busy_backoff_max_ms: 300_000,
+            max_consecutive_errors: 3,
+            quality_floor: 0.75,
+            require_resolved_model: vec!["qwen4".to_string()],
+            config_error: None,
+        }
+    }
+}
+
+impl TrainerTeacherConfig {
+    /// A disabled teacher that records why its section was rejected.
+    pub fn invalid(reason: impl Into<String>) -> Self {
+        Self {
+            enabled: false,
+            config_error: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Log an invalid section once at start-up: an error on the trainer
+    /// role, which would have run the stage, and a warning on every other
+    /// role, which carries on with the teacher off.
+    pub fn log_config_problem(&self, trainer_role: bool) {
+        let Some(error) = self.config_error.as_deref() else {
+            return;
+        };
+        if trainer_role {
+            tracing::error!(
+                error,
+                "trainer.teacher is invalid; the teacher stage is off and the trainer trains on recorded responses until the section is fixed"
+            );
+        } else {
+            tracing::warn!(
+                error,
+                "trainer.teacher is invalid; the teacher is treated as disabled (the teacher gateway refuses every call) and nothing else is affected"
+            );
+        }
+    }
+
+    /// Never fails: an invalid section turns the teacher off and records
+    /// the reason in `config_error` instead (see `deserialize_teacher_leniently`).
+    fn normalize(&mut self) {
+        self.model = normalize_optional_string(Some(self.model.as_str()))
+            .unwrap_or_else(|| "qwen-latest".to_string());
+        if self.enabled
+            && matches!(
+                self.model.to_ascii_lowercase().as_str(),
+                "gail-auto" | "auto" | "orchestrated" | "gail/gail-auto" | "gail/auto"
+            )
+        {
+            self.enabled = false;
+            self.config_error = Some(format!(
+                "trainer.teacher.model {:?} fans out to several candidates; name one model or alias such as qwen-latest",
+                self.model
+            ));
+        }
+        if self.config_error.is_some() {
+            self.enabled = false;
+        }
+        self.gail_base_url = normalize_optional_url(self.gail_base_url.as_deref());
+        self.gail_token_env = normalize_optional_string(Some(self.gail_token_env.as_str()))
+            .unwrap_or_else(|| "GAIL_TEACHER_TOKEN".to_string());
+        self.max_examples_per_snapshot = self.max_examples_per_snapshot.clamp(1, 100_000);
+        self.concurrency = self.concurrency.clamp(1, 4);
+        self.request_timeout_seconds = self.request_timeout_seconds.clamp(10, 3_600);
+        self.stage_budget_seconds = self.stage_budget_seconds.clamp(60, 86_400);
+        self.max_tokens = self.max_tokens.clamp(16, 32_768);
+        self.temperature = if self.temperature.is_finite() {
+            self.temperature.clamp(0.0, 2.0)
+        } else {
+            0.2
+        };
+        self.max_prompt_chars = self.max_prompt_chars.clamp(256, 262_144);
+        self.min_interval_ms = self.min_interval_ms.min(3_600_000);
+        self.busy_backoff_initial_ms = self.busy_backoff_initial_ms.clamp(100, 3_600_000);
+        self.busy_backoff_max_ms = self
+            .busy_backoff_max_ms
+            .clamp(self.busy_backoff_initial_ms, 3_600_000);
+        self.max_consecutive_errors = self.max_consecutive_errors.clamp(1, 1_000);
+        self.quality_floor = if self.quality_floor.is_finite() {
+            // Zero would admit empty, refused or truncated JSON answers.
+            self.quality_floor.clamp(0.05, 1.0)
+        } else {
+            0.75
+        };
+        self.require_resolved_model = self
+            .require_resolved_model
+            .iter()
+            .filter_map(|item| normalize_optional_string(Some(item.as_str())))
+            .map(|item| item.to_ascii_lowercase())
+            .collect();
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -521,6 +753,7 @@ impl Default for TrainerConfig {
             ollama_adapter_conversion_command: None,
             serving_targets: Vec::new(),
             output_root: "data/training".to_string(),
+            teacher: TrainerTeacherConfig::default(),
         }
     }
 }
@@ -922,6 +1155,7 @@ impl GailConfig {
         self.trainer.output_root =
             normalize_optional_string(Some(self.trainer.output_root.as_str()))
                 .unwrap_or_else(|| self.storage.trainer_output_path.clone());
+        self.trainer.teacher.normalize();
         for target in &mut self.trainer.serving_targets {
             target.host_id =
                 normalize_optional_string(Some(target.host_id.as_str())).unwrap_or_default();
@@ -1089,7 +1323,7 @@ fn interpolate_env(raw: &str) -> String {
 mod tests {
     use reqwest::Client;
 
-    use super::{GailConfig, MAX_WORKLOAD_POOL_WAIT_TIMEOUT_MS};
+    use super::{GailConfig, MAX_WORKLOAD_POOL_WAIT_TIMEOUT_MS, TeacherMode};
     use crate::{aarnn_bridge::AarnnMirrorClient, nmc_telemetry::NmcTelemetryClient};
 
     #[test]
@@ -1134,6 +1368,142 @@ mod tests {
             config.orchestration.workload_pool_wait_timeout_ms,
             1_200_000
         );
+    }
+
+    #[test]
+    fn trainer_teacher_is_off_by_default_and_targets_qwen_latest() {
+        let config = GailConfig::default();
+        let teacher = &config.trainer.teacher;
+        assert!(!teacher.enabled);
+        assert_eq!(teacher.model, "qwen-latest");
+        assert_eq!(teacher.mode, TeacherMode::Relabel);
+        assert_eq!(teacher.concurrency, 1);
+        assert_eq!(teacher.gail_token_env, "GAIL_TEACHER_TOKEN");
+        assert_eq!(teacher.require_resolved_model, vec!["qwen4".to_string()]);
+
+        // A file without a `teacher` section (every existing deployment)
+        // keeps the stage off.
+        let parsed: GailConfig =
+            serde_yaml::from_str("trainer:\n  enabled: true\n  min_samples: 8\n").expect("yaml");
+        assert!(parsed.trainer.enabled);
+        assert!(!parsed.trainer.teacher.enabled);
+        assert_eq!(parsed.trainer.teacher.max_examples_per_snapshot, 32);
+    }
+
+    #[test]
+    fn trainer_teacher_section_parses_and_normalizes() {
+        let mut config: GailConfig = serde_yaml::from_str(
+            r#"
+trainer:
+  teacher:
+    enabled: true
+    model: " qwen-latest "
+    mode: augment
+    gail_base_url: "gail.gail.svc.cluster.local:8080/"
+    concurrency: 9
+    max_examples_per_snapshot: 0
+    quality_floor: 0.0
+    busy_backoff_initial_ms: 10000
+    busy_backoff_max_ms: 50
+    require_resolved_model: [" Qwen4 ", ""]
+"#,
+        )
+        .expect("yaml");
+        config.normalize().expect("normalize");
+        let teacher = &config.trainer.teacher;
+        assert!(teacher.enabled);
+        assert_eq!(teacher.model, "qwen-latest");
+        assert_eq!(teacher.mode, TeacherMode::Augment);
+        assert_eq!(
+            teacher.gail_base_url.as_deref(),
+            Some("http://gail.gail.svc.cluster.local:8080")
+        );
+        assert_eq!(teacher.concurrency, 4, "concurrency is capped at 4");
+        assert_eq!(teacher.max_examples_per_snapshot, 1);
+        assert!(
+            teacher.quality_floor >= 0.05,
+            "a zero floor would admit refused or empty answers"
+        );
+        assert_eq!(teacher.busy_backoff_max_ms, 10_000);
+        assert_eq!(teacher.require_resolved_model, vec!["qwen4".to_string()]);
+    }
+
+    #[test]
+    fn enabled_teacher_with_a_fan_out_model_turns_off_without_failing_the_config() {
+        let mut config = GailConfig::default();
+        config.trainer.teacher.enabled = true;
+        config.trainer.teacher.model = "gail-auto".to_string();
+        config
+            .normalize()
+            .expect("an invalid teacher section never fails the configuration");
+        let teacher = &config.trainer.teacher;
+        assert!(
+            !teacher.enabled,
+            "an invalid teacher is treated as disabled"
+        );
+        assert!(
+            teacher
+                .config_error
+                .as_deref()
+                .is_some_and(|error| error.contains("gail-auto") && error.contains("fans out")),
+            "{:?}",
+            teacher.config_error
+        );
+        // The same name is harmless while the stage is off.
+        let mut config = GailConfig::default();
+        config.trainer.teacher.model = "gail-auto".to_string();
+        config
+            .normalize()
+            .expect("disabled teacher is not validated");
+        assert!(config.trainer.teacher.config_error.is_none());
+    }
+
+    #[test]
+    fn unparseable_teacher_section_does_not_fail_loading() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let load = |teacher_yaml: &str| {
+            let path = temp.path().join("gail.yaml");
+            std::fs::write(
+                &path,
+                format!(
+                    "server:\n  bind_addr: \"127.0.0.1:18080\"\ntrainer:\n  min_samples: 7\n{teacher_yaml}"
+                ),
+            )
+            .expect("write config");
+            GailConfig::load(&path).expect("a teacher typo never fails loading")
+        };
+
+        for broken in [
+            "  teacher:\n    enabled: true\n    mode: relable\n",
+            "  teacher:\n    enabled: true\n    concurrency: many\n",
+            "  teacher: true\n",
+        ] {
+            let config = load(broken);
+            // The rest of the file is loaded as written.
+            assert_eq!(config.server.bind_addr, "127.0.0.1:18080", "{broken}");
+            assert_eq!(config.trainer.min_samples, 7, "{broken}");
+            let teacher = &config.trainer.teacher;
+            assert!(!teacher.enabled, "{broken}");
+            assert!(
+                teacher
+                    .config_error
+                    .as_deref()
+                    .is_some_and(|error| error.starts_with("trainer.teacher could not be parsed")),
+                "{broken}: {:?}",
+                teacher.config_error
+            );
+        }
+
+        // An empty section is the default teacher, and `config_error` is
+        // never read from the file.
+        for clean in [
+            "  teacher:\n",
+            "  teacher:\n    config_error: \"from the file\"\n",
+        ] {
+            let config = load(clean);
+            assert!(!config.trainer.teacher.enabled, "{clean}");
+            assert!(config.trainer.teacher.config_error.is_none(), "{clean}");
+        }
     }
 
     #[test]

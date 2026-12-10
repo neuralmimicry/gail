@@ -152,6 +152,10 @@ struct GailServiceInner {
     /// Which caller-named `base_url`s are admitted, and which may receive
     /// server-held credentials (GAIL-G01).
     request_endpoints: RequestEndpointPolicy,
+    /// Live-versus-teacher admission (see `crate::teacher_gateway`). One
+    /// gate is shared by the preliminary service the trading bridge holds
+    /// and the final service, so advisor calls preempt teacher calls too.
+    teacher_gate: Arc<crate::teacher_gateway::TeacherGate>,
     #[cfg(feature = "elm")]
     elm_runtime: Option<Arc<ElmRuntime>>,
 }
@@ -559,6 +563,10 @@ impl GailService {
     pub fn metrics(&self) -> MetricsStore {
         self.inner.metrics.clone()
     }
+
+    pub(crate) fn teacher_gate(&self) -> &Arc<crate::teacher_gateway::TeacherGate> {
+        &self.inner.teacher_gate
+    }
     pub async fn new(config: GailConfig) -> Result<Self> {
         let encryption_key = env::var("GAIL_MODEL_CREDENTIALS_ENCRYPTION_KEY").ok();
         Self::new_with_model_credential_key(config, encryption_key).await
@@ -664,6 +672,7 @@ impl GailService {
         let nmc_telemetry = NmcTelemetryClient::from_config(&config, client.clone());
         let load_tracker = Arc::new(Mutex::new(LoadTracker::default()));
         let load_released = Arc::new(Notify::new());
+        let teacher_gate = Arc::new(crate::teacher_gateway::TeacherGate::default());
         let round_robin_cursors = Arc::new(Mutex::new(HashMap::new()));
         let suggested_interactive_pool = suggested_pool_size(
             hardware.cpu_cores,
@@ -733,6 +742,7 @@ impl GailService {
                 postgres_dsn: postgres_dsn.clone(),
                 readiness_cache: ReadinessCache::default(),
                 request_endpoints: request_endpoints.clone(),
+                teacher_gate: teacher_gate.clone(),
                 #[cfg(feature = "elm")]
                 elm_runtime: elm_runtime.clone(),
             }),
@@ -770,6 +780,7 @@ impl GailService {
                 postgres_dsn,
                 readiness_cache: ReadinessCache::default(),
                 request_endpoints,
+                teacher_gate,
                 #[cfg(feature = "elm")]
                 elm_runtime,
             }),
@@ -1996,6 +2007,10 @@ impl GailService {
         // Refuse a caller endpoint before governance, accounting or any
         // outbound request (GAIL-G01).
         request.base_url = self.admit_request_endpoint(request.base_url.as_deref())?;
+        // Trading advisors and other direct callers preempt teacher work
+        // exactly like orchestrated completions (`crate::teacher_gateway`).
+        let _live_request = (!crate::teacher_gateway::is_teacher_traffic())
+            .then(|| self.inner.teacher_gate.begin_live());
         if !self.governance().checks_completion() {
             return self.direct_complete_unguarded(request).await;
         }
@@ -2013,6 +2028,11 @@ impl GailService {
         &self,
         request: ProviderCompletionRequest,
     ) -> Result<CompletionResponse> {
+        // Teacher calls (`crate::teacher_gateway`) are not user traffic: no
+        // request-flow or response-time accounting.
+        if crate::teacher_gateway::is_teacher_traffic() {
+            return self.direct_complete_inner(request).await;
+        }
         // Owns the received/in-progress accounting: a caller that drops this
         // future (advisor straggler abort, client disconnect) is recorded as
         // cancelled instead of staying "in progress" forever.
@@ -2479,6 +2499,11 @@ impl GailService {
         // outbound request (GAIL-G01). Request candidates built from it are
         // marked as caller endpoints in `request_candidate`.
         request.base_url = self.admit_request_endpoint(request.base_url.as_deref())?;
+        // Every completion except a teacher call marks Gail busy for its
+        // whole lifetime, governance included: teacher calls are refused
+        // meanwhile and a running one is preempted (`crate::teacher_gateway`).
+        let _live_request = (!crate::teacher_gateway::is_teacher_traffic())
+            .then(|| self.inner.teacher_gate.begin_live());
         if !self.governance().checks_completion() {
             return self.complete_unguarded(request).await;
         }
@@ -2493,6 +2518,11 @@ impl GailService {
     }
 
     async fn complete_unguarded(&self, request: CompletionRequest) -> Result<CompletionResponse> {
+        // Teacher calls (`crate::teacher_gateway`) are not user traffic: no
+        // request-flow or response-time accounting.
+        if crate::teacher_gateway::is_teacher_traffic() {
+            return self.complete_inner(request).await;
+        }
         // Owns the received/in-progress accounting: a caller that drops this
         // future (advisor straggler abort, client disconnect) is recorded as
         // cancelled instead of staying "in progress" forever.
@@ -2639,7 +2669,10 @@ impl GailService {
         // value when a selected model cannot accept the full budget.
         let requested_output_tokens = request.max_tokens.unwrap_or(16_384).max(1);
         let mut specialist_meta = None;
+        // A teacher call must answer from the teacher model alone and must
+        // not stimulate the AARNN specialists (`crate::teacher_gateway`).
         if !self.inner.specialists.is_empty()
+            && !crate::teacher_gateway::is_teacher_traffic()
             && (task_tags.contains("neuromorphic") || self.always_route_specialists())
         {
             let analyze_request = NeuromorphicAnalyzeRequest {
@@ -3147,6 +3180,10 @@ impl GailService {
 
         let mut successful = Vec::new();
         let mut failures = Vec::new();
+        // A teacher call (`crate::teacher_gateway`) must not move routing
+        // scores or endpoint health: its long generations are not evidence
+        // about how the endpoint serves live traffic.
+        let record_candidate_telemetry = !crate::teacher_gateway::is_teacher_traffic();
         for result in results.iter_mut() {
             if result.response.is_some() && result.quality < early_success_min_quality {
                 result.error = Some(format!(
@@ -3183,40 +3220,42 @@ impl GailService {
                             .saturating_add(queue_wait_ms),
                     );
                 }
-                self.inner
-                    .metrics
-                    .record_result_with_context(
-                        &candidate_summary,
-                        &api_source,
-                        &request_profile,
-                        &workflow,
-                        &role,
-                        request.request_category.as_deref(),
-                        true,
-                        Some(response.latency_ms),
-                        Some(telemetry),
-                        result.quality,
-                        None,
+                if record_candidate_telemetry {
+                    self.inner
+                        .metrics
+                        .record_result_with_context(
+                            &candidate_summary,
+                            &api_source,
+                            &request_profile,
+                            &workflow,
+                            &role,
+                            request.request_category.as_deref(),
+                            true,
+                            Some(response.latency_ms),
+                            Some(telemetry),
+                            result.quality,
+                            None,
+                        )
+                        .await?;
+                    self.inner
+                        .metrics
+                        .record_health(
+                            &candidate_summary,
+                            HealthBucket {
+                                ok: Some(true),
+                                mode: Some("runtime_completion".to_string()),
+                                checked_at: None,
+                                latency_ms: Some(response.latency_ms),
+                                message: Some("ok".to_string()),
+                            },
+                        )
+                        .await?;
+                    api_issues::observe_provider_recovery(
+                        candidate_summary.provider.as_str(),
+                        candidate_summary.configured_model.as_str(),
                     )
-                    .await?;
-                self.inner
-                    .metrics
-                    .record_health(
-                        &candidate_summary,
-                        HealthBucket {
-                            ok: Some(true),
-                            mode: Some("runtime_completion".to_string()),
-                            checked_at: None,
-                            latency_ms: Some(response.latency_ms),
-                            message: Some("ok".to_string()),
-                        },
-                    )
-                    .await?;
-                api_issues::observe_provider_recovery(
-                    candidate_summary.provider.as_str(),
-                    candidate_summary.configured_model.as_str(),
-                )
-                .await;
+                    .await;
+                }
                 successful.push(candidate_summary);
             } else {
                 // A dispatch-time reservation race means another request won
@@ -3251,45 +3290,47 @@ impl GailService {
                     .mode
                     .clone()
                     .unwrap_or_else(|| "runtime_error".to_string());
-                self.inner
-                    .metrics
-                    .record_result_with_context(
-                        &candidate_summary,
-                        &api_source,
-                        &request_profile,
-                        &workflow,
-                        &role,
-                        request.request_category.as_deref(),
-                        false,
-                        result.latency_ms,
-                        Some(LocalUsageTelemetry {
-                            prompt_tokens_estimate: Some(prompt_tokens_estimate),
-                            queue_wait_ms: result.queue_wait_ms,
-                            ..LocalUsageTelemetry::default()
-                        }),
-                        -1.0,
-                        result.error.as_deref(),
-                    )
-                    .await?;
-                self.inner
-                    .metrics
-                    .record_health(&candidate_summary, health_bucket)
-                    .await?;
                 let failure_message = result
                     .error
                     .clone()
                     .unwrap_or_else(|| "unknown error".to_string());
-                api_issues::observe_provider_failure(
-                    candidate_summary.provider.as_str(),
-                    candidate_summary.configured_model.as_str(),
-                    &workflow,
-                    &role,
-                    &category,
-                    severity_for_issue_category(&category),
-                    &failure_message,
-                    Some(self.health_ttl_seconds()),
-                )
-                .await;
+                if record_candidate_telemetry {
+                    self.inner
+                        .metrics
+                        .record_result_with_context(
+                            &candidate_summary,
+                            &api_source,
+                            &request_profile,
+                            &workflow,
+                            &role,
+                            request.request_category.as_deref(),
+                            false,
+                            result.latency_ms,
+                            Some(LocalUsageTelemetry {
+                                prompt_tokens_estimate: Some(prompt_tokens_estimate),
+                                queue_wait_ms: result.queue_wait_ms,
+                                ..LocalUsageTelemetry::default()
+                            }),
+                            -1.0,
+                            result.error.as_deref(),
+                        )
+                        .await?;
+                    self.inner
+                        .metrics
+                        .record_health(&candidate_summary, health_bucket)
+                        .await?;
+                    api_issues::observe_provider_failure(
+                        candidate_summary.provider.as_str(),
+                        candidate_summary.configured_model.as_str(),
+                        &workflow,
+                        &role,
+                        &category,
+                        severity_for_issue_category(&category),
+                        &failure_message,
+                        Some(self.health_ttl_seconds()),
+                    )
+                    .await;
+                }
                 failures.push(failure_message);
             }
         }
@@ -3945,7 +3986,11 @@ impl GailService {
         exchange: AarnnMirrorExchange,
     ) -> Option<oneshot::Receiver<crate::models::AarnnMirrorInvocationTrace>> {
         // Classifier examples may contain hostile material; never use them as learning input.
-        if crate::governance::is_assessment() || crate::business_context::learning_suppressed() {
+        // Teacher traffic never reaches the shared AARNN network either.
+        if crate::governance::is_assessment()
+            || crate::business_context::learning_suppressed()
+            || crate::teacher_gateway::is_teacher_traffic()
+        {
             return None;
         }
         let bridge = self.inner.aarnn_bridge.clone()?;
@@ -4089,7 +4134,11 @@ impl GailService {
     async fn record_llm_interaction(&self, mut record: LlmLedgerRecord) {
         // Aria owns the redacted decision audit. Assessment prompts must not enter
         // Gail's content logs, comparative validation or asynchronous training ledger.
-        if crate::governance::is_assessment() || crate::business_context::learning_suppressed() {
+        // Teacher answers must never become training data themselves.
+        if crate::governance::is_assessment()
+            || crate::business_context::learning_suppressed()
+            || crate::teacher_gateway::is_teacher_traffic()
+        {
             return;
         }
         if !self.audit_logging().store_llm_content

@@ -87,7 +87,8 @@ such as Refiner can show users an expected processing duration.
 ## Security Model
 
 - Bearer-token authentication with per-client IDs.
-- Route scopes: `health`, `llm`, `neuromorphic`, `aer`, `status`, `trading`, `trading_admin`.
+- Route scopes: `health`, `llm`, `neuromorphic`, `aer`, `status`, `trading`, `trading_admin`, `teacher`.
+- `POST /v1/internal/teacher/completions` requires the `teacher` scope and answers 403 unless `trainer.teacher.enabled` is set. It serves the trainer's teacher stage at the lowest priority. See [docs/trainer-teacher-distillation.md](docs/trainer-teacher-distillation.md).
 - `/healthz` can be configured to allow or deny unauthenticated probes.
 - `/v1/integrations/alexa` is the only public LLM route. It is disabled by default and, when enabled, accepts only requests carrying a valid Amazon `Signature-256` from the `echo-api.amazon.com` certificate, a fresh timestamp and a configured skill id. Answers run through `gail-auto` with Aria governance and ledger auditing under client id `alexa`.
 - All `/v1/trading/*` read endpoints require the `trading` scope.
@@ -233,6 +234,7 @@ For Hugging Face downloads, save the access token as the `huggingface` provider 
 - `trainer`: separate polling worker that snapshots interaction datasets, runs an external training command, and can rotate/register snapshots in Ollama.
 - `trainer.command_template` placeholders: `{snapshot}`, `{dataset}`, `{output}`, `{algorithm}`, `{device}`, `{cpu_threads}`, `{gpu_count}`.
 - `scripts/trainer/qlora_sft.py`: reference QLoRA SFT trainer command for GPU nodes (requires Python ML dependencies in the runtime image).
+- `trainer.teacher` (off by default): a larger teacher model (default `qwen-latest`) answers ledger prompts. Accepted answers become training targets for the small base, either replacing the recorded responses (`relabel`) or added next to them (`augment`). Teacher calls run only while Gail is idle and never enter the ledger. Every dataset line records its source. An invalid section never fails loading: it turns the teacher off (warning on serve, error on the trainer, which keeps training on recorded responses). See [docs/trainer-teacher-distillation.md](docs/trainer-teacher-distillation.md).
 - `nmc_telemetry`: optional NMC/Tracey feed (`/tracey/adaptive`) that contributes live host pressure and constraint signals to provider ranking/execution decisions.
 - `config/ai-routing-profiles.json`: shared workflow/keyword/provider routing contract used by Gail and mirrored in Refiner for offline fallback.
 - `GAIL_ROUTING_PROFILES_PATH`: optional override for the routing contract path.
@@ -563,6 +565,9 @@ trainer:
   ollama_host: null
   ollama_adapter_conversion_command: null # e.g. pinned llama.cpp convert_lora_to_gguf.py command
   output_root: "./data/training"
+  teacher:                              # distillation; see docs/trainer-teacher-distillation.md
+    enabled: false
+    model: "qwen-latest"
 
 trading:
   enabled: false                          # master switch

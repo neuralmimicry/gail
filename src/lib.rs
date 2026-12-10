@@ -30,6 +30,8 @@ pub mod redaction;
 pub mod request_endpoints;
 pub mod routing;
 pub mod specialists;
+pub mod teacher_gateway;
 pub mod trading;
 pub(crate) mod trading_dashboard;
+pub mod trainer_teacher;
 pub mod trainer_worker;
