@@ -317,6 +317,11 @@ pub struct TrainerConfig {
     /// list preserves the legacy single Ollama/qc01 publication path.
     pub serving_targets: Vec<TrainerServingTarget>,
     pub output_root: String,
+    /// Permit base models the family table marks heavy (Qwen4-35B-A3B).
+    /// A LoRA on such a base needs tens of GB of accelerator memory; leave
+    /// this off unless the training hardware has been sized for it. See
+    /// docs/trainer-base-models.md.
+    pub allow_heavy_base_models: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -521,6 +526,7 @@ impl Default for TrainerConfig {
             ollama_adapter_conversion_command: None,
             serving_targets: Vec::new(),
             output_root: "data/training".to_string(),
+            allow_heavy_base_models: false,
         }
     }
 }
