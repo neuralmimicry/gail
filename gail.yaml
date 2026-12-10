@@ -270,6 +270,19 @@ trainer:
   # placeholders: {adapter}, {output}, {base_model}, {snapshot}, {snapshot_id}.
   ollama_adapter_conversion_command: null
   output_root: "./data/training"
+  # Teacher distillation (off by default). Enable it only once `qwen-latest`
+  # resolves to a Qwen4 endpoint; see docs/trainer-teacher-distillation.md.
+  # The serve role's teacher gateway also requires this flag.
+  teacher:
+    enabled: false
+    model: "qwen-latest"
+    mode: relabel
+    gail_base_url: null
+    gail_token_env: "GAIL_TEACHER_TOKEN"
+    max_examples_per_snapshot: 32
+    concurrency: 1
+    stage_budget_seconds: 1800
+    require_resolved_model: ["qwen4"]
 
 trading:
   enabled: ${GAIL_TRADING_ENABLED}

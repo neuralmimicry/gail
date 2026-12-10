@@ -222,6 +222,10 @@ pub fn build_router_with_alexa(service: GailService, alexa: Arc<AlexaRuntime>) -
             "/v1/internal/model-download-credential",
             get(get_model_download_credential),
         )
+        .route(
+            crate::teacher_gateway::ROUTE,
+            post(crate::teacher_gateway::teacher_completion),
+        )
         .route("/v1/status/governance", get(crate::governance::status))
         .route("/admin/model-intake", get(model_intake_dashboard))
         .route("/admin/model-intake.js", get(model_intake_javascript))
@@ -2103,6 +2107,56 @@ fn explicit_request_has_provider_override(
         || base_url
             .map(str::trim)
             .is_some_and(|value| !value.is_empty())
+}
+
+/// Completion request for one teacher call (`crate::teacher_gateway`).
+///
+/// The model string resolves exactly as on `/v1/chat/completions`, so a
+/// model-rotation family alias (`qwen-latest`) follows the newest healthy
+/// generation. An orchestrated route (`gail-auto`, specialist aliases) is
+/// refused: it fans out to several candidates, and teacher load must stay
+/// one call on one endpoint. `max_candidates` is 1 for the same reason.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn teacher_completion_request(
+    service: &GailService,
+    model: &str,
+    system: Option<String>,
+    prompt: String,
+    request_category: Option<String>,
+    max_tokens: u32,
+    temperature: f32,
+    timeout_seconds: u64,
+) -> Result<CompletionRequest> {
+    let route = resolve_openai_route(service, model, None)?;
+    if matches!(route, OpenAIResolvedRoute::Orchestrated { .. }) {
+        return Err(GailError::bad_request(format!(
+            "teacher model `{model}` resolves to orchestrated routing, which fans out; name one model or alias"
+        )));
+    }
+    let mut request = build_completion_request(
+        route,
+        Some(crate::teacher_gateway::TEACHER_WORKFLOW.to_string()),
+        None,
+        request_category,
+        vec![ChatMessage {
+            role: "user".to_string(),
+            content: MessageContent::Text(prompt),
+        }],
+        system.filter(|value| !value.trim().is_empty()),
+        Some(max_tokens),
+        Some(temperature),
+        None,
+        None,
+        None,
+        Some(1),
+        None,
+        None,
+        None,
+        Some(crate::teacher_gateway::TEACHER_SOURCE.to_string()),
+        None,
+    );
+    request.timeout_seconds = Some(timeout_seconds);
+    Ok(request)
 }
 
 fn build_completion_request(

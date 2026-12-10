@@ -27,6 +27,7 @@ use crate::{
         classify_training_failure, upsert_training_observation,
     },
     model_credentials::ModelCredentialVault,
+    trainer_teacher,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -222,7 +223,73 @@ pub async fn run(config: GailConfig) -> Result<()> {
             .join("datasets")
             .join(format!("{snapshot_id}.jsonl"));
         let snapshot_dir = snapshot_root.join("snapshots").join(snapshot_id.as_str());
-        if let Err(error) = write_dataset(entries.as_slice(), dataset_path.as_path()).await {
+        // Optional teacher stage (`trainer.teacher`). It only chooses
+        // training targets; the rows, the snapshot lifecycle and every
+        // qualification/admission gate stay exactly as without it.
+        let (examples, teacher_report) = if trainer.teacher.enabled {
+            match trainer_teacher::GatewayTeacher::from_config(&trainer.teacher) {
+                Ok(backend) => {
+                    tracing::info!(
+                        snapshot = %snapshot_id,
+                        model = %trainer.teacher.model,
+                        mode = trainer.teacher.mode.as_str(),
+                        max_examples = trainer.teacher.max_examples_per_snapshot,
+                        budget_seconds = trainer.teacher.stage_budget_seconds,
+                        "running the teacher stage"
+                    );
+                    let stage = trainer_teacher::run_teacher_stage(
+                        &trainer.teacher,
+                        &backend,
+                        entries.as_slice(),
+                    );
+                    tokio::select! {
+                        outcome = stage => outcome,
+                        _ = crate::app::shutdown_signal() => {
+                            tracing::info!("trainer worker received shutdown signal during the teacher stage");
+                            break;
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "teacher stage is enabled but cannot start; every row keeps its recorded response"
+                    );
+                    (
+                        trainer_teacher::original_examples(entries.as_slice()),
+                        trainer_teacher::TeacherStageReport::not_started(&trainer.teacher, error),
+                    )
+                }
+            }
+        } else {
+            (
+                trainer_teacher::original_examples(entries.as_slice()),
+                trainer_teacher::TeacherStageReport::new(&trainer.teacher),
+            )
+        };
+        if trainer.teacher.enabled {
+            tracing::info!(
+                snapshot = %snapshot_id,
+                teacher_examples = teacher_report.teacher_examples,
+                sent = teacher_report.sent,
+                calls = teacher_report.calls,
+                busy_responses = teacher_report.busy_responses,
+                kept_original = ?teacher_report.kept_original,
+                stopped = ?teacher_report.stopped,
+                elapsed_ms = teacher_report.elapsed_ms,
+                "teacher stage finished"
+            );
+        }
+        let lineage =
+            trainer_teacher::snapshot_lineage(snapshot_id.as_str(), &examples, &teacher_report);
+        if let Err(error) = write_dataset(
+            entries.as_slice(),
+            examples.as_slice(),
+            &lineage,
+            dataset_path.as_path(),
+        )
+        .await
+        {
             tracing::warn!(error = %error, path = %dataset_path.display(), "trainer worker failed to build dataset snapshot");
             let error_text = error.to_string();
             if let Err(metrics_error) = record_training_observation(
@@ -1087,6 +1154,18 @@ async fn run_training_pipeline(
         "resume_adapter": resume_adapter.as_ref().map(|path| path.to_string_lossy().to_string()),
         "cumulative_training": resume_adapter.is_some(),
     });
+    // Keep the dataset lineage (teacher examples and their teacher) with
+    // the snapshot, so a trained adapter shows how it was distilled.
+    if let Ok(raw) = fs::read_to_string(dataset_lineage_path(dataset_path)).await
+        && let Ok(lineage) = serde_json::from_str::<Value>(&raw)
+    {
+        write_json(
+            snapshot_dir.join("dataset_lineage.json").as_path(),
+            &lineage,
+        )
+        .await?;
+        pipeline_report["dataset_lineage"] = lineage;
+    }
     let training_invocation = resolve_training_invocation(
         trainer,
         hardware,
@@ -3558,7 +3637,14 @@ async fn prune_training_snapshots(trainer: &TrainerConfig, current_snapshot: &st
     Ok(())
 }
 
-async fn write_dataset(entries: &[llm_ledger::LedgerInteraction], path: &Path) -> Result<()> {
+/// Write the snapshot dataset (one line per example, with its source) and
+/// its lineage file next to it (`<snapshot>.lineage.json`).
+async fn write_dataset(
+    entries: &[llm_ledger::LedgerInteraction],
+    examples: &[trainer_teacher::DatasetExample],
+    lineage: &Value,
+    path: &Path,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).await?;
     }
@@ -3568,49 +3654,43 @@ async fn write_dataset(entries: &[llm_ledger::LedgerInteraction], path: &Path) -
         .write(true)
         .open(path)
         .await?;
-    for entry in entries {
-        let Some(response) = entry.response_text.as_deref() else {
+    for example in examples {
+        let Some(entry) = entries.get(example.entry_index) else {
             continue;
         };
-        if response.trim().is_empty() {
-            continue;
-        }
-        let mut messages = Vec::new();
-        if let Some(system) = entry.system_prompt.as_deref()
-            && !system.trim().is_empty()
-        {
-            messages.push(json!({
-                "role": "system",
-                "content": system,
-            }));
-        }
-        messages.push(json!({
-            "role": "user",
-            "content": entry.prompt_text,
-        }));
-        messages.push(json!({
-            "role": "assistant",
-            "content": response,
-        }));
-        let line = json!({
-            "messages": messages,
-            "metadata": {
-                "request_id": entry.request_id,
-                "workflow": entry.workflow,
-                "role": entry.role,
-                "provider": entry.provider_resolved.clone().or(entry.provider_requested.clone()),
-                "model": entry.model_resolved.clone().or(entry.model_requested.clone()),
-                "request_category": entry.request_category,
-                "status": entry.status,
-                "latency_ms": entry.latency_ms,
-            }
-        });
+        let line = trainer_teacher::dataset_line(entry, example);
         let mut rendered = serde_json::to_string(&line)?;
         rendered.push('\n');
         file.write_all(rendered.as_bytes()).await?;
     }
     file.flush().await?;
+    write_json(dataset_lineage_path(path).as_path(), lineage).await?;
     Ok(())
+}
+
+/// Lineage file written next to a snapshot dataset.
+fn dataset_lineage_path(dataset_path: &Path) -> PathBuf {
+    dataset_path.with_extension("lineage.json")
+}
+
+/// Short lineage summary for `active_snapshot.json`, so the serving adapter
+/// shows whether (and from which teacher) it was distilled.
+async fn dataset_lineage_summary(snapshot_dir: &Path) -> Value {
+    let Ok(raw) = fs::read_to_string(snapshot_dir.join("dataset_lineage.json")).await else {
+        return Value::Null;
+    };
+    let Ok(lineage) = serde_json::from_str::<Value>(&raw) else {
+        return Value::Null;
+    };
+    json!({
+        "examples": lineage.get("examples"),
+        "teacher_examples": lineage.get("teacher_examples"),
+        "distilled": lineage.get("distilled"),
+        "teacher_model": lineage.pointer("/teacher/model"),
+        "teacher_mode": lineage.pointer("/teacher/mode"),
+        "teacher_resolved_models": lineage.pointer("/teacher/resolved_models"),
+        "teacher_served_models": lineage.pointer("/teacher/served_models"),
+    })
 }
 
 async fn write_json(path: &Path, value: &serde_json::Value) -> Result<()> {
@@ -3684,6 +3764,7 @@ async fn publish_active_snapshot(
     let output_root = PathBuf::from(&trainer.output_root);
     let pointer = output_root.join("active_snapshot.json");
     let temporary = output_root.join(format!(".active_snapshot.json-{}", std::process::id()));
+    let dataset_lineage = dataset_lineage_summary(snapshot_dir).await;
     let value = json!({
         "version": 1,
         "snapshot_id": snapshot_id,
@@ -3691,6 +3772,7 @@ async fn publish_active_snapshot(
         "base_model": trainer.ollama_base_model,
         "model_alias": trainer.model_alias,
         "promoted_at": now_ts(),
+        "dataset_lineage": dataset_lineage,
         "serving_target": serving_target.map(|selection| json!({
             "host_id": selection.target.host_id,
             "endpoint": selection.target.endpoint,
@@ -4071,6 +4153,119 @@ fn now_ts() -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn dataset_and_lineage_record_where_each_target_came_from() {
+        use crate::trainer_teacher::{
+            DatasetExample, ExampleSource, TeacherProvenance, TeacherStageReport, snapshot_lineage,
+        };
+        let temp = tempfile::tempdir().expect("tempdir");
+        let row = |id: i64, response: &str| crate::llm_ledger::LedgerInteraction {
+            id,
+            request_id: format!("req-{id}"),
+            conversation_id: format!("conv-{id}"),
+            workflow: "general".to_string(),
+            role: "general".to_string(),
+            provider_requested: None,
+            model_requested: Some("qwen3.5:4b".to_string()),
+            provider_resolved: None,
+            model_resolved: None,
+            request_category: None,
+            system_prompt: None,
+            prompt_text: format!("prompt {id}"),
+            response_text: Some(response.to_string()),
+            message_roles: Vec::new(),
+            status: "ok".to_string(),
+            error_text: None,
+            latency_ms: None,
+            usage: None,
+            raw: None,
+            metadata: None,
+            mirror_status: None,
+            mirror_attempts: 0,
+            validation_status: None,
+            created_ts: 0.0,
+        };
+        let entries = vec![row(1, "ok"), row(2, "recorded answer")];
+        let examples = vec![
+            DatasetExample {
+                entry_index: 0,
+                assistant: "teacher answer".to_string(),
+                source: ExampleSource::Teacher(Box::new(TeacherProvenance {
+                    teacher_model: "qwen-latest".to_string(),
+                    resolved_model: "qwen4:35b-a3b".to_string(),
+                    served_model: Some("Qwen4-35B-A3B-Q4_K_M.gguf".to_string()),
+                    system_fingerprint: None,
+                    provider: "llamacpp-qc01".to_string(),
+                    request_id: "teacher-1".to_string(),
+                    mode: "relabel",
+                    quality: 0.9,
+                    original_quality: 0.75,
+                    finish_reason: Some("stop".to_string()),
+                    completion_tokens: Some(12),
+                    latency_ms: 900,
+                })),
+            },
+            DatasetExample {
+                entry_index: 1,
+                assistant: "recorded answer".to_string(),
+                source: ExampleSource::Original,
+            },
+        ];
+        let teacher = crate::config::TrainerTeacherConfig {
+            enabled: true,
+            ..crate::config::TrainerTeacherConfig::default()
+        };
+        let mut report = TeacherStageReport::new(&teacher);
+        report.teacher_examples = 1;
+        report.resolved_models.insert("qwen4:35b-a3b".to_string());
+        report
+            .served_models
+            .insert("Qwen4-35B-A3B-Q4_K_M.gguf".to_string());
+        let lineage = snapshot_lineage("snap-1", &examples, &report);
+        let dataset = temp.path().join("datasets").join("snap-1.jsonl");
+        super::write_dataset(&entries, &examples, &lineage, &dataset)
+            .await
+            .expect("dataset written");
+
+        let lines = std::fs::read_to_string(&dataset)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["metadata"]["source"], "teacher");
+        assert_eq!(
+            lines[0]["metadata"]["teacher"]["resolved_model"],
+            "qwen4:35b-a3b"
+        );
+        // No system prompt: [user, assistant].
+        assert_eq!(lines[0]["messages"][0]["content"], "prompt 1");
+        assert_eq!(lines[0]["messages"][1]["content"], "teacher answer");
+        assert_eq!(lines[1]["metadata"]["source"], "original");
+        assert_eq!(lines[1]["messages"][1]["content"], "recorded answer");
+
+        let lineage_path = super::dataset_lineage_path(&dataset);
+        assert!(lineage_path.ends_with("snap-1.lineage.json"));
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&lineage_path).unwrap()).unwrap();
+        assert_eq!(written["teacher_examples"], 1);
+        assert_eq!(written["distilled"], true);
+
+        // The promoted adapter's pointer summarises the same lineage.
+        let snapshot_dir = temp.path().join("snapshots").join("snap-1");
+        std::fs::create_dir_all(&snapshot_dir).unwrap();
+        std::fs::copy(&lineage_path, snapshot_dir.join("dataset_lineage.json")).unwrap();
+        let summary = super::dataset_lineage_summary(&snapshot_dir).await;
+        assert_eq!(summary["distilled"], true);
+        assert_eq!(summary["teacher_examples"], 1);
+        assert_eq!(summary["teacher_model"], "qwen-latest");
+        assert_eq!(summary["teacher_resolved_models"][0], "qwen4:35b-a3b");
+        assert!(
+            super::dataset_lineage_summary(temp.path()).await.is_null(),
+            "no lineage file, no summary"
+        );
+    }
+
     #[tokio::test]
     async fn transient_database_outage_retries_instead_of_exiting() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
