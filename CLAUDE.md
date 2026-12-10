@@ -51,6 +51,7 @@ Gail is an axum HTTP server that acts as a shared AI middleware layer. The binar
 
 The model field controls routing in `resolve_openai_route()`:
 - `gail-auto` / `auto` → `GailService::complete()` (orchestrated, best-of-N)
+- Model-rotation family aliases (`qwen-latest`, `qwen`; only when `model_rotation.enabled`) → pinned to a healthy endpoint serving the newest observed generation, older generations as fallback (`src/model_rotation/runtime.rs`)
 - `provider/model` (e.g. `openai/gpt-4o`, `ollama/llama3`) → direct to that provider
 - `aarnn/…`, `snn/…`, `specialist/…` → orchestrated with neuromorphic context injected
 - Bare model names (e.g. `gpt-4o`, `gemini-2.0-flash`) → inferred from model name prefix
@@ -66,6 +67,7 @@ The model field controls routing in `resolve_openai_route()`:
 - **`src/mirror_worker.rs`** — polls Postgres for LLM ledger records and mirrors them to the AARNN bridge. Requires `storage.postgres_dsn`.
 - **`src/trainer_worker.rs`** — pulls training data from the LLM ledger and runs fine-tuning jobs. Requires `trainer.enabled=true`.
 - **`src/llm_ledger.rs`** — append-only JSONL file + async Postgres writer. All LLM completions are recorded here.
+- **`src/model_rotation/`** — keeps local llama.cpp endpoints on the newest model release that fits each host: Hub catalog + fit planner + plan/gate API in `serve`, and the oneshot `--role model-rotator` host executor (download, verify, canary, lock + gate, drop-in swap with rollback). Off and `plan_only` by default; see `docs/model-rotation.md`. `gail --model-rotation-dry-run` prints a live plan.
 
 ### Trading bridge (`src/trading/`)
 
@@ -93,6 +95,7 @@ An optional background tokio task (enabled via `trading.enabled` in config). Per
 | `aarnn_bridge` | Mirror client config |
 | `trading` | OctoBot URL/credentials, Refiner URL, eval interval, risk parameters |
 | `storage` | File paths for metrics, ledger, adaptive schema; optional `postgres_dsn` |
+| `model_rotation` | Automatic model rotation (off by default): families, endpoints and capacities, plan/status paths, executor settings; see `docs/model-rotation.md` |
 
 ## Features
 
