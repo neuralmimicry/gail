@@ -30,7 +30,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     config::ProviderProfile,
     models::{ChatMessage, MessageContent, ProviderCompletionRequest},
-    providers::{env_bool, normalize_provider_type},
+    providers::{ProviderInvocationResponse, env_bool, normalize_provider_type},
 };
 
 /// What one provider endpoint can do natively.
@@ -203,6 +203,16 @@ fn is_trading_request(request: &ProviderCompletionRequest) -> bool {
         .is_some_and(|category| category.eq_ignore_ascii_case("trading_advisory"))
 }
 
+/// Adapt `request` to a provider with `capabilities`. Equivalent to
+/// [`apply_workload_capabilities`] for a request that is not in the trading
+/// workload.
+pub fn apply_provider_capabilities(
+    capabilities: &ProviderCapabilities,
+    request: &mut ProviderCompletionRequest,
+) -> AppliedCapabilities {
+    apply_workload_capabilities(capabilities, request, false)
+}
+
 /// Adapt `request` to a provider with `capabilities`.
 ///
 /// Native features stay in `request.extensions` for the adapter to forward;
@@ -210,17 +220,24 @@ fn is_trading_request(request: &ProviderCompletionRequest) -> bool {
 /// history rendered as text). `/v1/chat/completions` already puts the tool
 /// and schema hints in `system`; for a provider with native tools the tool
 /// hint is removed again so it does not compete with the native contract.
-/// Trading advisory requests never use the native paths.
-pub fn apply_provider_capabilities(
+///
+/// Trading keeps today's path. Trading advisory requests never use native
+/// tools. Any request in the trading workload (`trading_workload`, which
+/// includes OctoBot's own traffic) never uses native `json_schema` or
+/// thinking; whether it uses native tools is decided by the caller through
+/// `capabilities.native_tools` (`native_tools_workloads`).
+pub fn apply_workload_capabilities(
     capabilities: &ProviderCapabilities,
     request: &mut ProviderCompletionRequest,
+    trading_workload: bool,
 ) -> AppliedCapabilities {
     if request.extensions.is_empty() && !request.messages.iter().any(ChatMessage::is_tool_exchange)
     {
         return AppliedCapabilities::default();
     }
-    let trading = is_trading_request(request);
-    let native_tools_supported = capabilities.native_tools && !trading;
+    let advisory = is_trading_request(request);
+    let trading = advisory || trading_workload;
+    let native_tools_supported = capabilities.native_tools && !advisory;
     let tools_hint = tool_call_system_hint(request.extensions.tools.as_ref());
     let native_tools = native_tools_supported && request.extensions.tools().is_some();
     if native_tools {
@@ -417,6 +434,29 @@ pub fn split_reasoning(content: &str, thinking_requested: bool) -> (String, Opti
         text.trim_start().to_string(),
         (!reasoning.is_empty()).then(|| reasoning.to_string()),
     )
+}
+
+/// Move a leading complete `<think>…</think>` block out of `response.text`
+/// into `reasoning_content`, keeping reasoning the provider already returned
+/// separately. Orchestration does this for every workload except trading,
+/// whose replies are returned exactly as the provider sent them.
+pub fn move_leading_reasoning(response: &mut ProviderInvocationResponse) {
+    let (text, reasoning) = split_reasoning(response.text.as_str(), false);
+    let Some(reasoning) = reasoning else {
+        if text.len() != response.text.len() {
+            // An empty think block: drop it from the text all the same.
+            response.text = text;
+        }
+        return;
+    };
+    response.text = text;
+    if response
+        .reasoning_content
+        .as_deref()
+        .is_none_or(|existing| existing.trim().is_empty())
+    {
+        response.reasoning_content = Some(reasoning);
+    }
 }
 
 /// Whether a provider error says it rejected a native tools or `json_schema`
@@ -833,5 +873,98 @@ mod tests {
         );
         let other = session_affinity_key(Some("conductor"), Some("agentic-test-session")).unwrap();
         assert_eq!(session_affinity_candidate(&other), None);
+    }
+
+    #[test]
+    fn trading_workload_keeps_schema_and_thinking_on_todays_path() {
+        let everything = ProviderCapabilities {
+            native_tools: true,
+            json_schema: true,
+            thinking: true,
+        };
+        let schema = json!({"type": "json_schema", "json_schema": {"name": "advice", "schema": {"type": "object"}}});
+        let trading_request = || {
+            let mut request = request("openai");
+            request.extensions.response_format = Some(schema.clone());
+            request.extensions.enable_thinking = Some(true);
+            request.extensions.chat_template_kwargs = Some(json!({"enable_thinking": true}));
+            request
+        };
+
+        // Outside trading every native feature is kept.
+        let mut interactive = trading_request();
+        let applied = apply_workload_capabilities(&everything, &mut interactive, false);
+        assert!(applied.native_tools && applied.native_json_schema);
+        assert_eq!(interactive.extensions.enable_thinking, Some(true));
+
+        // In the trading workload json_schema becomes the prompt hint and the
+        // thinking request is dropped. Native tools follow the capabilities
+        // the caller passes (orchestration gates them by workload).
+        let mut trading = trading_request();
+        let applied = apply_workload_capabilities(&everything, &mut trading, true);
+        assert!(applied.native_tools);
+        assert!(!applied.native_json_schema);
+        assert_eq!(trading.extensions.response_format, None);
+        assert!(trading.system.as_deref().unwrap().contains("JSON"));
+        assert_eq!(trading.extensions.enable_thinking, None);
+        assert_eq!(trading.extensions.chat_template_kwargs, None);
+
+        let no_native_tools = ProviderCapabilities {
+            native_tools: false,
+            ..everything
+        };
+        let mut trading = trading_request();
+        let applied = apply_workload_capabilities(&no_native_tools, &mut trading, true);
+        assert!(!applied.native_tools);
+        assert!(trading.extensions.tools.is_none());
+        assert!(
+            trading.system.as_deref().unwrap().contains("\"tool_name\""),
+            "the emulation hint stays in system"
+        );
+        assert!(
+            trading
+                .messages
+                .iter()
+                .all(|message| message.role != "tool")
+        );
+    }
+
+    fn invocation(text: &str, reasoning: Option<&str>) -> ProviderInvocationResponse {
+        ProviderInvocationResponse {
+            text: text.to_string(),
+            raw: None,
+            latency_ms: 1,
+            provider: "openai".to_string(),
+            model: "qwen3.5:9b".to_string(),
+            usage: None,
+            tool_calls: None,
+            reasoning_content: reasoning.map(str::to_string),
+            finish_reason: None,
+        }
+    }
+
+    #[test]
+    fn leading_reasoning_moves_out_of_the_text() {
+        let mut response = invocation("<think>\nweigh it\n</think>\n\nHOLD", None);
+        move_leading_reasoning(&mut response);
+        assert_eq!(response.text, "HOLD");
+        assert_eq!(response.reasoning_content.as_deref(), Some("weigh it"));
+
+        let mut provided = invocation("<think>inline</think>HOLD", Some("separate"));
+        move_leading_reasoning(&mut provided);
+        assert_eq!(provided.text, "HOLD");
+        assert_eq!(provided.reasoning_content.as_deref(), Some("separate"));
+
+        let mut empty_block = invocation("<think>\n\n</think>\n\nHOLD", None);
+        move_leading_reasoning(&mut empty_block);
+        assert_eq!(empty_block.text, "HOLD");
+        assert_eq!(empty_block.reasoning_content, None);
+
+        for unchanged in ["HOLD", "  HOLD <think>x</think>", "<think>unterminated"] {
+            let mut response = invocation(unchanged, None);
+            move_leading_reasoning(&mut response);
+            assert_eq!(response.text, unchanged);
+            assert_eq!(response.reasoning_content, None);
+        }
     }
 }

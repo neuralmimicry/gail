@@ -1661,6 +1661,48 @@ impl GailService {
         }
     }
 
+    /// What Gail uses natively on `profile` for a request in
+    /// `workload_class`: native tools only for the classes in
+    /// `native_tools_workloads` (the provider's, else the orchestration
+    /// default, which leaves out trading); never native `json_schema` or
+    /// thinking for trading.
+    fn workload_capabilities(
+        &self,
+        profile: &ProviderProfile,
+        workload_class: WorkloadClass,
+    ) -> crate::agentic::ProviderCapabilities {
+        let mut capabilities = crate::agentic::provider_capabilities(profile);
+        let label = workload_class.label();
+        capabilities.native_tools &= profile
+            .native_tools_workloads
+            .as_ref()
+            .unwrap_or(&self.inner.config.orchestration.native_tools_workloads)
+            .iter()
+            .any(|item| item.trim().eq_ignore_ascii_case(label));
+        if workload_class == WorkloadClass::Trading {
+            capabilities.json_schema = false;
+            capabilities.thinking = false;
+        }
+        capabilities
+    }
+
+    /// [`Self::workload_capabilities`] for a workload label
+    /// (`interactive`, `solver` or `trading`).
+    pub(crate) fn workload_capabilities_for(
+        &self,
+        profile: &ProviderProfile,
+        workload: &str,
+    ) -> Option<crate::agentic::ProviderCapabilities> {
+        [
+            WorkloadClass::Interactive,
+            WorkloadClass::Solver,
+            WorkloadClass::Trading,
+        ]
+        .into_iter()
+        .find(|class| class.label() == workload)
+        .map(|class| self.workload_capabilities(profile, class))
+    }
+
     /// The workload classes `profile` may serve, as configuration labels.
     pub(crate) fn profile_workload_labels(&self, profile: &ProviderProfile) -> Vec<&'static str> {
         [
@@ -2208,9 +2250,10 @@ impl GailService {
                 ),
             ));
         }
-        crate::agentic::apply_provider_capabilities(
-            &crate::agentic::provider_capabilities(&profile),
+        crate::agentic::apply_workload_capabilities(
+            &self.workload_capabilities(&profile, workload_class),
             &mut effective_request,
+            workload_class == WorkloadClass::Trading,
         );
         self.prepare_provider_request(&profile, &mut effective_request);
         if !effective_request.messages.iter().any(|message| {
@@ -2293,7 +2336,7 @@ impl GailService {
         };
         drop(workload_permit);
         load_reservation_guard.release().await;
-        let response = match response_result {
+        let mut response = match response_result {
             Ok(response) => response,
             Err(error) => {
                 if error.is_timeout() {
@@ -2350,6 +2393,11 @@ impl GailService {
                 return Err(error);
             }
         };
+        // Reasoning never stays in the text, except that trading replies
+        // (including the trading advisor's) are returned exactly as sent.
+        if workload_class != WorkloadClass::Trading {
+            crate::agentic::move_leading_reasoning(&mut response);
+        }
         // A tool call with no text is a complete reply.
         if !response.has_output() {
             let _ = self
@@ -2671,19 +2719,21 @@ impl GailService {
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let api_source = normalize_key(request.source.as_deref().unwrap_or("unknown"), "unknown");
-        // Consecutive turns of one session prefer the endpoint that served
-        // the previous turn, so its prompt cache is reused.
-        let session_key = crate::agentic::session_affinity_key(
-            request.source.as_deref(),
-            request.extensions.prompt_cache_key.as_deref(),
-        );
-        let session_candidate = session_key
-            .as_deref()
-            .and_then(crate::agentic::session_affinity_candidate);
         let workflow = normalize_key(request.workflow.as_deref().unwrap_or("general"), "general");
         let role = normalize_key(request.role.as_deref().unwrap_or("general"), "general");
         let prompt_text = flatten_prompt_text(&request.messages, request.system.as_deref());
         let workload_class = completion_workload_class(&request, prompt_text.as_str());
+        // Consecutive turns of one session prefer the endpoint that served
+        // the previous turn, so its prompt cache is reused. Trading routing
+        // is left as it is.
+        let session_key = crate::agentic::session_affinity_key(
+            request.source.as_deref(),
+            request.extensions.prompt_cache_key.as_deref(),
+        )
+        .filter(|_| workload_class != WorkloadClass::Trading);
+        let session_candidate = session_key
+            .as_deref()
+            .and_then(crate::agentic::session_affinity_candidate);
         let model_floor_b = self.model_floor_b(workload_class);
         let strict_no_downgrade = self.strict_no_downgrade();
         let selection_mode = request
@@ -5706,9 +5756,10 @@ impl GailService {
         // text emulation where it does not. With native tools the reply may
         // be a tool call or prose, so the JSON quality gate follows only the
         // prompt itself, not the removed tool hint.
-        let applied = crate::agentic::apply_provider_capabilities(
-            &crate::agentic::provider_capabilities(&candidate.profile),
+        let applied = crate::agentic::apply_workload_capabilities(
+            &self.workload_capabilities(&candidate.profile, workload_class),
             &mut provider_request,
+            workload_class == WorkloadClass::Trading,
         );
         let expected_json = if applied.native_tools {
             self::expected_json(
@@ -5846,8 +5897,13 @@ impl GailService {
                     }
                 };
                 match adapter.complete(&effective).await {
-                    Ok(response) => {
+                    Ok(mut response) => {
                         let latency_ms = started.elapsed().as_millis() as u64;
+                        // Reasoning never stays in the text, except that
+                        // trading replies are returned exactly as sent.
+                        if workload_class != WorkloadClass::Trading {
+                            crate::agentic::move_leading_reasoning(&mut response);
+                        }
                         // A tool call with no text is a complete reply.
                         if !response.has_output() {
                             if retry_empty && attempts < 2 {
@@ -12213,5 +12269,101 @@ Return only a JSON data instance that satisfies this schema:
             let response = service.complete(turn(text)).await.expect("later turn");
             assert_eq!(response.text, opening.text, "the session moved endpoints");
         }
+    }
+
+    // ----- Trading replies are returned exactly as sent -----
+
+    #[tokio::test]
+    async fn leading_think_block_moves_to_reasoning_except_for_trading() {
+        let content = "<think>\nweigh it\n</think>\n\n{\"action\":\"hold\",\"confidence\":0.5}";
+        let backend = replying_backend(content).await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = isolated_test_config(
+            temp.path(),
+            vec![local_llamacpp_profile("LlamaCppSM00", &backend.uri())],
+        );
+        let service = GailService::new(config).await.expect("service");
+
+        let advisory: ProviderCompletionRequest = serde_json::from_value(json!({
+            "provider": "openai",
+            "model": "qwen3.5:9b",
+            "api_key": "llamacpp-local",
+            "base_url": backend.uri(),
+            "messages": [{"role": "user", "content": "BTC/USDT outlook?"}],
+            "workflow": "trading",
+            "role": "assistant",
+            "request_category": "trading_advisory",
+            "request_profile": "trading",
+            "source": "gail_trading",
+        }))
+        .expect("advisory request");
+        let advice = service
+            .direct_complete(advisory)
+            .await
+            .expect("trading advisory");
+        assert_eq!(advice.text, content, "trading text must be unchanged");
+        assert_eq!(advice.reasoning_content, None);
+
+        let octobot: CompletionRequest = serde_json::from_value(json!({
+            "workflow": "general",
+            "role": "assistant",
+            "source": "octobot",
+            "include_configured": true,
+            "messages": [{"role": "user", "content": "BTC/USDT outlook?"}],
+        }))
+        .expect("octobot request");
+        let trading = service.complete(octobot).await.expect("trading completion");
+        assert_eq!(trading.text, content, "trading text must be unchanged");
+        assert_eq!(trading.reasoning_content, None);
+
+        let interactive = service
+            .complete(interactive_request("Should I hold?"))
+            .await
+            .expect("interactive completion");
+        assert_eq!(interactive.text, "{\"action\":\"hold\",\"confidence\":0.5}");
+        assert_eq!(interactive.reasoning_content.as_deref(), Some("weigh it"));
+    }
+
+    #[test]
+    fn native_tools_follow_the_workload_list() {
+        let config = GailConfig::default();
+        assert_eq!(
+            config.orchestration.native_tools_workloads,
+            vec!["interactive".to_string(), "solver".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn workload_capabilities_gate_native_features() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let opted_in = ProviderProfile {
+            native_tools_workloads: Some(vec!["trading".to_string()]),
+            ..local_llamacpp_profile("LlamaCppOptIn", "http://192.168.1.90:8080/v1")
+        };
+        let config = isolated_test_config(
+            temp.path(),
+            vec![
+                local_llamacpp_profile("LlamaCppDefault", "http://192.168.1.91:8080/v1"),
+                opted_in,
+            ],
+        );
+        let service = GailService::new(config).await.expect("service");
+        let default = service.config().providers[0].clone();
+        let opted_in = service.config().providers[1].clone();
+
+        let solver = service.workload_capabilities(&default, WorkloadClass::Solver);
+        assert!(solver.native_tools && solver.json_schema && solver.thinking);
+        let trading = service.workload_capabilities(&default, WorkloadClass::Trading);
+        assert!(!trading.native_tools && !trading.json_schema && !trading.thinking);
+
+        // A provider's own list replaces the default one.
+        let trading = service.workload_capabilities(&opted_in, WorkloadClass::Trading);
+        assert!(trading.native_tools);
+        assert!(!trading.json_schema && !trading.thinking);
+        assert!(
+            !service
+                .workload_capabilities(&opted_in, WorkloadClass::Solver)
+                .native_tools
+        );
     }
 }

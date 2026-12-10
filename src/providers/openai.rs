@@ -1127,7 +1127,13 @@ fn parse_chat_completion_reply(data: &Value, thinking_requested: bool) -> ChatCo
         .and_then(|message| message.get("content"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let (text, inline_reasoning) = agentic::split_reasoning(content, thinking_requested);
+    // Without a thinking request the content is returned as sent; outside
+    // trading, orchestration moves a leading think block afterwards.
+    let (text, inline_reasoning) = if thinking_requested {
+        agentic::split_reasoning(content, true)
+    } else {
+        (content.to_string(), None)
+    };
     let reasoning_content = message
         .and_then(|message| message.get("reasoning_content"))
         .and_then(Value::as_str)

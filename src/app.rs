@@ -3202,7 +3202,8 @@ impl ModelCapabilitySummary {
 /// Add `capabilities` to the gateway and provider model cards. `gail-auto`
 /// aggregates every usable configured provider, since orchestration may
 /// pick any of them, and adds `by_workload`: the same summary over only the
-/// providers each workload class may reach.
+/// providers each workload class may reach, with the features that class
+/// actually gets (trading keeps the text emulation by default).
 fn attach_model_capabilities(service: &GailService, cards: &mut [Value]) {
     let mut by_id: HashMap<String, ModelCapabilitySummary> = HashMap::new();
     let mut gateway: Option<ModelCapabilitySummary> = None;
@@ -3227,8 +3228,19 @@ fn attach_model_capabilities(service: &GailService, cards: &mut [Value]) {
             gateway = Some(gateway.map_or(summary, |existing| existing.merge(summary)));
             for (index, workload) in crate::config::PROVIDER_WORKLOAD_CLASSES.iter().enumerate() {
                 if summary.serves(workload) {
+                    // What this class actually gets: native tools only for
+                    // `native_tools_workloads`, no native json_schema or
+                    // thinking for trading.
+                    let mut for_workload = summary;
+                    if let Some(capabilities) = service.workload_capabilities_for(profile, workload)
+                    {
+                        for_workload.native_tools = capabilities.native_tools;
+                        for_workload.json_schema = capabilities.json_schema;
+                        for_workload.thinking = capabilities.thinking;
+                    }
                     let slot = &mut gateway_by_workload[index];
-                    *slot = Some(slot.map_or(summary, |existing| existing.merge(summary)));
+                    *slot =
+                        Some(slot.map_or(for_workload, |existing| existing.merge(for_workload)));
                 }
             }
         }
@@ -5157,6 +5169,110 @@ mod tests {
         );
     }
 
+    fn octobot_tool_request() -> Value {
+        json!({
+            "model": "gail-auto",
+            "tools": [lookup_tool()],
+            "tool_choice": "auto",
+            "messages": [
+                {"role": "system", "content": "You are OctoBot's trading assistant."},
+                {"role": "user", "content": "Should I buy BTC/USDT now? Look up the market data first."}
+            ]
+        })
+    }
+
+    #[tokio::test]
+    async fn octobot_trading_tool_requests_keep_text_emulation_by_default() {
+        let backend = agentic_backend(
+            "qwen3.5:9b",
+            agentic_reply(
+                "qwen3.5:9b",
+                json!({
+                    "role": "assistant",
+                    "content": "{\"tool_name\":\"lookup\",\"arguments\":{\"query\":\"BTC/USDT\"}}"
+                }),
+                "stop",
+            ),
+        )
+        .await;
+        let config = GailConfig {
+            providers: vec![agentic_llamacpp_profile(
+                "LlamaCppSM00",
+                "qwen3.5:9b",
+                &backend.uri(),
+            )],
+            ..GailConfig::default()
+        };
+        let service = test_service_with_config(config).await;
+
+        let payload = read_json(post_openai_chat(service, &[], octobot_tool_request()).await).await;
+
+        let choice = &payload["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls", "{payload}");
+        assert_eq!(
+            choice["message"]["tool_calls"][0]["function"]["name"],
+            "lookup"
+        );
+        let forwarded = &forwarded_chat_bodies(&backend).await[0];
+        assert!(forwarded.get("tools").is_none(), "{forwarded}");
+        assert!(forwarded.get("tool_choice").is_none(), "{forwarded}");
+        assert_eq!(forwarded["response_format"], json!({"type": "json_object"}));
+        assert_eq!(
+            forwarded["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
+        let system = forwarded["messages"][0]["content"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(system.contains("\"tool_name\""), "{forwarded}");
+        assert!(system.ends_with("/no_think"), "{forwarded}");
+    }
+
+    #[tokio::test]
+    async fn trading_native_tools_are_a_configuration_opt_in() {
+        let call = json!({
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": "{\"query\":\"BTC/USDT\"}"}
+        });
+        let backend = agentic_backend(
+            "qwen3.5:9b",
+            agentic_reply(
+                "qwen3.5:9b",
+                json!({"role": "assistant", "content": null, "tool_calls": [call.clone()]}),
+                "tool_calls",
+            ),
+        )
+        .await;
+        let mut config = GailConfig {
+            providers: vec![agentic_llamacpp_profile(
+                "LlamaCppSM00",
+                "qwen3.5:9b",
+                &backend.uri(),
+            )],
+            ..GailConfig::default()
+        };
+        config.orchestration.native_tools_workloads = vec![
+            "interactive".to_string(),
+            "solver".to_string(),
+            "trading".to_string(),
+        ];
+        let service = test_service_with_config(config).await;
+
+        let payload = read_json(post_openai_chat(service, &[], octobot_tool_request()).await).await;
+
+        assert_eq!(
+            payload["choices"][0]["message"]["tool_calls"],
+            json!([call])
+        );
+        let forwarded = &forwarded_chat_bodies(&backend).await[0];
+        assert_eq!(
+            forwarded["tools"][0]["function"]["name"], "lookup",
+            "{forwarded}"
+        );
+        assert!(forwarded.get("response_format").is_none(), "{forwarded}");
+    }
+
     #[tokio::test]
     async fn openai_chat_forwards_json_schema_natively() {
         let backend = agentic_backend(
@@ -5378,6 +5494,11 @@ mod tests {
             gateway["by_workload"]["trading"]["context_window_tokens"],
             n1sdp["context_window_tokens"]
         );
+        // Trading keeps the text emulation by default.
+        assert_eq!(gateway["by_workload"]["solver"]["native_tools"], true);
+        assert_eq!(gateway["by_workload"]["trading"]["native_tools"], false);
+        assert_eq!(gateway["by_workload"]["trading"]["json_schema"], false);
+        assert_eq!(gateway["by_workload"]["trading"]["thinking"], false);
     }
 
     #[tokio::test]
