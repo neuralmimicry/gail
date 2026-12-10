@@ -2076,6 +2076,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: "user".to_string(),
                 content: MessageContent::Text("hello".to_string()),
+                ..Default::default()
             }],
             system: None,
             max_tokens: Some(8),
@@ -2092,6 +2093,7 @@ mod tests {
             strict_no_downgrade: None,
             source: None,
             request_profile: None,
+            extensions: Default::default(),
         };
 
         let response = provider
@@ -2140,6 +2142,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: "user".to_string(),
                 content: MessageContent::Text("hello".to_string()),
+                ..Default::default()
             }],
             system: None,
             max_tokens: Some(8),
@@ -2153,6 +2156,7 @@ mod tests {
             strict_no_downgrade: None,
             source: None,
             request_profile: None,
+            extensions: Default::default(),
         };
 
         let error = provider
@@ -2203,6 +2207,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: "user".to_string(),
                 content: MessageContent::Text("hello".to_string()),
+                ..Default::default()
             }],
             system: None,
             max_tokens: Some(8),
@@ -2216,6 +2221,7 @@ mod tests {
             strict_no_downgrade: Some(true),
             source: None,
             request_profile: None,
+            extensions: Default::default(),
         };
 
         let response = provider
@@ -2264,6 +2270,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: "user".to_string(),
                 content: MessageContent::Text("hello".to_string()),
+                ..Default::default()
             }],
             system: None,
             max_tokens: Some(8),
@@ -2277,6 +2284,7 @@ mod tests {
             strict_no_downgrade: Some(true),
             source: None,
             request_profile: None,
+            extensions: Default::default(),
         };
 
         let response = provider
@@ -2324,6 +2332,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: "user".to_string(),
                 content: MessageContent::Text("hello".to_string()),
+                ..Default::default()
             }],
             system: None,
             max_tokens: Some(8),
@@ -2337,6 +2346,7 @@ mod tests {
             strict_no_downgrade: None,
             source: None,
             request_profile: None,
+            extensions: Default::default(),
         };
 
         let error = provider
@@ -2388,6 +2398,7 @@ mod tests {
                 content: MessageContent::Text(
                     "Return only JSON. Do not use thinking. /no_think".to_string(),
                 ),
+                ..Default::default()
             }],
             system: None,
             max_tokens: Some(8),
@@ -2401,6 +2412,7 @@ mod tests {
             strict_no_downgrade: None,
             source: None,
             request_profile: None,
+            extensions: Default::default(),
         };
 
         let error = provider

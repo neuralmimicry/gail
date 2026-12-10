@@ -35,9 +35,9 @@ use crate::{
     errors::{GailError, Result},
     model_credentials::ProviderCredentials,
     models::{
-        AerDecodeRequest, AerDecodeResponse, AerEncodeRequest, AerEncodeResponse, ChatMessage,
-        CompletionRequest, CompletionResponse, ContentPart, HealthResponse, ImageUrlValue,
-        MessageContent, NeuromorphicAnalyzeRequest, NeuromorphicPredictRequest,
+        AerDecodeRequest, AerDecodeResponse, AerEncodeRequest, AerEncodeResponse, ChatExtensions,
+        ChatMessage, CompletionRequest, CompletionResponse, ContentPart, HealthResponse,
+        ImageUrlValue, MessageContent, NeuromorphicAnalyzeRequest, NeuromorphicPredictRequest,
         NeuromorphicPredictResponse, OpenAIChatCompletionRequest, OpenAIResponseFormat,
         OpenAIResponseRequest, ProviderCompletionRequest, SpecialistAnalysisResponse,
         TranscriptionResponse,
@@ -319,6 +319,9 @@ pub(crate) fn alexa_asker(service: GailService) -> crate::alexa::Asker {
                 tool_choice: None,
                 parallel_tool_calls: None,
                 reasoning: None,
+                reasoning_effort: None,
+                chat_template_kwargs: None,
+                prompt_cache_key: None,
                 workflow: None,
                 role: None,
                 provider: None,
@@ -674,12 +677,15 @@ async fn openai_models(State(service): State<GailService>, headers: HeaderMap) -
 async fn openai_chat_completions(
     State(service): State<GailService>,
     headers: HeaderMap,
-    Json(request): Json<OpenAIChatCompletionRequest>,
+    Json(mut request): Json<OpenAIChatCompletionRequest>,
 ) -> Response {
     let auth = match service.authorize(&headers, "llm") {
         Ok(auth) => auth,
         Err(error) => return openai_error_response(error),
     };
+    if request.prompt_cache_key.is_none() {
+        request.prompt_cache_key = session_header(&headers);
+    }
     let stream_response = request.stream.unwrap_or(false);
     let tool_context = OpenAIToolContext::from_tools(request.tools.as_ref());
     let response_schema_context = OpenAIResponseSchemaContext::from_chat_request(&request);
@@ -1871,6 +1877,12 @@ async fn dispatch_openai_chat_completion(
         OpenAIResolvedRoute::Orchestrated { public_model, .. }
         | OpenAIResolvedRoute::Explicit { public_model, .. } => public_model.clone(),
     };
+    let extensions = openai_chat_extensions(&request);
+    let reasoning_effort = request
+        .reasoning
+        .as_ref()
+        .and_then(|reasoning| reasoning.effort.clone())
+        .or_else(|| request.reasoning_effort.clone());
     let (system_from_messages, messages) = split_system_messages(request.messages);
     let request_category = route_request_category(&route, request.request_category);
     let role = role_for_request(request.role, request_category.as_deref());
@@ -1882,7 +1894,7 @@ async fn dispatch_openai_chat_completion(
         route_system_suffix(&route),
     ]);
 
-    let completion_request = build_completion_request(
+    let mut completion_request = build_completion_request(
         route.clone(),
         request.workflow.clone(),
         role.clone(),
@@ -1891,10 +1903,7 @@ async fn dispatch_openai_chat_completion(
         system.clone(),
         request.max_tokens,
         request.temperature,
-        request
-            .reasoning
-            .clone()
-            .and_then(|reasoning| reasoning.effort),
+        reasoning_effort.clone(),
         request.include_configured,
         request.selection_mode,
         request.max_candidates,
@@ -1904,6 +1913,10 @@ async fn dispatch_openai_chat_completion(
         source.map(str::to_string),
         request.metadata.as_ref().and_then(metadata_request_profile),
     );
+    completion_request.extensions = extensions.clone();
+    if let Some(profile) = route_named_profile(&route, request.provider.as_deref()) {
+        service.check_named_provider_workload(&completion_request, profile)?;
+    }
     let response = match route {
         OpenAIResolvedRoute::Orchestrated { .. } => service.complete(completion_request).await?,
         OpenAIResolvedRoute::Explicit {
@@ -1912,7 +1925,7 @@ async fn dispatch_openai_chat_completion(
             profile,
             ..
         } if explicit_request_provider_override => {
-            let direct_request = build_direct_provider_request(
+            let mut direct_request = build_direct_provider_request(
                 provider,
                 model,
                 profile,
@@ -1923,13 +1936,14 @@ async fn dispatch_openai_chat_completion(
                 system,
                 request.max_tokens,
                 request.temperature,
-                request.reasoning.and_then(|reasoning| reasoning.effort),
+                reasoning_effort,
                 request.api_key,
                 request.access_token,
                 request.base_url,
                 source.map(str::to_string),
                 request.metadata.as_ref().and_then(metadata_request_profile),
             );
+            direct_request.extensions = extensions;
             service.direct_complete(direct_request).await?
         }
         OpenAIResolvedRoute::Explicit { .. } => service.complete(completion_request).await?,
@@ -1984,6 +1998,9 @@ async fn dispatch_openai_responses(
         source.map(str::to_string),
         request.metadata.as_ref().and_then(metadata_request_profile),
     );
+    if let Some(profile) = route_named_profile(&route, request.provider.as_deref()) {
+        service.check_named_provider_workload(&completion_request, profile)?;
+    }
     let response = match route {
         OpenAIResolvedRoute::Orchestrated { .. } => service.complete(completion_request).await?,
         OpenAIResolvedRoute::Explicit {
@@ -2064,6 +2081,7 @@ fn build_direct_provider_request(
         strict_no_downgrade: None,
         source,
         request_profile,
+        extensions: ChatExtensions::default(),
     }
 }
 
@@ -2087,6 +2105,29 @@ fn profile_credentials_follow(
     profile
         .and_then(|item| item.base_url.as_deref())
         .is_some_and(|configured| crate::request_endpoints::same_endpoint(requested, configured))
+}
+
+/// The configured profile a request named itself through the `provider`
+/// hint (for example `LlamaCppN1SDP`), as opposed to a provider type such
+/// as `openai`. Such a request is refused when the profile's `workloads`
+/// exclude it, rather than served by a different endpoint.
+fn route_named_profile<'a>(
+    route: &'a OpenAIResolvedRoute,
+    provider_hint: Option<&str>,
+) -> Option<&'a ProviderProfile> {
+    let OpenAIResolvedRoute::Explicit {
+        profile: Some(profile),
+        ..
+    } = route
+    else {
+        return None;
+    };
+    let hint = provider_hint
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    (hint.eq_ignore_ascii_case(profile.name.trim())
+        && !is_supported_provider(hint.to_ascii_lowercase().as_str()))
+    .then_some(profile)
 }
 
 fn explicit_request_has_provider_override(
@@ -2150,6 +2191,7 @@ fn build_completion_request(
             request_category,
             source,
             request_profile,
+            extensions: ChatExtensions::default(),
         },
         OpenAIResolvedRoute::Explicit {
             provider,
@@ -2225,6 +2267,7 @@ fn build_completion_request(
                 request_category,
                 source,
                 request_profile,
+                extensions: ChatExtensions::default(),
             }
         }
     }
@@ -2479,6 +2522,7 @@ fn parse_openai_input_items(items: &[Value]) -> Result<(Option<String>, Vec<Chat
                                 messages.push(ChatMessage {
                                     role: "user".to_string(),
                                     content,
+                                    ..ChatMessage::default()
                                 });
                             }
                             continue;
@@ -2528,6 +2572,7 @@ fn openai_role_content(
         Some(ChatMessage {
             role: role.to_string(),
             content,
+            ..ChatMessage::default()
         }),
     ))
 }
@@ -2643,12 +2688,7 @@ fn extract_image_url(object: &serde_json::Map<String, Value>) -> Option<String> 
 }
 
 fn openai_tool_name(tool: &Value) -> Option<String> {
-    tool.get("function")
-        .and_then(|function| function.get("name"))
-        .and_then(Value::as_str)
-        .or_else(|| tool.get("name").and_then(Value::as_str))
-        .filter(|name| !name.trim().is_empty())
-        .map(|name| name.trim().to_string())
+    crate::agentic::openai_tool_name(tool)
 }
 
 fn response_format_system_hint(format: Option<&OpenAIResponseFormat>) -> Option<String> {
@@ -2663,25 +2703,69 @@ fn response_format_system_hint(format: Option<&OpenAIResponseFormat>) -> Option<
         return Some("Return only valid JSON with no markdown fences or commentary.".to_string());
     }
     if kind == "json_schema" || format.json_schema.is_some() {
-        let schema = format
-            .json_schema
-            .as_ref()
-            .and_then(|value| value.get("schema").cloned().or_else(|| Some(value.clone())))
-            .unwrap_or(Value::Null);
-        let schema_text = serde_json::to_string(&schema).unwrap_or_else(|_| "{}".to_string());
-        return Some(format!(
-            "Return only a JSON data instance that satisfies this schema: {schema_text}. The schema is not the answer; do not echo `$defs`, `properties`, `required`, `title`, `type`, or `additionalProperties` unless those are explicitly required as user data fields."
+        return Some(crate::agentic::json_schema_system_hint(
+            format.json_schema.as_ref(),
         ));
     }
     None
 }
 
 fn tool_call_system_hint(tools: Option<&Value>) -> Option<String> {
-    let context = OpenAIToolContext::from_tools(tools)?;
-    Some(format!(
-        "The caller supplied OpenAI tools. If a tool should be used, return only valid JSON in this exact shape: {{\"tool_name\":\"<one of: {}>\",\"arguments\":{{...}}}}. Do not return bare tool arguments or prose.",
-        context.tool_names.join(", ")
-    ))
+    crate::agentic::tool_call_system_hint(tools)
+}
+
+/// Native-forwarding fields of an OpenAI chat request (see
+/// `crate::agentic`). Tools and a `json_schema` format still also produce
+/// their system hints, which providers without the native feature use.
+fn openai_chat_extensions(request: &OpenAIChatCompletionRequest) -> ChatExtensions {
+    let tools = request
+        .tools
+        .clone()
+        .filter(|tools| tools.as_array().is_some_and(|items| !items.is_empty()));
+    let has_tools = tools.is_some();
+    let response_format = request
+        .response_format
+        .as_ref()
+        .filter(|format| {
+            format
+                .format_type
+                .as_deref()
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("json_schema"))
+                || (format.format_type.is_none() && format.json_schema.is_some())
+        })
+        .and_then(|format| format.json_schema.clone())
+        .map(|json_schema| json!({"type": "json_schema", "json_schema": json_schema}));
+    ChatExtensions {
+        tools,
+        tool_choice: request.tool_choice.clone().filter(|_| has_tools),
+        parallel_tool_calls: request.parallel_tool_calls.filter(|_| has_tools),
+        response_format,
+        enable_thinking: crate::agentic::explicit_thinking_request(
+            request.reasoning_effort.as_deref(),
+            request.chat_template_kwargs.as_ref(),
+        ),
+        chat_template_kwargs: request
+            .chat_template_kwargs
+            .clone()
+            .filter(Value::is_object),
+        prompt_cache_key: request
+            .prompt_cache_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(ToOwned::to_owned),
+    }
+}
+
+/// Session id from `X-Gail-Session-Id` (or `X-Session-Id`), used like
+/// `prompt_cache_key` for endpoint affinity.
+fn session_header(headers: &HeaderMap) -> Option<String> {
+    ["x-gail-session-id", "x-session-id"]
+        .iter()
+        .find_map(|name| headers.get(*name)?.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 256)
+        .map(ToOwned::to_owned)
 }
 
 fn route_request_category(
@@ -2768,6 +2852,7 @@ fn user_text_message(text: &str) -> ChatMessage {
     ChatMessage {
         role: "user".to_string(),
         content: MessageContent::Text(text.to_string()),
+        ..ChatMessage::default()
     }
 }
 
@@ -3010,6 +3095,8 @@ fn openai_model_cards(service: &GailService) -> Vec<Value> {
         }
     }
 
+    attach_model_capabilities(service, &mut cards);
+
     for specialist in &service.config().specialists {
         let prefix = if specialist.engine_type.eq_ignore_ascii_case("aarnn") {
             "aarnn"
@@ -3041,6 +3128,136 @@ fn openai_model_cards(service: &GailService) -> Vec<Value> {
     }
 
     cards
+}
+
+/// What a caller can rely on for one model id, across every endpoint that
+/// can serve it: the smallest context window and the features all of them
+/// support. `workloads` is the union of the classes those endpoints serve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModelCapabilitySummary {
+    context_window_tokens: Option<usize>,
+    native_tools: bool,
+    json_schema: bool,
+    thinking: bool,
+    /// Bit `i` set: the class `PROVIDER_WORKLOAD_CLASSES[i]` is served.
+    workloads: u8,
+}
+
+impl ModelCapabilitySummary {
+    fn of(service: &GailService, profile: &ProviderProfile) -> Self {
+        let capabilities = crate::agentic::provider_capabilities(profile);
+        let workloads = service
+            .profile_workload_labels(profile)
+            .iter()
+            .filter_map(|label| {
+                crate::config::PROVIDER_WORKLOAD_CLASSES
+                    .iter()
+                    .position(|class| class == label)
+            })
+            .fold(0u8, |mask, index| mask | (1 << index));
+        Self {
+            context_window_tokens: service.effective_context_window_tokens(profile),
+            native_tools: capabilities.native_tools,
+            json_schema: capabilities.json_schema,
+            thinking: capabilities.thinking,
+            workloads,
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        Self {
+            context_window_tokens: match (self.context_window_tokens, other.context_window_tokens) {
+                (Some(left), Some(right)) => Some(left.min(right)),
+                (left, right) => left.or(right),
+            },
+            native_tools: self.native_tools && other.native_tools,
+            json_schema: self.json_schema && other.json_schema,
+            thinking: self.thinking && other.thinking,
+            workloads: self.workloads | other.workloads,
+        }
+    }
+
+    fn serves(self, workload: &str) -> bool {
+        crate::config::PROVIDER_WORKLOAD_CLASSES
+            .iter()
+            .position(|class| *class == workload)
+            .is_some_and(|index| self.workloads & (1 << index) != 0)
+    }
+
+    fn to_value(self) -> Value {
+        let workloads = crate::config::PROVIDER_WORKLOAD_CLASSES
+            .iter()
+            .filter(|class| self.serves(class))
+            .collect::<Vec<_>>();
+        json!({
+            "context_window_tokens": self.context_window_tokens,
+            "native_tools": self.native_tools,
+            "json_schema": self.json_schema,
+            "thinking": self.thinking,
+            "workloads": workloads,
+        })
+    }
+}
+
+/// Add `capabilities` to the gateway and provider model cards. `gail-auto`
+/// aggregates every usable configured provider, since orchestration may
+/// pick any of them, and adds `by_workload`: the same summary over only the
+/// providers each workload class may reach.
+fn attach_model_capabilities(service: &GailService, cards: &mut [Value]) {
+    let mut by_id: HashMap<String, ModelCapabilitySummary> = HashMap::new();
+    let mut gateway: Option<ModelCapabilitySummary> = None;
+    let mut gateway_by_workload: Vec<Option<ModelCapabilitySummary>> =
+        vec![None; crate::config::PROVIDER_WORKLOAD_CLASSES.len()];
+    for profile in &service.config().providers {
+        let summary = ModelCapabilitySummary::of(service, profile);
+        let provider = normalize_provider_type(profile.provider_type.as_str());
+        let model = profile
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("default");
+        for id in [format!("{provider}/{model}"), model.to_string()] {
+            by_id
+                .entry(id)
+                .and_modify(|existing| *existing = existing.merge(summary))
+                .or_insert(summary);
+        }
+        if crate::orchestration::provider_profile_is_usable(profile) {
+            gateway = Some(gateway.map_or(summary, |existing| existing.merge(summary)));
+            for (index, workload) in crate::config::PROVIDER_WORKLOAD_CLASSES.iter().enumerate() {
+                if summary.serves(workload) {
+                    let slot = &mut gateway_by_workload[index];
+                    *slot = Some(slot.map_or(summary, |existing| existing.merge(summary)));
+                }
+            }
+        }
+    }
+    for card in cards.iter_mut() {
+        let Some(id) = card.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let is_gateway = id == "gail-auto";
+        let summary = if is_gateway {
+            gateway
+        } else {
+            by_id.get(id).copied()
+        };
+        if let Some(summary) = summary {
+            let mut value = summary.to_value();
+            if is_gateway {
+                let by_workload = crate::config::PROVIDER_WORKLOAD_CLASSES
+                    .iter()
+                    .zip(&gateway_by_workload)
+                    .filter_map(|(workload, summary)| {
+                        summary.map(|summary| ((*workload).to_string(), summary.to_value()))
+                    })
+                    .collect::<serde_json::Map<_, _>>();
+                value["by_workload"] = Value::Object(by_workload);
+            }
+            card["capabilities"] = value;
+        }
+    }
 }
 
 fn push_openai_model_card(
@@ -3127,8 +3344,8 @@ fn openai_chat_completion_stream(
     });
     events.push(Ok(Event::default().data(role_chunk.to_string())));
 
-    for chunk in chunks {
-        let content_chunk = json!({
+    let delta_chunk = |delta: Value| {
+        json!({
             "id": id.clone(),
             "object": "chat.completion.chunk",
             "created": created,
@@ -3136,13 +3353,46 @@ fn openai_chat_completion_stream(
             "choices": [
                 {
                     "index": 0,
-                    "delta": {"content": chunk},
+                    "delta": delta,
                     "finish_reason": Value::Null,
                 }
             ]
-        });
-        events.push(Ok(Event::default().data(content_chunk.to_string())));
+        })
+    };
+    if let Some(reasoning) = response.reasoning_content.as_ref() {
+        events.push(Ok(Event::default().data(
+            delta_chunk(json!({"reasoning_content": reasoning})).to_string(),
+        )));
     }
+
+    for chunk in chunks {
+        events.push(Ok(
+            Event::default().data(delta_chunk(json!({"content": chunk})).to_string())
+        ));
+    }
+
+    // Native tool calls go out whole, one indexed delta per call.
+    let tool_calls = native_tool_calls(&response).map(|calls| {
+        calls
+            .iter()
+            .enumerate()
+            .map(|(index, call)| {
+                let mut call = call.clone();
+                if let Some(object) = call.as_object_mut() {
+                    object.insert("index".to_string(), json!(index));
+                }
+                call
+            })
+            .collect::<Vec<_>>()
+    });
+    let finish_reason = if let Some(tool_calls) = tool_calls {
+        events.push(Ok(
+            Event::default().data(delta_chunk(json!({"tool_calls": tool_calls})).to_string())
+        ));
+        "tool_calls"
+    } else {
+        "stop"
+    };
 
     let terminal_chunk = json!({
         "id": id,
@@ -3153,7 +3403,7 @@ fn openai_chat_completion_stream(
             {
                 "index": 0,
                 "delta": {},
-                "finish_reason": "stop",
+                "finish_reason": finish_reason,
             }
         ],
         "usage": openai_usage_body(response.usage.as_ref()),
@@ -3522,16 +3772,40 @@ fn sanitize_openai_id_fragment(value: &str) -> String {
         .collect::<String>()
 }
 
+/// Native tool calls returned by the provider, if any.
+fn native_tool_calls(response: &CompletionResponse) -> Option<&[Value]> {
+    response
+        .tool_calls
+        .as_deref()
+        .filter(|calls| !calls.is_empty())
+}
+
 fn openai_chat_completion_body(
     public_model: &str,
     response: &CompletionResponse,
     tool_context: Option<&OpenAIToolContext>,
 ) -> Value {
-    let synthesized_tool_call = tool_context.and_then(|context| {
-        synthesize_openai_tool_call(&response.request_id, response.text.as_str(), context)
-    });
-    let (message, finish_reason) = match synthesized_tool_call {
-        Some(tool_call) => (
+    // Native tool calls are returned verbatim. Without them, a reply to a
+    // tools request is parsed for an emulated call as before.
+    let synthesized_tool_call = tool_context
+        .filter(|_| native_tool_calls(response).is_none())
+        .and_then(|context| {
+            synthesize_openai_tool_call(&response.request_id, response.text.as_str(), context)
+        });
+    let (mut message, finish_reason) = match (native_tool_calls(response), synthesized_tool_call) {
+        (Some(tool_calls), _) => (
+            json!({
+                "role": "assistant",
+                "content": if response.text.trim().is_empty() {
+                    Value::Null
+                } else {
+                    json!(response.text)
+                },
+                "tool_calls": tool_calls,
+            }),
+            "tool_calls",
+        ),
+        (None, Some(tool_call)) => (
             json!({
                 "role": "assistant",
                 "content": Value::Null,
@@ -3539,7 +3813,7 @@ fn openai_chat_completion_body(
             }),
             "tool_calls",
         ),
-        None => (
+        (None, None) => (
             json!({
                 "role": "assistant",
                 "content": response.text,
@@ -3547,6 +3821,9 @@ fn openai_chat_completion_body(
             "stop",
         ),
     };
+    if let Some(reasoning) = response.reasoning_content.as_ref() {
+        message["reasoning_content"] = json!(reasoning);
+    }
     json!({
         "id": format!("chatcmpl_{}", response.request_id),
         "object": "chat.completion",
@@ -3647,6 +3924,11 @@ fn gail_response_body(response: &CompletionResponse) -> Value {
     });
     if let Some(estimate) = response.processing_time_estimate_ms {
         payload["processing_time_estimate_ms"] = json!(estimate);
+    }
+    if let Some(finish_reason) = response.finish_reason.as_ref() {
+        // The provider's own finish reason (for example `length`); the
+        // OpenAI `finish_reason` keeps Gail's established values.
+        payload["provider_finish_reason"] = json!(finish_reason);
     }
     if let Some(trace) = response.trace.as_ref() {
         payload["trace"] = serde_json::to_value(trace).unwrap_or(Value::Null);
@@ -4455,6 +4737,9 @@ fn degraded_openai_completion_response(text: String, reason: String) -> Completi
             "reason": reason,
             "safety_action": "hold_no_trade",
         })),
+        tool_calls: None,
+        reasoning_content: None,
+        finish_reason: None,
     }
 }
 
@@ -4638,6 +4923,570 @@ mod tests {
             .await
             .expect("body");
         serde_json::from_slice(&bytes).expect("json")
+    }
+
+    // ----- Agentic chat completions -----
+
+    fn agentic_llamacpp_profile(name: &str, model: &str, base_url: &str) -> ProviderProfile {
+        ProviderProfile {
+            name: name.to_string(),
+            provider_type: "openai".to_string(),
+            model: Some(model.to_string()),
+            api_key: Some("llamacpp-local".to_string()),
+            base_url: Some(base_url.to_string()),
+            ..ProviderProfile::default()
+        }
+    }
+
+    async fn agentic_backend(model: &str, reply: Value) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": model}]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn agentic_reply(model: &str, message: Value, finish_reason: &str) -> Value {
+        json!({
+            "id": "chatcmpl-agentic",
+            "object": "chat.completion",
+            "model": model,
+            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 7, "total_tokens": 16}
+        })
+    }
+
+    async fn forwarded_chat_bodies(server: &MockServer) -> Vec<Value> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.url.path().ends_with("/chat/completions"))
+            .filter_map(|request| serde_json::from_slice::<Value>(&request.body).ok())
+            // Gail's readiness probe is not part of the exchange under test.
+            .filter(|body| !body.to_string().contains("You are a readiness probe"))
+            .collect()
+    }
+
+    async fn post_openai_chat(
+        service: GailService,
+        headers: &[(&str, &str)],
+        body: Value,
+    ) -> Response {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("authorization", "Bearer secret")
+            .header("content-type", "application/json");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        build_router(service)
+            .oneshot(
+                builder
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .expect("response")
+    }
+
+    fn lookup_tool() -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Look a term up.",
+                "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn openai_chat_tool_call_round_trip_is_native() {
+        let call = json!({
+            "id": "call_2",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": "{\"query\":\"llama.cpp\"}"}
+        });
+        let backend = agentic_backend(
+            "qwen3.5:9b",
+            agentic_reply(
+                "qwen3.5:9b",
+                json!({"role": "assistant", "content": null, "tool_calls": [call.clone()]}),
+                "tool_calls",
+            ),
+        )
+        .await;
+        let config = GailConfig {
+            providers: vec![agentic_llamacpp_profile(
+                "LlamaCppSM00",
+                "qwen3.5:9b",
+                &backend.uri(),
+            )],
+            ..GailConfig::default()
+        };
+        let service = test_service_with_config(config).await;
+
+        let response = post_openai_chat(
+            service,
+            &[("x-gail-session-id", "solver-session-7")],
+            json!({
+                "model": "gail-auto",
+                "tools": [lookup_tool()],
+                "tool_choice": "auto",
+                "messages": [
+                    {"role": "user", "content": "Look up gail, then llama.cpp."},
+                    {"role": "assistant", "content": null, "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{\"query\":\"gail\"}"}
+                    }]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "Gail routes LLM calls."}
+                ]
+            }),
+        )
+        .await;
+        let payload = read_json(response).await;
+
+        let choice = &payload["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls", "{payload}");
+        assert_eq!(choice["message"]["content"], Value::Null);
+        assert_eq!(choice["message"]["tool_calls"], json!([call]));
+
+        let bodies = forwarded_chat_bodies(&backend).await;
+        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        let forwarded = &bodies[0];
+        assert_eq!(forwarded["tools"][0]["function"]["name"], "lookup");
+        assert_eq!(forwarded["tool_choice"], "auto");
+        assert_eq!(forwarded["prompt_cache_key"], "solver-session-7");
+        assert!(forwarded.get("response_format").is_none(), "{forwarded}");
+        let messages = forwarded["messages"].as_array().expect("messages");
+        assert!(
+            messages.iter().all(|message| !message["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("\"tool_name\"")),
+            "the text tool hint must not reach a native provider: {forwarded}"
+        );
+        let assistant = messages
+            .iter()
+            .find(|message| message["role"] == "assistant")
+            .expect("assistant turn");
+        assert_eq!(assistant["content"], Value::Null);
+        assert_eq!(assistant["tool_calls"][0]["id"], "call_1");
+        let tool = messages
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .expect("tool turn");
+        assert_eq!(tool["tool_call_id"], "call_1");
+    }
+
+    #[tokio::test]
+    async fn openai_chat_tools_fall_back_to_text_emulation_when_disabled() {
+        let backend = agentic_backend(
+            "qwen3.5:9b",
+            agentic_reply(
+                "qwen3.5:9b",
+                json!({
+                    "role": "assistant",
+                    "content": "{\"tool_name\":\"lookup\",\"arguments\":{\"query\":\"gail\"}}"
+                }),
+                "stop",
+            ),
+        )
+        .await;
+        let config = GailConfig {
+            providers: vec![ProviderProfile {
+                supports_native_tools: Some(false),
+                ..agentic_llamacpp_profile("LlamaCppSM00", "qwen3.5:9b", &backend.uri())
+            }],
+            ..GailConfig::default()
+        };
+        let service = test_service_with_config(config).await;
+
+        let response = post_openai_chat(
+            service,
+            &[],
+            json!({
+                "model": "gail-auto",
+                "tools": [lookup_tool()],
+                "messages": [
+                    {"role": "user", "content": "Look up gail."},
+                    {"role": "assistant", "content": null, "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{\"query\":\"x\"}"}
+                    }]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "nothing"}
+                ]
+            }),
+        )
+        .await;
+        let payload = read_json(response).await;
+
+        let choice = &payload["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls", "{payload}");
+        assert_eq!(
+            choice["message"]["tool_calls"][0]["function"]["name"],
+            "lookup"
+        );
+        let forwarded = &forwarded_chat_bodies(&backend).await[0];
+        assert!(forwarded.get("tools").is_none(), "{forwarded}");
+        let messages = forwarded["messages"].as_array().expect("messages");
+        assert!(
+            messages.iter().all(|message| message["role"] != "tool"),
+            "tool history must be rendered as text: {forwarded}"
+        );
+        assert!(
+            messages.iter().any(|message| message["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("\"tool_name\"")),
+            "the emulation hint must be present: {forwarded}"
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_chat_forwards_json_schema_natively() {
+        let backend = agentic_backend(
+            "qwen3.5:9b",
+            agentic_reply(
+                "qwen3.5:9b",
+                json!({"role": "assistant", "content": "{\"verdict\":\"ok\"}"}),
+                "stop",
+            ),
+        )
+        .await;
+        let config = GailConfig {
+            providers: vec![agentic_llamacpp_profile(
+                "LlamaCppSM00",
+                "qwen3.5:9b",
+                &backend.uri(),
+            )],
+            ..GailConfig::default()
+        };
+        let service = test_service_with_config(config).await;
+        let schema = json!({
+            "type": "object",
+            "properties": {"verdict": {"type": "string"}},
+            "required": ["verdict"]
+        });
+
+        let response = post_openai_chat(
+            service,
+            &[],
+            json!({
+                "model": "gail-auto",
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "verdict", "strict": true, "schema": schema}
+                },
+                "messages": [{"role": "user", "content": "Give a verdict."}]
+            }),
+        )
+        .await;
+        let payload = read_json(response).await;
+        assert_eq!(
+            payload["choices"][0]["message"]["content"],
+            "{\"verdict\":\"ok\"}"
+        );
+
+        let forwarded = &forwarded_chat_bodies(&backend).await[0];
+        assert_eq!(forwarded["response_format"]["type"], "json_schema");
+        assert_eq!(
+            forwarded["response_format"]["json_schema"]["name"],
+            "verdict"
+        );
+        assert_eq!(
+            forwarded["response_format"]["json_schema"]["schema"],
+            schema
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_chat_thinking_is_opt_in_and_returned_separately() {
+        let backend = agentic_backend(
+            "qwen3.5:9b",
+            agentic_reply(
+                "qwen3.5:9b",
+                json!({
+                    "role": "assistant",
+                    "reasoning_content": "Two plus two is four.",
+                    "content": "4"
+                }),
+                "stop",
+            ),
+        )
+        .await;
+        let config = GailConfig {
+            providers: vec![agentic_llamacpp_profile(
+                "LlamaCppSM00",
+                "qwen3.5:9b",
+                &backend.uri(),
+            )],
+            ..GailConfig::default()
+        };
+        let service = test_service_with_config(config).await;
+
+        let thinking = read_json(
+            post_openai_chat(
+                service.clone(),
+                &[],
+                json!({
+                    "model": "gail-auto",
+                    "reasoning_effort": "high",
+                    "messages": [
+                        {"role": "system", "content": "Answer briefly."},
+                        {"role": "user", "content": "What is 2+2?"}
+                    ]
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(thinking["choices"][0]["message"]["content"], "4");
+        assert_eq!(
+            thinking["choices"][0]["message"]["reasoning_content"],
+            "Two plus two is four."
+        );
+
+        let plain = read_json(
+            post_openai_chat(
+                service,
+                &[],
+                json!({
+                    "model": "gail-auto",
+                    "messages": [
+                        {"role": "system", "content": "Answer briefly."},
+                        {"role": "user", "content": "What is 3+3?"}
+                    ]
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(plain["choices"][0]["message"]["content"], "4");
+
+        let bodies = forwarded_chat_bodies(&backend).await;
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        let system_text = |body: &Value| {
+            body["messages"]
+                .as_array()
+                .and_then(|messages| messages.iter().find(|m| m["role"] == "system"))
+                .and_then(|message| message["content"].as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert_eq!(bodies[0]["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(
+            !system_text(&bodies[0]).contains("/no_think"),
+            "{}",
+            bodies[0]
+        );
+        assert_eq!(bodies[1]["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(
+            system_text(&bodies[1]).contains("/no_think"),
+            "{}",
+            bodies[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_models_report_capabilities_and_workloads() {
+        let config = GailConfig {
+            providers: vec![
+                ProviderProfile {
+                    context_window_tokens: Some(16_384),
+                    workloads: Some(vec!["trading".to_string(), "interactive".to_string()]),
+                    ..agentic_llamacpp_profile(
+                        "LlamaCppN1SDP",
+                        "qwen3.5:27b",
+                        "http://192.168.1.80:8080/v1",
+                    )
+                },
+                ProviderProfile {
+                    context_window_tokens: Some(65_536),
+                    ..agentic_llamacpp_profile(
+                        "LlamaCppQC01",
+                        "qwen3.5:9b",
+                        "http://192.168.1.81:8080/v1",
+                    )
+                },
+            ],
+            ..GailConfig::default()
+        };
+        let app = build_router(test_service_with_config(config).await);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .header("authorization", "Bearer secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+        let payload = read_json(response).await;
+        let card = |id: &str| {
+            payload["data"]
+                .as_array()
+                .and_then(|cards| cards.iter().find(|card| card["id"] == id))
+                .cloned()
+                .unwrap_or_else(|| panic!("missing card {id}: {payload}"))
+        };
+
+        let n1sdp = card("openai/qwen3.5:27b")["capabilities"].clone();
+        let qc01 = card("qwen3.5:9b")["capabilities"].clone();
+        for capabilities in [&n1sdp, &qc01] {
+            assert_eq!(capabilities["native_tools"], true, "{capabilities}");
+            assert_eq!(capabilities["json_schema"], true, "{capabilities}");
+            assert_eq!(capabilities["thinking"], true, "{capabilities}");
+            assert!(capabilities["context_window_tokens"].as_u64().is_some());
+        }
+        assert_eq!(n1sdp["workloads"], json!(["interactive", "trading"]));
+        assert_eq!(
+            qc01["workloads"],
+            json!(["interactive", "solver", "trading"])
+        );
+
+        let gateway = card("gail-auto")["capabilities"].clone();
+        assert_eq!(
+            gateway["workloads"],
+            json!(["interactive", "solver", "trading"])
+        );
+        assert_eq!(
+            gateway["context_window_tokens"], n1sdp["context_window_tokens"],
+            "gail-auto reports the smallest window across its pool"
+        );
+        assert_eq!(
+            gateway["by_workload"]["solver"]["context_window_tokens"],
+            qc01["context_window_tokens"],
+            "solver work never reaches the restricted provider: {gateway}"
+        );
+        assert_eq!(
+            gateway["by_workload"]["trading"]["context_window_tokens"],
+            n1sdp["context_window_tokens"]
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_chat_bare_model_name_skips_restricted_replica() {
+        // `find_profile_for_model` pins the first profile by name
+        // (LlamaCppN1SDP); solver work must still be served by the allowed
+        // replica of the same model, never by the restricted one.
+        let n1sdp = agentic_backend(
+            "qwen3.5:9b",
+            agentic_reply(
+                "qwen3.5:9b",
+                json!({"role": "assistant", "content": "from n1sdp"}),
+                "stop",
+            ),
+        )
+        .await;
+        let qc01 = agentic_backend(
+            "qwen3.5:9b",
+            agentic_reply(
+                "qwen3.5:9b",
+                json!({"role": "assistant", "content": "from qc01"}),
+                "stop",
+            ),
+        )
+        .await;
+        let config = GailConfig {
+            providers: vec![
+                ProviderProfile {
+                    workloads: Some(vec!["trading".to_string(), "interactive".to_string()]),
+                    preferred: true,
+                    ..agentic_llamacpp_profile("LlamaCppN1SDP", "qwen3.5:9b", &n1sdp.uri())
+                },
+                agentic_llamacpp_profile("LlamaCppQC01", "qwen3.5:9b", &qc01.uri()),
+            ],
+            ..GailConfig::default()
+        };
+        let service = test_service_with_config(config).await;
+
+        let payload = read_json(
+            post_openai_chat(
+                service,
+                &[],
+                json!({
+                    "model": "qwen3.5:9b",
+                    "workflow": "project_solver",
+                    "messages": [{"role": "user", "content": "Plan the code solution."}]
+                }),
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(payload["choices"][0]["message"]["content"], "from qc01");
+        assert!(forwarded_chat_bodies(&n1sdp).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn openai_chat_named_restricted_provider_is_refused_for_other_workloads() {
+        let n1sdp = agentic_backend(
+            "qwen3.5:27b",
+            agentic_reply(
+                "qwen3.5:27b",
+                json!({"role": "assistant", "content": "from n1sdp"}),
+                "stop",
+            ),
+        )
+        .await;
+        let qc01 = agentic_backend(
+            "qwen3.5:27b",
+            agentic_reply(
+                "qwen3.5:27b",
+                json!({"role": "assistant", "content": "from qc01"}),
+                "stop",
+            ),
+        )
+        .await;
+        let config = GailConfig {
+            providers: vec![
+                ProviderProfile {
+                    workloads: Some(vec!["trading".to_string()]),
+                    ..agentic_llamacpp_profile("LlamaCppN1SDP", "qwen3.5:27b", &n1sdp.uri())
+                },
+                agentic_llamacpp_profile("LlamaCppQC01", "qwen3.5:27b", &qc01.uri()),
+            ],
+            ..GailConfig::default()
+        };
+        let service = test_service_with_config(config).await;
+
+        let response = post_openai_chat(
+            service,
+            &[],
+            json!({
+                "model": "qwen3.5:27b",
+                "provider": "LlamaCppN1SDP",
+                "workflow": "project_solver",
+                "messages": [{"role": "user", "content": "Plan the code solution."}]
+            }),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("LlamaCppN1SDP"), "{body}");
+        assert!(body.contains("solver"), "{body}");
+        assert!(forwarded_chat_bodies(&n1sdp).await.is_empty());
+        assert!(forwarded_chat_bodies(&qc01).await.is_empty());
     }
 
     async fn read_response_json(response: Response) -> (StatusCode, Value) {
