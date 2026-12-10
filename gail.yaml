@@ -265,11 +265,16 @@ trainer:
   register_with_ollama: true
   ollama_cli: "ollama"
   ollama_host: "${OLLAMA_HOST}"
-  # Qwen3.5 cannot be imported by Ollama's Safetensors adapter importer.
-  # Set this to a pinned llama.cpp converter command when using Qwen3.5;
-  # placeholders: {adapter}, {output}, {base_model}, {snapshot}, {snapshot_id}.
+  # Qwen3.5 and Qwen4 cannot be imported by Ollama's Safetensors adapter
+  # importer. Set this to a pinned llama.cpp converter command when using
+  # them; placeholders: {adapter}, {output}, {base_model}, {snapshot},
+  # {snapshot_id}.
   ollama_adapter_conversion_command: null
   output_root: "./data/training"
+  # Qwen4-35B-A3B and other bases marked heavy need ~100 GiB for weights
+  # alone; training refuses them unless this is true. See
+  # docs/trainer-base-models.md before enabling.
+  allow_heavy_base_models: false
 
 trading:
   enabled: ${GAIL_TRADING_ENABLED}
