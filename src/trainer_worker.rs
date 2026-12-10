@@ -226,60 +226,17 @@ pub async fn run(config: GailConfig) -> Result<()> {
         // Optional teacher stage (`trainer.teacher`). It only chooses
         // training targets; the rows, the snapshot lifecycle and every
         // qualification/admission gate stay exactly as without it.
-        let (examples, teacher_report) = if trainer.teacher.enabled {
-            match trainer_teacher::GatewayTeacher::from_config(&trainer.teacher) {
-                Ok(backend) => {
-                    tracing::info!(
-                        snapshot = %snapshot_id,
-                        model = %trainer.teacher.model,
-                        mode = trainer.teacher.mode.as_str(),
-                        max_examples = trainer.teacher.max_examples_per_snapshot,
-                        budget_seconds = trainer.teacher.stage_budget_seconds,
-                        "running the teacher stage"
-                    );
-                    let stage = trainer_teacher::run_teacher_stage(
-                        &trainer.teacher,
-                        &backend,
-                        entries.as_slice(),
-                    );
-                    tokio::select! {
-                        outcome = stage => outcome,
-                        _ = crate::app::shutdown_signal() => {
-                            tracing::info!("trainer worker received shutdown signal during the teacher stage");
-                            break;
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        error = %error,
-                        "teacher stage is enabled but cannot start; every row keeps its recorded response"
-                    );
-                    (
-                        trainer_teacher::original_examples(entries.as_slice()),
-                        trainer_teacher::TeacherStageReport::not_started(&trainer.teacher, error),
-                    )
-                }
-            }
-        } else {
-            (
-                trainer_teacher::original_examples(entries.as_slice()),
-                trainer_teacher::TeacherStageReport::new(&trainer.teacher),
-            )
+        let Some((examples, teacher_report)) = choose_training_targets(
+            &trainer.teacher,
+            entries.as_slice(),
+            snapshot_id.as_str(),
+            crate::app::shutdown_signal(),
+        )
+        .await
+        else {
+            tracing::info!("trainer worker received shutdown signal during the teacher stage");
+            break;
         };
-        if trainer.teacher.enabled {
-            tracing::info!(
-                snapshot = %snapshot_id,
-                teacher_examples = teacher_report.teacher_examples,
-                sent = teacher_report.sent,
-                calls = teacher_report.calls,
-                busy_responses = teacher_report.busy_responses,
-                kept_original = ?teacher_report.kept_original,
-                stopped = ?teacher_report.stopped,
-                elapsed_ms = teacher_report.elapsed_ms,
-                "teacher stage finished"
-            );
-        }
         let lineage =
             trainer_teacher::snapshot_lineage(snapshot_id.as_str(), &examples, &teacher_report);
         if let Err(error) = write_dataset(
@@ -3637,6 +3594,82 @@ async fn prune_training_snapshots(trainer: &TrainerConfig, current_snapshot: &st
     Ok(())
 }
 
+/// Training targets for one snapshot. The teacher stage runs only when
+/// `trainer.teacher` is enabled and valid. When the section is invalid, the
+/// stage is disabled, or it cannot start (no base URL, no token), every row
+/// keeps its recorded response and the report says why, so the snapshot
+/// trains exactly as it would without a teacher. Returns `None` when
+/// `shutdown` fires while the stage runs.
+async fn choose_training_targets(
+    teacher: &crate::config::TrainerTeacherConfig,
+    entries: &[llm_ledger::LedgerInteraction],
+    snapshot_id: &str,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Option<(
+    Vec<trainer_teacher::DatasetExample>,
+    trainer_teacher::TeacherStageReport,
+)> {
+    if let Some(error) = teacher.config_error.as_deref() {
+        tracing::error!(
+            snapshot = %snapshot_id,
+            error,
+            "trainer.teacher is invalid; the teacher stage does not run and every row keeps its recorded response"
+        );
+        return Some((
+            trainer_teacher::original_examples(entries),
+            trainer_teacher::TeacherStageReport::not_started(
+                teacher,
+                format!("config_invalid: {error}"),
+            ),
+        ));
+    }
+    if !teacher.enabled {
+        return Some((
+            trainer_teacher::original_examples(entries),
+            trainer_teacher::TeacherStageReport::new(teacher),
+        ));
+    }
+    let backend = match trainer_teacher::GatewayTeacher::from_config(teacher) {
+        Ok(backend) => backend,
+        Err(error) => {
+            tracing::warn!(
+                snapshot = %snapshot_id,
+                error = %error,
+                "teacher stage is enabled but cannot start; every row keeps its recorded response"
+            );
+            return Some((
+                trainer_teacher::original_examples(entries),
+                trainer_teacher::TeacherStageReport::not_started(teacher, error),
+            ));
+        }
+    };
+    tracing::info!(
+        snapshot = %snapshot_id,
+        model = %teacher.model,
+        mode = teacher.mode.as_str(),
+        max_examples = teacher.max_examples_per_snapshot,
+        budget_seconds = teacher.stage_budget_seconds,
+        "running the teacher stage"
+    );
+    let stage = trainer_teacher::run_teacher_stage(teacher, &backend, entries);
+    let (examples, report) = tokio::select! {
+        outcome = stage => outcome,
+        _ = shutdown => return None,
+    };
+    tracing::info!(
+        snapshot = %snapshot_id,
+        teacher_examples = report.teacher_examples,
+        sent = report.sent,
+        calls = report.calls,
+        busy_responses = report.busy_responses,
+        kept_original = ?report.kept_original,
+        stopped = ?report.stopped,
+        elapsed_ms = report.elapsed_ms,
+        "teacher stage finished"
+    );
+    Some((examples, report))
+}
+
 /// Write the snapshot dataset (one line per example, with its source) and
 /// its lineage file next to it (`<snapshot>.lineage.json`).
 async fn write_dataset(
@@ -4153,13 +4186,8 @@ fn now_ts() -> f64 {
 
 #[cfg(test)]
 mod tests {
-    #[tokio::test]
-    async fn dataset_and_lineage_record_where_each_target_came_from() {
-        use crate::trainer_teacher::{
-            DatasetExample, ExampleSource, TeacherProvenance, TeacherStageReport, snapshot_lineage,
-        };
-        let temp = tempfile::tempdir().expect("tempdir");
-        let row = |id: i64, response: &str| crate::llm_ledger::LedgerInteraction {
+    fn ledger_row(id: i64, response: &str) -> crate::llm_ledger::LedgerInteraction {
+        crate::llm_ledger::LedgerInteraction {
             id,
             request_id: format!("req-{id}"),
             conversation_id: format!("conv-{id}"),
@@ -4184,7 +4212,92 @@ mod tests {
             mirror_attempts: 0,
             validation_status: None,
             created_ts: 0.0,
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_teacher_section_trains_on_recorded_responses_without_calling_a_teacher() {
+        use crate::trainer_teacher::{ExampleSource, snapshot_lineage};
+        let upstream = wiremock::MockServer::start().await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let entries = vec![ledger_row(1, "recorded one"), ledger_row(2, "recorded two")];
+        for (case, teacher_yaml) in [
+            ("fan-out model", "    enabled: true\n    model: gail-auto\n"),
+            (
+                "unparseable section",
+                "    enabled: true\n    mode: relable\n    concurrency: many\n",
+            ),
+        ] {
+            let path = temp.path().join("gail.yaml");
+            std::fs::write(
+                &path,
+                format!(
+                    "trainer:\n  enabled: true\n  teacher:\n{teacher_yaml}    gail_base_url: \"{}\"\n",
+                    upstream.uri()
+                ),
+            )
+            .expect("write config");
+            let config = crate::config::GailConfig::load(&path)
+                .unwrap_or_else(|error| panic!("{case}: trainer config must load: {error}"));
+            assert!(config.trainer.enabled, "{case}: training itself stays on");
+
+            let (examples, report) = super::choose_training_targets(
+                &config.trainer.teacher,
+                entries.as_slice(),
+                "snap-invalid",
+                std::future::pending(),
+            )
+            .await
+            .expect("no shutdown");
+            assert_eq!(
+                examples
+                    .iter()
+                    .map(|example| example.assistant.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["recorded one", "recorded two"],
+                "{case}"
+            );
+            assert!(
+                examples
+                    .iter()
+                    .all(|example| matches!(example.source, ExampleSource::Original)),
+                "{case}"
+            );
+            assert!(
+                report
+                    .stopped
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with("config_invalid: ")),
+                "{case}: {:?}",
+                report.stopped
+            );
+            let lineage = snapshot_lineage("snap-invalid", &examples, &report);
+            assert_eq!(lineage["teacher_examples"], 0, "{case}");
+            assert_eq!(lineage["distilled"], false, "{case}");
+            assert!(
+                lineage["teacher"]["stopped"]
+                    .as_str()
+                    .is_some_and(|reason| reason.starts_with("config_invalid: ")),
+                "{case}: the snapshot lineage records why no teacher ran"
+            );
+        }
+        assert!(
+            upstream
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "an invalid teacher section never calls the gateway"
+        );
+    }
+
+    #[tokio::test]
+    async fn dataset_and_lineage_record_where_each_target_came_from() {
+        use crate::trainer_teacher::{
+            DatasetExample, ExampleSource, TeacherProvenance, TeacherStageReport, snapshot_lineage,
         };
+        let temp = tempfile::tempdir().expect("tempdir");
+        let row = ledger_row;
         let entries = vec![row(1, "ok"), row(2, "recorded answer")];
         let examples = vec![
             DatasetExample {

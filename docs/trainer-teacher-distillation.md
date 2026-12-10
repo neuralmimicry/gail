@@ -133,8 +133,28 @@ trainer:
 
 Values are clamped when the configuration is loaded. `concurrency` is clamped
 to 1..4. `quality_floor` cannot drop below 0.05, so a refused or empty answer
-can never pass. An enabled stage with an orchestrated `model` fails
-configuration loading.
+can never pass.
+
+### An invalid section never stops Gail
+
+The serve role runs live traffic and trading and usually shares its file with
+the trainer, so a mistake in `trainer.teacher` must not take it down. An
+invalid section never fails configuration loading (nor `--check-config`).
+Instead the teacher is treated as disabled on every role:
+
+| Problem | Example |
+|---|---|
+| The section does not parse | `mode: relable`, `concurrency: many`, `teacher: true` |
+| The stage is enabled with a fan-out model | `model: gail-auto` (also `auto`, `orchestrated`) |
+
+| Role | What happens |
+|---|---|
+| Serve, mirror worker, ELM trainer | One warning at start-up (`trainer.teacher is invalid; the teacher is treated as disabled …`). Everything else runs as configured. The gateway answers every teacher call with 403 `teacher_config_invalid` and the reason. |
+| Trainer worker | One error at start-up and one per snapshot. Training continues on the recorded responses, exactly as without a teacher, and the snapshot lineage records `"stopped": "config_invalid: <reason>"`. |
+
+The trainer keeps training rather than exiting: the result is the same
+dataset it built before the teacher stage existed, and the reason is visible
+in the logs and in every snapshot's lineage until the section is fixed.
 
 ## Enabling it once `qwen-latest` serves Qwen4
 
@@ -142,7 +162,9 @@ configuration loading.
    must have rotated at least one endpoint. `GET /v1/model-rotation` must show
    `qwen-latest` resolving to a Qwen4 endpoint. Until then,
    `require_resolved_model` rejects every answer, and teacher calls only waste
-   idle time.
+   idle time. Which hosts serve Qwen4 changes as the rotation proceeds, so
+   read it from `GET /v1/model-rotation` at the time rather than from a host
+   list.
 2. **Token.** Add a serve-role token with the `teacher` scope (and nothing
    else) to `security.api_tokens`. Give the same token to the trainer worker
    as the environment variable named by `gail_token_env`. The token is never

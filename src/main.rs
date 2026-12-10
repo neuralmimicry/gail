@@ -40,6 +40,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Gail starting"
     );
     let config = GailConfig::load(&cli.config)?;
+    // An invalid `trainer.teacher` section never fails loading; it only
+    // turns the teacher off. Say so once, loudest on the trainer role.
+    config
+        .trainer
+        .teacher
+        .log_config_problem(matches!(cli.role, RuntimeRole::TrainerWorker));
     if cli.check_config {
         tracing::info!("Gail configuration validated; no runtime started");
         return Ok(());

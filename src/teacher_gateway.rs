@@ -21,7 +21,9 @@
 //!
 //! The gateway refuses every call (403) unless `trainer.teacher.enabled` is
 //! set in the serve role's own configuration, and it requires a bearer token
-//! with the `teacher` scope.
+//! with the `teacher` scope. An invalid `trainer.teacher` section never stops
+//! the serve role: it loads as a disabled teacher and the gateway answers
+//! 403 `teacher_config_invalid`.
 
 use std::{
     future::Future,
@@ -271,6 +273,18 @@ pub async fn teacher_completion(
         return error.into_response();
     }
     let config = service.config().trainer.teacher.clone();
+    if let Some(error) = config.config_error.as_deref() {
+        // An invalid section is a disabled teacher: the serve role keeps
+        // running and only teacher calls are refused.
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "teacher_config_invalid",
+                "message": format!("the teacher is off because trainer.teacher is invalid: {error}"),
+            })),
+        )
+            .into_response();
+    }
     if !config.enabled {
         return (
             StatusCode::FORBIDDEN,
@@ -641,9 +655,21 @@ mod tests {
         upstream: &MockServer,
         temp: &tempfile::TempDir,
     ) -> GailService {
+        let mut config = GailConfig::default();
+        config.trainer.teacher.enabled = teacher_enabled;
+        config.trainer.teacher.request_timeout_seconds = 30;
+        gateway_service_from(config, upstream, temp).await
+    }
+
+    /// A serve-role service for `config` with local storage, test tokens and
+    /// one provider pointing at `upstream`.
+    async fn gateway_service_from(
+        mut config: GailConfig,
+        upstream: &MockServer,
+        temp: &tempfile::TempDir,
+    ) -> GailService {
         crate::providers::ollama::reset_test_runtime_state().await;
         let root = temp.path();
-        let mut config = GailConfig::default();
         config.storage.metrics_path = root.join("metrics.json").display().to_string();
         config.storage.adaptive_schema_path = root.join("adaptive.json").display().to_string();
         config.storage.api_issues_path = root.join("issues.json").display().to_string();
@@ -652,8 +678,6 @@ mod tests {
         config.trainer.output_root = root.join("training").display().to_string();
         config.storage.postgres_dsn = None;
         config.llm_ledger.enabled = true;
-        config.trainer.teacher.enabled = teacher_enabled;
-        config.trainer.teacher.request_timeout_seconds = 30;
         config.security.api_tokens = vec![
             ApiTokenConfig {
                 client_id: "trainer".to_string(),
@@ -779,6 +803,89 @@ mod tests {
                 .iter()
                 .all(|request| request.method.as_str() != "POST"),
             "a refused teacher call never reaches the model endpoint"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_with_an_invalid_teacher_section_loads_and_keeps_serving() {
+        let upstream = llama_mock(Duration::ZERO).await;
+        for (case, teacher_yaml) in [
+            (
+                "fan-out model",
+                "  teacher:\n    enabled: true\n    model: gail-auto\n",
+            ),
+            (
+                "unparseable section",
+                "  teacher:\n    enabled: true\n    mode: relable\n    concurrency: many\n",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("gail.yaml");
+            std::fs::write(&path, format!("trainer:\n{teacher_yaml}")).unwrap();
+            let config = GailConfig::load(&path)
+                .unwrap_or_else(|error| panic!("{case}: serve config must load: {error}"));
+            assert!(!config.trainer.teacher.enabled, "{case}");
+            assert!(config.trainer.teacher.config_error.is_some(), "{case}");
+            let app =
+                crate::app::build_router(gateway_service_from(config, &upstream, &temp).await);
+
+            // Live traffic is served as usual.
+            let (status, body) = status_and_json(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v1/chat/completions")
+                            .header("authorization", format!("Bearer {USER_TOKEN}"))
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(
+                                json!({
+                                    "model": "openai/qwen4-35b-a3b",
+                                    "messages": [{"role": "user", "content": "live-prompt-marker"}]
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            assert!(body.to_string().contains(TEACHER_ANSWER), "{case}: {body}");
+
+            // The teacher is off: every teacher call is refused before it
+            // reaches a model.
+            let (status, body) = status_and_json(
+                app.oneshot(teacher_request(
+                    TEACHER_TOKEN,
+                    "openai/qwen4-35b-a3b",
+                    "invalid-teacher-marker",
+                ))
+                .await
+                .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{case}: {body}");
+            assert_eq!(body["error"], "teacher_config_invalid", "{case}");
+        }
+        let upstream_bodies = upstream
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|request| String::from_utf8_lossy(&request.body).to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            upstream_bodies
+                .iter()
+                .any(|body| body.contains("live-prompt-marker"))
+        );
+        assert!(
+            !upstream_bodies
+                .iter()
+                .any(|body| body.contains("invalid-teacher-marker")),
+            "an invalid teacher section never sends a teacher call upstream"
         );
     }
 

@@ -320,7 +320,35 @@ pub struct TrainerConfig {
     /// Optional teacher stage (off by default): a larger model answers the
     /// ledger prompts of a snapshot and its accepted answers become
     /// training targets. See `docs/trainer-teacher-distillation.md`.
+    /// An invalid section never stops Gail from loading: it becomes a
+    /// disabled teacher that carries the error (see
+    /// [`TrainerTeacherConfig::config_error`]).
+    #[serde(default, deserialize_with = "deserialize_teacher_leniently")]
     pub teacher: TrainerTeacherConfig,
+}
+
+/// Parse `trainer.teacher` without ever failing the whole configuration.
+///
+/// The serve role runs trading and live traffic and shares this file with the
+/// trainer, so a typo in the teacher section (an unknown `mode`, a string
+/// where a number belongs) must not take it down. A section that does not
+/// parse becomes a disabled teacher carrying the parse error; a missing or
+/// empty section is the default (disabled) teacher.
+fn deserialize_teacher_leniently<'de, D>(
+    deserializer: D,
+) -> std::result::Result<TrainerTeacherConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_yaml::Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Ok(TrainerTeacherConfig::default());
+    }
+    Ok(
+        serde_yaml::from_value::<TrainerTeacherConfig>(value).unwrap_or_else(|error| {
+            TrainerTeacherConfig::invalid(format!("trainer.teacher could not be parsed: {error}"))
+        }),
+    )
 }
 
 /// How accepted teacher answers enter a training snapshot.
@@ -402,6 +430,14 @@ pub struct TrainerTeacherConfig {
     /// that fell back to an older generation is not recorded as the
     /// teacher. Empty accepts any model.
     pub require_resolved_model: Vec<String>,
+    /// Set when the section is invalid (it does not parse, or it is enabled
+    /// with a fan-out model). The teacher is then off on every role: the
+    /// serve role logs a warning and its gateway refuses every call
+    /// (`teacher_config_invalid`), and the trainer logs an error, records
+    /// the reason in the snapshot lineage and trains on the recorded
+    /// responses. Never read from the file.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub config_error: Option<String>,
 }
 
 impl Default for TrainerTeacherConfig {
@@ -425,12 +461,44 @@ impl Default for TrainerTeacherConfig {
             max_consecutive_errors: 3,
             quality_floor: 0.75,
             require_resolved_model: vec!["qwen4".to_string()],
+            config_error: None,
         }
     }
 }
 
 impl TrainerTeacherConfig {
-    fn normalize(&mut self) -> Result<()> {
+    /// A disabled teacher that records why its section was rejected.
+    pub fn invalid(reason: impl Into<String>) -> Self {
+        Self {
+            enabled: false,
+            config_error: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Log an invalid section once at start-up: an error on the trainer
+    /// role, which would have run the stage, and a warning on every other
+    /// role, which carries on with the teacher off.
+    pub fn log_config_problem(&self, trainer_role: bool) {
+        let Some(error) = self.config_error.as_deref() else {
+            return;
+        };
+        if trainer_role {
+            tracing::error!(
+                error,
+                "trainer.teacher is invalid; the teacher stage is off and the trainer trains on recorded responses until the section is fixed"
+            );
+        } else {
+            tracing::warn!(
+                error,
+                "trainer.teacher is invalid; the teacher is treated as disabled (the teacher gateway refuses every call) and nothing else is affected"
+            );
+        }
+    }
+
+    /// Never fails: an invalid section turns the teacher off and records
+    /// the reason in `config_error` instead (see `deserialize_teacher_leniently`).
+    fn normalize(&mut self) {
         self.model = normalize_optional_string(Some(self.model.as_str()))
             .unwrap_or_else(|| "qwen-latest".to_string());
         if self.enabled
@@ -439,9 +507,14 @@ impl TrainerTeacherConfig {
                 "gail-auto" | "auto" | "orchestrated" | "gail/gail-auto" | "gail/auto"
             )
         {
-            return Err(GailError::invalid_config(
-                "trainer.teacher.model must name one model or alias; orchestrated routing fans out to several candidates",
+            self.enabled = false;
+            self.config_error = Some(format!(
+                "trainer.teacher.model {:?} fans out to several candidates; name one model or alias such as qwen-latest",
+                self.model
             ));
+        }
+        if self.config_error.is_some() {
+            self.enabled = false;
         }
         self.gail_base_url = normalize_optional_url(self.gail_base_url.as_deref());
         self.gail_token_env = normalize_optional_string(Some(self.gail_token_env.as_str()))
@@ -475,7 +548,6 @@ impl TrainerTeacherConfig {
             .filter_map(|item| normalize_optional_string(Some(item.as_str())))
             .map(|item| item.to_ascii_lowercase())
             .collect();
-        Ok(())
     }
 }
 
@@ -1083,7 +1155,7 @@ impl GailConfig {
         self.trainer.output_root =
             normalize_optional_string(Some(self.trainer.output_root.as_str()))
                 .unwrap_or_else(|| self.storage.trainer_output_path.clone());
-        self.trainer.teacher.normalize()?;
+        self.trainer.teacher.normalize();
         for target in &mut self.trainer.serving_targets {
             target.host_id =
                 normalize_optional_string(Some(target.host_id.as_str())).unwrap_or_default();
@@ -1357,17 +1429,81 @@ trainer:
     }
 
     #[test]
-    fn enabled_trainer_teacher_refuses_orchestrated_models() {
+    fn enabled_teacher_with_a_fan_out_model_turns_off_without_failing_the_config() {
         let mut config = GailConfig::default();
         config.trainer.teacher.enabled = true;
         config.trainer.teacher.model = "gail-auto".to_string();
-        assert!(config.normalize().is_err());
+        config
+            .normalize()
+            .expect("an invalid teacher section never fails the configuration");
+        let teacher = &config.trainer.teacher;
+        assert!(
+            !teacher.enabled,
+            "an invalid teacher is treated as disabled"
+        );
+        assert!(
+            teacher
+                .config_error
+                .as_deref()
+                .is_some_and(|error| error.contains("gail-auto") && error.contains("fans out")),
+            "{:?}",
+            teacher.config_error
+        );
         // The same name is harmless while the stage is off.
         let mut config = GailConfig::default();
         config.trainer.teacher.model = "gail-auto".to_string();
         config
             .normalize()
             .expect("disabled teacher is not validated");
+        assert!(config.trainer.teacher.config_error.is_none());
+    }
+
+    #[test]
+    fn unparseable_teacher_section_does_not_fail_loading() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let load = |teacher_yaml: &str| {
+            let path = temp.path().join("gail.yaml");
+            std::fs::write(
+                &path,
+                format!(
+                    "server:\n  bind_addr: \"127.0.0.1:18080\"\ntrainer:\n  min_samples: 7\n{teacher_yaml}"
+                ),
+            )
+            .expect("write config");
+            GailConfig::load(&path).expect("a teacher typo never fails loading")
+        };
+
+        for broken in [
+            "  teacher:\n    enabled: true\n    mode: relable\n",
+            "  teacher:\n    enabled: true\n    concurrency: many\n",
+            "  teacher: true\n",
+        ] {
+            let config = load(broken);
+            // The rest of the file is loaded as written.
+            assert_eq!(config.server.bind_addr, "127.0.0.1:18080", "{broken}");
+            assert_eq!(config.trainer.min_samples, 7, "{broken}");
+            let teacher = &config.trainer.teacher;
+            assert!(!teacher.enabled, "{broken}");
+            assert!(
+                teacher
+                    .config_error
+                    .as_deref()
+                    .is_some_and(|error| error.starts_with("trainer.teacher could not be parsed")),
+                "{broken}: {:?}",
+                teacher.config_error
+            );
+        }
+
+        // An empty section is the default teacher, and `config_error` is
+        // never read from the file.
+        for clean in [
+            "  teacher:\n",
+            "  teacher:\n    config_error: \"from the file\"\n",
+        ] {
+            let config = load(clean);
+            assert!(!config.trainer.teacher.enabled, "{clean}");
+            assert!(config.trainer.teacher.config_error.is_none(), "{clean}");
+        }
     }
 
     #[test]
