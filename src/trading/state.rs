@@ -9,7 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{fs, sync::Mutex};
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use super::backtest::BacktestSummary;
@@ -513,6 +513,32 @@ impl TradingState {
         self.log("info", category, message, serde_json::Value::Null);
     }
 
+    /// Records why a decided trade was not placed, and also writes it to the
+    /// service log. The activity log is only readable through the admin API,
+    /// so without this a Buy or Sell that never reaches OctoBot leaves no
+    /// trace in the pod logs.
+    pub fn log_skip(
+        &mut self,
+        level: &str,
+        category: impl Into<String>,
+        message: impl Into<String>,
+        context: serde_json::Value,
+    ) {
+        let category = category.into();
+        let message = message.into();
+        let field = |key: &str| context.get(key).and_then(|v| v.as_str()).unwrap_or("-");
+        let (exchange, symbol) = (field("exchange"), field("symbol"));
+        match level {
+            "error" => error!(%category, exchange, symbol, "trading: {message}"),
+            "warn" => warn!(%category, exchange, symbol, "trading: {message}"),
+            _ => info!(%category, exchange, symbol, "trading: {message}"),
+        }
+        if level == "error" {
+            self.last_error = Some(message.clone());
+        }
+        self.log(level, category, message, context);
+    }
+
     pub fn log_warn(&mut self, category: impl Into<String>, message: impl Into<String>) {
         self.log("warn", category, message, serde_json::Value::Null);
     }
@@ -766,6 +792,18 @@ impl SharedTradingState {
     pub async fn log_info(&self, category: impl Into<String>, message: impl Into<String>) {
         let mut state = self.0.lock().await;
         state.log_info(category, message);
+    }
+
+    /// See [`TradingState::log_skip`].
+    pub async fn log_skip(
+        &self,
+        level: &str,
+        category: impl Into<String>,
+        message: impl Into<String>,
+        context: serde_json::Value,
+    ) {
+        let mut state = self.0.lock().await;
+        state.log_skip(level, category, message, context);
     }
 
     pub async fn log_warn(&self, category: impl Into<String>, message: impl Into<String>) {
