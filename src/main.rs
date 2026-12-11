@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
-use gail::{app, config::GailConfig, mirror_worker, orchestration::GailService, trainer_worker};
+use gail::{
+    app, config::GailConfig, mirror_worker, model_rotation, orchestration::GailService,
+    trainer_worker,
+};
 use tracing_subscriber::{EnvFilter, fmt};
 
 #[derive(Debug, Parser)]
@@ -16,6 +19,10 @@ struct Cli {
     /// Parse, interpolate and validate configuration without starting workers.
     #[arg(long)]
     check_config: bool,
+    /// Fetch the model catalog once, print the rotation plan as JSON and exit.
+    /// Publishes nothing and starts nothing, even when rotation is enabled.
+    #[arg(long)]
+    model_rotation_dry_run: bool,
 }
 
 #[derive(Clone, Debug, ValueEnum)]
@@ -24,6 +31,8 @@ enum RuntimeRole {
     MirrorWorker,
     TrainerWorker,
     ElmTrainerWorker,
+    /// Oneshot host executor for `model_rotation` (run from a systemd timer).
+    ModelRotator,
 }
 
 #[tokio::main]
@@ -42,6 +51,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = GailConfig::load(&cli.config)?;
     if cli.check_config {
         tracing::info!("Gail configuration validated; no runtime started");
+        return Ok(());
+    }
+    if cli.model_rotation_dry_run {
+        let catalog = model_rotation::catalog::fetch_catalog(&config.model_rotation).await?;
+        let plan = model_rotation::planner::plan(
+            &config.model_rotation,
+            Some(&catalog),
+            &Default::default(),
+        );
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "catalog": catalog,
+                "plan": plan,
+            }))?
+        );
         return Ok(());
     }
     match cli.role {
@@ -73,6 +98,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             trainer_worker::run(config).await?;
+        }
+        RuntimeRole::ModelRotator => {
+            let code = model_rotation::executor::run(config).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         RuntimeRole::ElmTrainerWorker => {
             #[cfg(feature = "elm")]

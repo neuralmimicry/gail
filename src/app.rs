@@ -74,6 +74,9 @@ enum OpenAIResolvedRoute {
         provider: String,
         model: Option<String>,
         profile: Option<ProviderProfile>,
+        /// Route only to `profile`'s endpoint (a model-rotation family alias
+        /// already chose the newest healthy generation); no configured pool.
+        pinned: bool,
     },
 }
 
@@ -251,6 +254,9 @@ pub fn build_router_with_alexa(service: GailService, alexa: Arc<AlexaRuntime>) -
         .route("/v1/aer/decode", post(decode_aer))
         .route("/v1/status/orchestration", get(orchestration_status))
         .route("/v1/status/training", get(training_status))
+        .route("/v1/model-rotation", get(model_rotation_status))
+        .route("/v1/model-rotation/plan", get(model_rotation_plan))
+        .route("/v1/model-rotation/gate", get(model_rotation_gate))
         .route("/v1/status/api-schema", get(adaptive_api_schema_status))
         .route("/v1/status/api-issues", get(api_issues_status))
         .route("/v1/elm/status", get(elm_status))
@@ -881,6 +887,7 @@ async fn openai_audio_transcriptions(
         provider,
         model,
         profile,
+        ..
     } = route
     else {
         return openai_error_response(GailError::bad_request(
@@ -1142,6 +1149,73 @@ async fn training_status(
     ))
 }
 
+#[derive(Debug, Deserialize)]
+struct ModelRotationGateQuery {
+    host: String,
+}
+
+fn model_rotation_disabled() -> GailError {
+    GailError::not_found("model rotation is not enabled on this Gail")
+}
+
+/// Rotation status: catalog, plan, endpoint observations and host reports.
+async fn model_rotation_status(
+    State(service): State<GailService>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let _ = service.authorize(&headers, "status")?;
+    let runtime = service
+        .model_rotation()
+        .ok_or_else(model_rotation_disabled)?;
+    Ok(Json(runtime.status_value()))
+}
+
+/// The current plan (the contract `gail --role model-rotator` reads).
+async fn model_rotation_plan(
+    State(service): State<GailService>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let _ = service.authorize(&headers, "status")?;
+    let runtime = service
+        .model_rotation()
+        .ok_or_else(model_rotation_disabled)?;
+    let plan = runtime
+        .state()
+        .plan
+        .or_else(|| runtime.replan_and_publish())
+        .ok_or_else(|| GailError::not_found("no model rotation plan yet"))?;
+    Ok(Json(serde_json::to_value(plan)?))
+}
+
+/// May this host's endpoint restart now? Idle (no Gail request in flight or
+/// waiting on its profile) and covered by a healthy peer of its tier.
+async fn model_rotation_gate(
+    State(service): State<GailService>,
+    headers: HeaderMap,
+    Query(query): Query<ModelRotationGateQuery>,
+) -> Result<Json<Value>> {
+    let _ = service.authorize(&headers, "status")?;
+    let runtime = service
+        .model_rotation()
+        .ok_or_else(model_rotation_disabled)?;
+    let endpoint = runtime
+        .config()
+        .endpoints
+        .iter()
+        .find(|endpoint| endpoint.host.eq_ignore_ascii_case(query.host.trim()))
+        .cloned();
+    let in_flight = match endpoint
+        .as_ref()
+        .and_then(|endpoint| runtime.profile_for(endpoint))
+    {
+        Some(profile) => service.profile_in_flight(profile).await,
+        None => 0,
+    };
+    Ok(Json(serde_json::to_value(
+        runtime.gate(query.host.trim(), in_flight),
+    )?))
+}
+
 async fn adaptive_api_schema_status(
     State(service): State<GailService>,
     headers: HeaderMap,
@@ -1170,6 +1244,9 @@ async fn prometheus_metrics(State(service): State<GailService>, headers: HeaderM
     }
     let mut rendered = api_issues::prometheus_metrics().await;
     rendered.push_str(&service.provider_prometheus_metrics().await);
+    if let Some(runtime) = service.model_rotation() {
+        rendered.push_str(&runtime.prometheus());
+    }
     if let Some(bridge) = service.trading_bridge() {
         // Bounded wait: a scrape must never queue behind a long trading-state
         // holder. A contended scrape omits the overlay series once.
@@ -2155,15 +2232,17 @@ fn build_completion_request(
             provider,
             model,
             profile,
+            pinned,
             ..
         } => {
-            let profile_model_compatible = model.as_deref().is_none_or(|requested| {
-                profile.as_ref().is_some_and(|item| {
-                    item.model
-                        .as_deref()
-                        .is_some_and(|configured| configured.eq_ignore_ascii_case(requested))
-                })
-            });
+            let profile_model_compatible = pinned
+                || model.as_deref().is_none_or(|requested| {
+                    profile.as_ref().is_some_and(|item| {
+                        item.model
+                            .as_deref()
+                            .is_some_and(|configured| configured.eq_ignore_ascii_case(requested))
+                    })
+                });
             let explicit_provider_override = explicit_request_has_provider_override(
                 api_key.as_deref(),
                 access_token.as_deref(),
@@ -2201,7 +2280,7 @@ fn build_completion_request(
                         .then(|| profile.as_ref().and_then(|item| item.base_url.clone()))
                         .flatten()
                 }),
-                include_configured: if explicit_provider_override {
+                include_configured: if explicit_provider_override || pinned {
                     Some(false)
                 } else {
                     Some(include_configured.unwrap_or(true))
@@ -2211,7 +2290,7 @@ fn build_completion_request(
                 } else {
                     Some(selection_mode.unwrap_or(crate::models::SelectionMode::Fastest))
                 },
-                max_candidates: if explicit_provider_override {
+                max_candidates: if explicit_provider_override || pinned {
                     Some(1)
                 } else {
                     Some(max_candidates.unwrap_or(2).max(1))
@@ -2258,6 +2337,32 @@ fn resolve_openai_route(
             request_category: None,
             system_suffix: None,
         });
+    }
+    // Family aliases (`qwen-latest`, `qwen`): the newest healthy generation
+    // that model rotation has observed, falling back to older generations.
+    // Explicit names keep their existing routes.
+    if let Some(runtime) = service.model_rotation()
+        && runtime.config().family_for_alias(&lowered).is_some()
+    {
+        if let Some((profile, served)) = runtime.resolve_alias(&lowered) {
+            tracing::debug!(
+                alias = %model,
+                profile = %profile.name,
+                served = %served,
+                "model rotation alias resolved"
+            );
+            let served_model = Some(served).filter(|value| !value.is_empty());
+            return Ok(OpenAIResolvedRoute::Explicit {
+                public_model: model.to_string(),
+                provider: normalize_provider_type(profile.provider_type.as_str()),
+                model: served_model.or_else(|| profile.model.clone()),
+                profile: Some(profile),
+                pinned: true,
+            });
+        }
+        return Err(GailError::bad_request(format!(
+            "no healthy endpoint currently serves model family alias `{model}`"
+        )));
     }
     if is_generic_specialist_alias(&lowered) {
         return Ok(OpenAIResolvedRoute::Orchestrated {
@@ -2313,6 +2418,7 @@ fn resolve_openai_route(
             provider,
             model: (!routed_model.eq_ignore_ascii_case("default")).then_some(routed_model),
             profile,
+            pinned: false,
         });
     }
 
@@ -2340,6 +2446,7 @@ fn resolve_openai_route(
             provider,
             model: Some(model.to_string()),
             profile,
+            pinned: false,
         });
     }
 
@@ -2349,6 +2456,7 @@ fn resolve_openai_route(
             provider,
             model: Some(model.to_string()),
             profile: Some(profile),
+            pinned: false,
         });
     }
 
@@ -2358,6 +2466,7 @@ fn resolve_openai_route(
             profile: select_provider_profile(service, &provider, Some(model)),
             provider,
             model: Some(model.to_string()),
+            pinned: false,
         });
     }
 
@@ -8761,5 +8870,155 @@ mod tests {
             .await
             .expect("delete response");
         assert_eq!(revoked.status(), StatusCode::OK);
+    }
+
+    async fn llama_mock(served: &str, reply: &str) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": served}]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": format!("chatcmpl-{reply}"),
+                "object": "chat.completion",
+                "model": served,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": reply},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// End to end through the router: once one endpoint has rotated to
+    /// Qwen4 (its configured name is still the old one), `qwen-latest`
+    /// follows it; explicit names keep their routes; the rotation API is
+    /// authenticated and reports the observation.
+    #[tokio::test]
+    async fn qwen_latest_alias_follows_the_rotated_endpoint() {
+        let rotated = llama_mock("qwen4:35b-a3b", "from qwen4").await;
+        let old = llama_mock("qwen3.5:9b", "from qwen3.5").await;
+        let hub = MockServer::start().await; // no catalog needed here
+        let state = tempdir().expect("tempdir");
+        let mut rotation = crate::model_rotation::ModelRotationConfig {
+            enabled: true,
+            hf_api_base: hub.uri(),
+            plan_path: state.path().join("plan.json").display().to_string(),
+            status_dir: state.path().join("status").display().to_string(),
+            catalog_cache_path: state.path().join("catalog.json").display().to_string(),
+            ..Default::default()
+        };
+        for host in ["qc00", "qc02"] {
+            rotation
+                .endpoints
+                .push(crate::model_rotation::RotationEndpointConfig {
+                    host: host.to_string(),
+                    family: "qwen".to_string(),
+                    tier: "cpu".to_string(),
+                    ..Default::default()
+                });
+        }
+        let providers = vec![
+            ProviderProfile {
+                name: "LlamaCppQC00".to_string(),
+                provider_type: "openai".to_string(),
+                model: Some("qwen3.5:9b".to_string()),
+                api_key: Some("llamacpp-local".to_string()),
+                base_url: Some(rotated.uri()),
+                host_group: Some("native-qc00".to_string()),
+                source: Some("ansible_llamacpp".to_string()),
+                weight: 0.05,
+                ..ProviderProfile::default()
+            },
+            ProviderProfile {
+                name: "LlamaCppQC02".to_string(),
+                provider_type: "openai".to_string(),
+                model: Some("qwen3.5:9b".to_string()),
+                api_key: Some("llamacpp-local".to_string()),
+                base_url: Some(old.uri()),
+                host_group: Some("native-qc02".to_string()),
+                source: Some("ansible_llamacpp".to_string()),
+                weight: 0.05,
+                ..ProviderProfile::default()
+            },
+        ];
+        let config = GailConfig {
+            providers,
+            model_rotation: rotation,
+            ..GailConfig::default()
+        };
+        let service = test_service_with_config(config).await;
+        service.model_rotation().expect("runtime").tick().await;
+        let app = build_router(service);
+
+        let chat = |model: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer secret")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({"model": model, "messages": [{"role": "user", "content": "hi"}]})
+                        .to_string(),
+                ))
+                .unwrap()
+        };
+        for _ in 0..3 {
+            let payload = read_json(app.clone().oneshot(chat("qwen-latest")).await.unwrap()).await;
+            assert_eq!(payload["choices"][0]["message"]["content"], "from qwen4");
+            assert_eq!(payload["model"], "qwen-latest");
+        }
+        let gate = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/model-rotation/gate?host=qc00")
+                    .header("authorization", "Bearer secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let gate = read_json(gate).await;
+        assert_eq!(gate["allow"], true, "{gate}");
+        assert_eq!(gate["healthy_peers"], json!(["qc02"]));
+        let unauthenticated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/model-rotation")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        let status = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/model-rotation")
+                    .header("authorization", "Bearer secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = read_json(status).await;
+        assert_eq!(status["served"]["qc00"]["models"], json!(["qwen4:35b-a3b"]));
+        assert_eq!(status["plan"]["mode"], "plan_only");
+        assert!(
+            status["catalog_error"].is_string(),
+            "hub mock has no catalog"
+        );
     }
 }

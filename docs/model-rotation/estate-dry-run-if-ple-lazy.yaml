@@ -1,0 +1,116 @@
+# WHAT-IF variant of estate-dry-run.yaml: assumes the ggml-org card is right
+# that the 20B PLE n-gram table (IQ4_NL, ~10.5 GiB) is lazy-loaded from disk
+# and not resident, i.e. resident = file total - 10.5 GiB. These figures are
+# NOT measured; a canary's measured RSS replaces them automatically.
+# Model-rotation dry run for the NeuralMimicry estate (plan_only).
+#
+#   gail --config docs/model-rotation/estate-dry-run.yaml --model-rotation-dry-run
+#
+# Capacities were read from the hosts on 2026-12-10 (free -g, nvidia-smi,
+# df). "Incumbent" is the resident size of the model each llama-cpp unit
+# serves today; the swap frees it. Budgets default to
+# available + incumbent - 4 GiB headroom unless set explicitly.
+server:
+  bind_addr: 127.0.0.1:0
+model_rotation:
+  enabled: false        # the dry-run flag does not need the runtime
+  mode: plan_only
+  memory_headroom_gib: 4
+  kv_cache_gib: 2
+  disk_margin_gib: 10
+  measured_resident:
+    - {repo: ggml-org/Qwen4-35B-A3B-GGUF, quant: Q2_K, resident_gib: 15.5}
+    - {repo: ggml-org/Qwen4-35B-A3B-GGUF, quant: Q4_K_M, resident_gib: 20.1}
+    - {repo: ggml-org/Qwen4-35B-A3B-GGUF, quant: Q8_0, resident_gib: 35.1}
+  endpoints:
+    - host: qc00
+      tier: cpu-overflow
+      arch: aarch64
+      ram_total_gib: 63
+      ram_available_gib: 31
+      current_resident_gib: 6
+      disk_free_gib: 84
+      current_model: "qwen3.5:9b"
+    - host: qc01
+      # Control-plane node (runs Gail); its profile has weight 0, so the
+      # family alias never routes to it.
+      tier: control-plane
+      arch: aarch64
+      ram_total_gib: 127
+      ram_available_gib: 63
+      current_resident_gib: 3.4
+      disk_free_gib: 2100
+      current_model: "qwen3.5:4b"
+    - host: qc02
+      tier: cpu-overflow
+      arch: aarch64
+      ram_total_gib: 63
+      ram_available_gib: 17
+      current_resident_gib: 6
+      disk_free_gib: 35
+      current_model: "qwen3.5:9b"
+    - host: qc03
+      tier: cpu-overflow
+      arch: aarch64
+      ram_total_gib: 63
+      ram_available_gib: 15
+      current_resident_gib: 6
+      disk_free_gib: 38
+      current_model: "qwen3.5:9b"
+    - host: qc04
+      tier: cpu-overflow
+      arch: aarch64
+      ram_total_gib: 31
+      ram_available_gib: 12
+      current_resident_gib: 6
+      disk_free_gib: 30
+      current_model: "qwen3.5:9b"
+    - host: qc05
+      # AARNN orchestrator host.
+      tier: cpu-overflow
+      arch: aarch64
+      ram_total_gib: 31
+      ram_available_gib: 16
+      current_resident_gib: 6
+      disk_free_gib: 166
+      current_model: "qwen3.5:9b"
+    - host: sm00
+      # RTX 3060 12 GiB, 9.2 GiB used: the incumbent 9B plus the trained
+      # Qwen3.5-4B + LoRA unit (llama-cpp-trained, ~2.7 GiB) that stays.
+      tier: gpu
+      arch: x86_64
+      gpu: true
+      vram_gib: 12
+      vram_budget_gib: 8.8
+      ram_total_gib: 92
+      ram_available_gib: 56
+      current_resident_gib: 0.5
+      disk_free_gib: 559
+      current_model: "qwen3.5:9b"
+    - host: sm01
+      # Owner budget (2026-11-29): Slurm replicates peak 37 GB, CI capped at
+      # 22 GB, AARNN worker 2.4 GB, system 3 GB of 76 GB. llama.cpp keeps the
+      # ~10 GB it has today.
+      tier: gpu
+      arch: x86_64
+      gpu: true
+      vram_gib: 12
+      ram_total_gib: 76
+      ram_available_gib: 54
+      ram_budget_gib: 10
+      disk_free_gib: 792
+      current_model: "qwen3.5:9b"
+    - host: n1sdp
+      # The 27B-class deep advisor; alone in its tier. RTX 2000 Ada 16 GiB
+      # (all used by the incumbent), 4 CPUs.
+      tier: deep-advisor
+      unique_tier: true
+      allow_unique_tier_swap: false
+      arch: aarch64
+      gpu: true
+      vram_gib: 16
+      ram_total_gib: 31
+      ram_available_gib: 18
+      current_resident_gib: 1
+      disk_free_gib: 157
+      current_model: "qwen3.8:27b"

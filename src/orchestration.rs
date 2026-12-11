@@ -152,6 +152,7 @@ struct GailServiceInner {
     /// Which caller-named `base_url`s are admitted, and which may receive
     /// server-held credentials (GAIL-G01).
     request_endpoints: RequestEndpointPolicy,
+    model_rotation: Option<Arc<crate::model_rotation::runtime::ModelRotationRuntime>>,
     #[cfg(feature = "elm")]
     elm_runtime: Option<Arc<ElmRuntime>>,
 }
@@ -733,6 +734,7 @@ impl GailService {
                 postgres_dsn: postgres_dsn.clone(),
                 readiness_cache: ReadinessCache::default(),
                 request_endpoints: request_endpoints.clone(),
+                model_rotation: None,
                 #[cfg(feature = "elm")]
                 elm_runtime: elm_runtime.clone(),
             }),
@@ -748,6 +750,18 @@ impl GailService {
             (None, None)
         };
 
+        let model_rotation = config
+            .model_rotation
+            .enabled
+            .then(|| crate::model_rotation::runtime::ModelRotationRuntime::new(&config));
+        if let Some(runtime) = model_rotation.as_ref() {
+            tracing::info!(
+                mode = runtime.config().mode.as_str(),
+                endpoints = runtime.config().endpoints.len(),
+                "model rotation: runtime enabled"
+            );
+            runtime.spawn();
+        }
         let service = Self {
             inner: Arc::new(GailServiceInner {
                 governance,
@@ -770,6 +784,7 @@ impl GailService {
                 postgres_dsn,
                 readiness_cache: ReadinessCache::default(),
                 request_endpoints,
+                model_rotation,
                 #[cfg(feature = "elm")]
                 elm_runtime,
             }),
@@ -1874,6 +1889,29 @@ impl GailService {
 
     pub fn trading_bridge(&self) -> Option<&TradingBridge> {
         self.inner.trading_bridge.as_ref()
+    }
+
+    pub fn model_rotation(
+        &self,
+    ) -> Option<&Arc<crate::model_rotation::runtime::ModelRotationRuntime>> {
+        self.inner.model_rotation.as_ref()
+    }
+
+    /// Requests Gail has in flight or waiting on a configured profile's
+    /// endpoint (the model-rotation quiet gate).
+    pub async fn profile_in_flight(&self, profile: &ProviderProfile) -> usize {
+        let candidate_id = ProviderCandidate::from_profile(profile.clone()).candidate_id();
+        let tracker = self.inner.load_tracker.lock().await;
+        tracker
+            .candidate_in_flight
+            .get(&candidate_id)
+            .copied()
+            .unwrap_or(0)
+            + tracker
+                .candidate_waiting
+                .get(&candidate_id)
+                .copied()
+                .unwrap_or(0)
     }
 
     pub fn authorize(&self, headers: &HeaderMap, required_scope: &str) -> Result<AuthContext> {
