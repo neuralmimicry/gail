@@ -330,6 +330,7 @@ async fn validate_and_record(
             messages: vec![ChatMessage {
                 role: "user".to_string(),
                 content: MessageContent::Text(prompt.to_string()),
+                ..Default::default()
             }],
             system: entry.system_prompt.clone(),
             max_tokens: Some(max_tokens),
@@ -343,6 +344,7 @@ async fn validate_and_record(
             strict_no_downgrade: Some(false),
             source: Some("comparative_validation".to_string()),
             request_profile: None,
+            extensions: Default::default(),
         };
         sampled = true;
         match adapter.complete(&request).await {

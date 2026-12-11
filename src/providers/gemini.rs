@@ -185,6 +185,7 @@ impl GeminiProvider {
                         },
                     },
                 ]),
+                ..Default::default()
             }],
             system: None,
             max_tokens: None,
@@ -198,6 +199,7 @@ impl GeminiProvider {
             strict_no_downgrade: None,
             source: None,
             request_profile: None,
+            extensions: Default::default(),
         };
         self.complete(&request).await
     }

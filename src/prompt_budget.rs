@@ -10,7 +10,9 @@
 //! records how much older history was omitted.  A single oversized message is
 //! shortened in the middle so both its objective and most recent data survive.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
+
+use serde_json::Value;
 
 use crate::models::{ChatMessage, ContentPart, MessageContent, ProviderCompletionRequest};
 
@@ -90,31 +92,59 @@ pub fn compact_provider_request(
         .saturating_sub(retained_system_chars)
         .saturating_sub(COMPACTION_MARKER_BUDGET_CHARS);
 
-    let newest_user_message = request
-        .messages
-        .iter()
-        .rev()
-        .find(|message| {
-            message.role.eq_ignore_ascii_case("user") && !message.flattened_text().trim().is_empty()
-        })
-        .cloned();
-    let mut retained_reversed = Vec::new();
+    let newest_user_index = request.messages.iter().rposition(|message| {
+        message.role.eq_ignore_ascii_case("user") && !message.flattened_text().trim().is_empty()
+    });
+    let newest_user_message = newest_user_index.map(|index| request.messages[index].clone());
+    // In a tool conversation the task is usually the oldest turn and the
+    // tool results after it are the largest, so newest-first retention would
+    // drop the task first. Keep the newest user turn there (shortened to at
+    // most half the message budget) in its original position.
+    let pinned_user = newest_user_index
+        .filter(|_| request.messages.iter().any(ChatMessage::is_tool_exchange))
+        .map(|index| {
+            let message = &request.messages[index];
+            let budget = message_char_count(message).min(message_budget / 2);
+            (index, compact_message(message, budget))
+        });
+    let group_budget = message_budget.saturating_sub(
+        pinned_user
+            .as_ref()
+            .map(|(_, message)| message_char_count(message))
+            .unwrap_or(0),
+    );
+    // An assistant tool call and the tool results answering it are kept or
+    // omitted together: providers reject a tool result without its call and
+    // a call without its results.
+    let mut retained_reversed: Vec<(usize, ChatMessage)> = Vec::new();
     let mut retained_chars = 0usize;
     let mut omitted_messages = Vec::new();
-    for message in request.messages.iter().rev() {
-        let message_chars = message_char_count(message);
-        let remaining = message_budget.saturating_sub(retained_chars);
-        if message_chars <= remaining {
-            retained_reversed.push(message.clone());
-            retained_chars = retained_chars.saturating_add(message_chars);
+    for group in message_groups(&request.messages).into_iter().rev() {
+        if pinned_user
+            .as_ref()
+            .is_some_and(|(index, _)| group.contains(index))
+        {
+            continue;
+        }
+        let messages = &request.messages[group.clone()];
+        let group_chars = messages.iter().map(message_char_count).sum::<usize>();
+        let remaining = group_budget.saturating_sub(retained_chars);
+        if group_chars <= remaining {
+            retained_reversed.extend(group.clone().zip(messages.iter().cloned()));
+            retained_chars = retained_chars.saturating_add(group_chars);
         } else if retained_reversed.is_empty() && remaining > 0 {
-            retained_reversed.push(compact_message(message, remaining));
-            retained_chars = message_budget;
+            retained_reversed.extend(group.clone().zip(compact_group(messages, remaining)));
+            retained_chars = group_budget;
         } else {
-            omitted_messages.push(message);
+            omitted_messages.extend(messages.iter());
         }
     }
-    retained_reversed.reverse();
+    retained_reversed.extend(pinned_user);
+    retained_reversed.sort_by_key(|(index, _)| *index);
+    let mut retained_reversed = retained_reversed
+        .into_iter()
+        .map(|(_, message)| message)
+        .collect::<Vec<_>>();
 
     let omitted_chars = omitted_messages
         .iter()
@@ -131,6 +161,7 @@ pub fn compact_provider_request(
                     &marker,
                     COMPACTION_MARKER_BUDGET_CHARS,
                 )),
+                ..ChatMessage::default()
             },
         );
     }
@@ -179,7 +210,15 @@ pub fn compact_provider_request(
 }
 
 fn request_char_count(request: &ProviderCompletionRequest) -> usize {
+    // Native tool definitions are rendered into the prompt by the chat
+    // template, so they count against the context window too.
+    let tools_chars = request
+        .extensions
+        .tools()
+        .map(|tools| char_count(&Value::Array(tools.clone()).to_string()))
+        .unwrap_or(0);
     request.system.as_deref().map(char_count).unwrap_or(0)
+        + tools_chars
         + request
             .messages
             .iter()
@@ -188,10 +227,63 @@ fn request_char_count(request: &ProviderCompletionRequest) -> usize {
 }
 
 fn message_char_count(message: &ChatMessage) -> usize {
-    char_count(&message.flattened_text())
+    char_count(&message.flattened_text()) + tool_call_char_count(message)
 }
 
+/// Characters of a message's tool calls. They are counted but never
+/// shortened: truncated arguments are not a valid call.
+fn tool_call_char_count(message: &ChatMessage) -> usize {
+    message
+        .tool_calls()
+        .map(|calls| char_count(&Value::Array(calls.to_vec()).to_string()))
+        .unwrap_or(0)
+}
+
+/// Messages that must be kept or dropped together: an assistant message
+/// with tool calls plus the tool results that follow it. Every other message
+/// is its own group.
+fn message_groups(messages: &[ChatMessage]) -> Vec<Range<usize>> {
+    let mut groups = Vec::new();
+    let mut index = 0;
+    while index < messages.len() {
+        let start = index;
+        index += 1;
+        if messages[start].tool_calls().is_some() {
+            while index < messages.len() && messages[index].role.eq_ignore_ascii_case("tool") {
+                index += 1;
+            }
+        }
+        groups.push(start..index);
+    }
+    groups
+}
+
+/// Shorten a group to `max_chars`, sharing the text budget in proportion to
+/// each message's text. Tool calls are kept whole.
+fn compact_group(messages: &[ChatMessage], max_chars: usize) -> Vec<ChatMessage> {
+    if let [message] = messages {
+        return vec![compact_message(message, max_chars)];
+    }
+    let fixed = messages.iter().map(tool_call_char_count).sum::<usize>();
+    let text_total = messages
+        .iter()
+        .map(|message| char_count(&message.flattened_text()))
+        .sum::<usize>()
+        .max(1);
+    let text_budget = max_chars.saturating_sub(fixed);
+    messages
+        .iter()
+        .map(|message| {
+            let text = char_count(&message.flattened_text());
+            let share = text.saturating_mul(text_budget) / text_total;
+            compact_message(message, share + tool_call_char_count(message))
+        })
+        .collect()
+}
+
+/// Shorten a message to `max_chars` in total; only its text is shortened.
 fn compact_message(message: &ChatMessage, max_chars: usize) -> ChatMessage {
+    let max_chars = max_chars.saturating_sub(tool_call_char_count(message));
     let content = match &message.content {
         MessageContent::Text(text) => MessageContent::Text(truncate_middle(text, max_chars)),
         MessageContent::Parts(parts) => {
@@ -216,8 +308,8 @@ fn compact_message(message: &ChatMessage, max_chars: usize) -> ChatMessage {
         }
     };
     ChatMessage {
-        role: message.role.clone(),
         content,
+        ..message.clone()
     }
 }
 
@@ -303,6 +395,7 @@ mod tests {
             strict_no_downgrade: None,
             source: None,
             request_profile: None,
+            extensions: Default::default(),
         }
     }
 
@@ -310,6 +403,7 @@ mod tests {
         ChatMessage {
             role: role.to_string(),
             content: MessageContent::Text(value.into()),
+            ..ChatMessage::default()
         }
     }
 

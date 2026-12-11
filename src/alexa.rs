@@ -749,6 +749,7 @@ fn text_message(role: &str, text: &str) -> ChatMessage {
     ChatMessage {
         role: role.to_string(),
         content: MessageContent::Text(text.to_string()),
+        ..Default::default()
     }
 }
 

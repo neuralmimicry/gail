@@ -175,6 +175,11 @@ pub struct OrchestrationConfig {
     pub solver_model_floor_b: f64,
     pub strict_no_downgrade: bool,
     pub always_route_specialists: bool,
+    /// Workload classes whose requests may use native tool calling. Others
+    /// keep the text emulation (and, on llama.cpp, the forced JSON grammar).
+    /// Trading is left out by default; a provider's own
+    /// `native_tools_workloads` overrides this list.
+    pub native_tools_workloads: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -349,6 +354,25 @@ pub struct ProviderProfile {
     /// Provider/model context window. `None` means provider-managed except for
     /// Ollama, which uses the orchestration default.
     pub context_window_tokens: Option<usize>,
+    /// Forward OpenAI `tools`/`tool_calls` natively. Unset: on for the
+    /// `openai` and `nvidia` adapters, off (text emulation) otherwise.
+    pub supports_native_tools: Option<bool>,
+    /// Forward `response_format: json_schema` natively. Unset: on for the
+    /// `openai` adapter (including llama.cpp), off otherwise.
+    pub supports_json_schema: Option<bool>,
+    /// The model can think when asked. Unset: guessed from the model name.
+    pub supports_thinking: Option<bool>,
+    /// Workload classes this provider may serve: any of `interactive`,
+    /// `solver` and `trading`. Unset or empty: every class. When set, the
+    /// provider is never a candidate for another class, whichever route the
+    /// request takes (`gail-auto`, an alias, a bare model name, a fallback
+    /// wave or `/v1/llm/direct-complete`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workloads: Option<Vec<String>>,
+    /// Workload classes whose requests may use native tools on this
+    /// provider. Unset: `orchestration.native_tools_workloads`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_tools_workloads: Option<Vec<String>>,
     pub roles: Vec<String>,
     pub specialties: Vec<String>,
     pub weight: f64,
@@ -454,6 +478,7 @@ impl Default for OrchestrationConfig {
             solver_model_floor_b: 1.5,
             strict_no_downgrade: true,
             always_route_specialists: false,
+            native_tools_workloads: default_native_tools_workloads(),
         }
     }
 }
@@ -589,6 +614,11 @@ impl Default for ProviderProfile {
             access_token: None,
             base_url: None,
             context_window_tokens: None,
+            supports_native_tools: None,
+            supports_json_schema: None,
+            supports_thinking: None,
+            workloads: None,
+            native_tools_workloads: None,
             roles: Vec::new(),
             specialties: Vec::new(),
             weight: 0.0,
@@ -771,6 +801,10 @@ impl GailConfig {
         if self.orchestration.health_ttl_seconds < 30.0 {
             self.orchestration.health_ttl_seconds = 30.0;
         }
+        self.orchestration.native_tools_workloads = normalize_workload_list(
+            "orchestration.native_tools_workloads",
+            std::mem::take(&mut self.orchestration.native_tools_workloads),
+        )?;
         self.orchestration.interactive_model_floor_b =
             self.orchestration.interactive_model_floor_b.max(0.0);
         self.orchestration.solver_model_floor_b = self.orchestration.solver_model_floor_b.max(0.0);
@@ -956,6 +990,18 @@ impl GailConfig {
                 .iter()
                 .filter_map(|item| normalize_optional_string(Some(item.as_str())))
                 .collect();
+            provider.workloads =
+                normalize_provider_workloads(provider.name.as_str(), provider.workloads.take())?;
+            provider.native_tools_workloads = provider
+                .native_tools_workloads
+                .take()
+                .map(|list| {
+                    normalize_workload_list(
+                        &format!("provider `{}` native_tools_workloads", provider.name),
+                        list,
+                    )
+                })
+                .transpose()?;
             provider.source = normalize_optional_string(provider.source.as_deref());
             provider.host_group = normalize_optional_string(provider.host_group.as_deref());
             provider.priority_bias = provider.priority_bias.clamp(-10.0, 10.0);
@@ -1026,6 +1072,64 @@ impl GailConfig {
     }
 }
 
+/// Workload classes a provider profile may name in `workloads`. These match
+/// the orchestration workload classes.
+pub const PROVIDER_WORKLOAD_CLASSES: [&str; 3] = ["interactive", "solver", "trading"];
+
+impl ProviderProfile {
+    /// Whether this profile may serve the workload class `label`. A profile
+    /// without `workloads` serves every class.
+    pub fn allows_workload(&self, label: &str) -> bool {
+        self.workloads.as_ref().is_none_or(|allowed| {
+            allowed
+                .iter()
+                .any(|item| item.trim().eq_ignore_ascii_case(label.trim()))
+        })
+    }
+}
+
+/// The default `orchestration.native_tools_workloads`: everything but
+/// trading, whose requests keep the text emulation.
+fn default_native_tools_workloads() -> Vec<String> {
+    vec!["interactive".to_string(), "solver".to_string()]
+}
+
+/// Lower-case, de-duplicate and check a provider's `workloads`. An unknown
+/// class is a configuration error rather than a silent exclusion; an empty
+/// list means unset.
+fn normalize_provider_workloads(
+    provider_name: &str,
+    workloads: Option<Vec<String>>,
+) -> Result<Option<Vec<String>>> {
+    let Some(workloads) = workloads else {
+        return Ok(None);
+    };
+    let normalized = normalize_workload_list(&format!("provider `{provider_name}`"), workloads)?;
+    Ok((!normalized.is_empty()).then_some(normalized))
+}
+
+/// Lower-case, de-duplicate and check a list of workload classes. An unknown
+/// class is a configuration error.
+fn normalize_workload_list(owner: &str, workloads: Vec<String>) -> Result<Vec<String>> {
+    let mut normalized: Vec<String> = Vec::new();
+    for item in workloads {
+        let value = item.trim().to_ascii_lowercase();
+        if value.is_empty() {
+            continue;
+        }
+        if !PROVIDER_WORKLOAD_CLASSES.contains(&value.as_str()) {
+            return Err(GailError::invalid_config(format!(
+                "{owner} names unknown workload `{item}`; expected any of {}",
+                PROVIDER_WORKLOAD_CLASSES.join(", ")
+            )));
+        }
+        if !normalized.contains(&value) {
+            normalized.push(value);
+        }
+    }
+    Ok(normalized)
+}
+
 fn normalize_optional_string(value: Option<&str>) -> Option<String> {
     let cleaned = value.map(str::trim).filter(|value| !value.is_empty())?;
     let lowered = cleaned.to_ascii_lowercase();
@@ -1093,7 +1197,7 @@ fn interpolate_env(raw: &str) -> String {
 mod tests {
     use reqwest::Client;
 
-    use super::{GailConfig, MAX_WORKLOAD_POOL_WAIT_TIMEOUT_MS};
+    use super::{GailConfig, MAX_WORKLOAD_POOL_WAIT_TIMEOUT_MS, ProviderProfile};
     use crate::{aarnn_bridge::AarnnMirrorClient, nmc_telemetry::NmcTelemetryClient};
 
     #[test]
@@ -1149,5 +1253,103 @@ mod tests {
             config.orchestration.workload_pool_wait_timeout_ms,
             MAX_WORKLOAD_POOL_WAIT_TIMEOUT_MS
         );
+    }
+
+    fn yaml_provider(workloads: &str) -> String {
+        format!(
+            "providers:\n  - name: LlamaCppN1SDP\n    provider: openai\n    model: qwen3.5:27b\n    base_url: http://n1sdp.local:8080/v1\n{workloads}"
+        )
+    }
+
+    #[test]
+    fn provider_workloads_are_optional_and_normalized() {
+        let mut absent: GailConfig =
+            serde_yaml::from_str(&yaml_provider("")).expect("config without workloads");
+        absent.normalize().expect("normalize");
+        assert_eq!(absent.providers[0].workloads, None);
+        assert!(absent.providers[0].allows_workload("solver"));
+        let serialized = serde_json::to_value(&absent.providers[0]).expect("serialize");
+        assert!(serialized.get("workloads").is_none());
+
+        let mut restricted: GailConfig = serde_yaml::from_str(&yaml_provider(
+            "    workloads: [Trading, ' interactive ', trading]\n",
+        ))
+        .expect("config with workloads");
+        restricted.normalize().expect("normalize");
+        let profile = &restricted.providers[0];
+        assert_eq!(
+            profile.workloads.as_deref(),
+            Some(&["trading".to_string(), "interactive".to_string()][..])
+        );
+        assert!(profile.allows_workload("trading"));
+        assert!(profile.allows_workload("interactive"));
+        assert!(!profile.allows_workload("solver"));
+
+        let mut empty: GailConfig =
+            serde_yaml::from_str(&yaml_provider("    workloads: []\n")).expect("empty list");
+        empty.normalize().expect("normalize");
+        assert_eq!(empty.providers[0].workloads, None);
+    }
+
+    #[test]
+    fn provider_workloads_reject_unknown_classes() {
+        let mut config: GailConfig =
+            serde_yaml::from_str(&yaml_provider("    workloads: [trading, solvr]\n"))
+                .expect("config");
+        let error = config.normalize().expect_err("unknown workload must fail");
+        let message = error.to_string();
+        assert!(message.contains("LlamaCppN1SDP"), "{message}");
+        assert!(message.contains("solvr"), "{message}");
+    }
+
+    #[test]
+    fn provider_profile_allows_every_workload_by_default() {
+        let profile = ProviderProfile::default();
+        for workload in super::PROVIDER_WORKLOAD_CLASSES {
+            assert!(profile.allows_workload(workload));
+        }
+    }
+
+    #[test]
+    fn native_tools_workloads_default_to_everything_but_trading() {
+        let mut config = GailConfig::default();
+        config.normalize().expect("normalize");
+        assert_eq!(
+            config.orchestration.native_tools_workloads,
+            vec!["interactive".to_string(), "solver".to_string()]
+        );
+
+        let mut configured: GailConfig = serde_yaml::from_str(
+            "orchestration:\n  native_tools_workloads: [Solver, trading, solver]\nproviders:\n  - name: LlamaCppSM00\n    provider: openai\n    native_tools_workloads: []\n",
+        )
+        .expect("config");
+        configured.normalize().expect("normalize");
+        assert_eq!(
+            configured.orchestration.native_tools_workloads,
+            vec!["solver".to_string(), "trading".to_string()]
+        );
+        // An empty provider list means no native tools on that provider.
+        assert_eq!(
+            configured.providers[0].native_tools_workloads,
+            Some(Vec::new())
+        );
+
+        let mut invalid: GailConfig =
+            serde_yaml::from_str("orchestration:\n  native_tools_workloads: [tradng]\n")
+                .expect("config");
+        let error = invalid.normalize().expect_err("unknown class must fail");
+        assert!(error.to_string().contains("tradng"), "{error}");
+    }
+
+    #[test]
+    fn unknown_provider_fields_are_ignored_by_the_parser() {
+        // Deploy-order guarantee: a build that predates a provider field
+        // parses a config that sets it and ignores the field.
+        let mut config: GailConfig = serde_yaml::from_str(
+            "providers:\n  - name: LlamaCppSM00\n    provider: openai\n    a_future_field: [1, 2]\n",
+        )
+        .expect("unknown provider fields parse");
+        config.normalize().expect("normalize");
+        assert_eq!(config.providers[0].name, "LlamaCppSM00");
     }
 }

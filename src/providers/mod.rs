@@ -42,6 +42,23 @@ pub struct ProviderInvocationResponse {
     pub provider: String,
     pub model: String,
     pub usage: Option<TokenUsage>,
+    /// Native tool calls, verbatim. `None` when the reply has none.
+    pub tool_calls: Option<Vec<Value>>,
+    /// Reasoning returned apart from `text`.
+    pub reasoning_content: Option<String>,
+    pub finish_reason: Option<String>,
+}
+
+impl ProviderInvocationResponse {
+    /// The reply's non-empty native tool calls, if any.
+    pub fn tool_calls(&self) -> Option<&[Value]> {
+        self.tool_calls.as_deref().filter(|calls| !calls.is_empty())
+    }
+
+    /// A reply is usable when it has text or at least one tool call.
+    pub fn has_output(&self) -> bool {
+        !self.text.trim().is_empty() || self.tool_calls().is_some()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +197,7 @@ pub fn provider_request_from_profile(
         strict_no_downgrade: request.strict_no_downgrade,
         source: request.source.clone(),
         request_profile: request.request_profile.clone(),
+        extensions: request.extensions.clone(),
     }
 }
 
@@ -676,6 +694,7 @@ pub fn build_internal_request(
         strict_no_downgrade: None,
         source: None,
         request_profile: None,
+        extensions: Default::default(),
     }
 }
 
@@ -699,5 +718,8 @@ pub fn response_with_usage(
         provider: provider.to_string(),
         model: model.to_string(),
         usage,
+        tool_calls: None,
+        reasoning_content: None,
+        finish_reason: None,
     }
 }

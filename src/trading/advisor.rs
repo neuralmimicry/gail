@@ -762,6 +762,11 @@ fn provider_can_advise(profile: &ProviderProfile) -> bool {
     if provider_type.is_empty() {
         return false;
     }
+    // A provider whose `workloads` allow-list leaves out trading is never
+    // consulted; `direct_complete` would refuse it anyway.
+    if !profile.allows_workload("trading") {
+        return false;
+    }
     match provider_type.as_str() {
         "openai" => has_usable_value(profile.api_key.as_deref()) || env_has("OPENAI_API_KEY"),
         "nvidia" => has_usable_value(profile.api_key.as_deref()) || env_has("NVIDIA_API_KEY"),
@@ -836,6 +841,7 @@ async fn query_provider(
         messages: vec![ChatMessage {
             role: "user".to_string(),
             content: MessageContent::Text(prompt),
+            ..Default::default()
         }],
         system: Some(system),
         // Reserve only the output space an advisory needs. The provider
@@ -854,6 +860,7 @@ async fn query_provider(
         strict_no_downgrade: None,
         source: Some("gail_trading".to_string()),
         request_profile: Some("trading".to_string()),
+        extensions: Default::default(),
     };
 
     let weight = profile.weight;
@@ -1810,6 +1817,25 @@ mod tests {
             parsed_ok: true,
             weight,
         }
+    }
+
+    #[test]
+    fn providers_whose_workloads_leave_out_trading_never_advise() {
+        let unrestricted = profile("ollama-any", "ollama", 1.0);
+        let advisor = ProviderProfile {
+            workloads: Some(vec!["trading".to_string()]),
+            ..profile("ollama-advisor", "ollama", 1.0)
+        };
+        let interactive_only = ProviderProfile {
+            workloads: Some(vec!["interactive".to_string(), "solver".to_string()]),
+            ..profile("ollama-chat", "ollama", 9.0)
+        };
+        assert!(provider_can_advise(&unrestricted));
+        assert!(provider_can_advise(&advisor));
+        assert!(!provider_can_advise(&interactive_only));
+        let selected = select_trading_profiles(&[interactive_only, advisor, unrestricted], 3);
+        assert_eq!(selected.len(), 2);
+        assert!(selected.iter().all(|profile| profile.name != "ollama-chat"));
     }
 
     #[test]

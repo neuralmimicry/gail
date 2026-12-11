@@ -1631,6 +1631,131 @@ impl GailService {
         Ok(profile)
     }
 
+    /// Whether `profile` may serve `workload_class`. The profile's own
+    /// `workloads` decide when set. Otherwise a configured profile on the
+    /// same endpoint that restricts its workloads applies, so naming a
+    /// restricted endpoint by URL cannot bypass its allow-list.
+    fn profile_allows_workload(
+        &self,
+        profile: &ProviderProfile,
+        workload_class: WorkloadClass,
+    ) -> bool {
+        self.workload_restriction(profile, workload_class).is_none()
+    }
+
+    /// The profile whose `workloads` allow-list keeps `profile` from serving
+    /// `workload_class`: `profile` itself, or the configured profile on its
+    /// endpoint. `None` when the class is allowed.
+    fn workload_restriction(
+        &self,
+        profile: &ProviderProfile,
+        workload_class: WorkloadClass,
+    ) -> Option<ProviderProfile> {
+        if profile.workloads.is_some() {
+            return (!profile.allows_workload(workload_class.label())).then(|| profile.clone());
+        }
+        self.endpoint_workload_restriction(
+            profile.base_url.as_deref().unwrap_or_default(),
+            workload_class,
+        )
+    }
+
+    /// Refuse a request that names `profile` itself (by profile name, not
+    /// provider type) when the profile's `workloads` exclude the request's
+    /// workload class, instead of rerouting it to another endpoint.
+    pub(crate) fn check_named_provider_workload(
+        &self,
+        request: &CompletionRequest,
+        profile: &ProviderProfile,
+    ) -> Result<()> {
+        let prompt_text = flatten_prompt_text(&request.messages, request.system.as_deref());
+        let workload_class = completion_workload_class(request, prompt_text.as_str());
+        match self.workload_restriction(profile, workload_class) {
+            Some(restriction) => Err(workload_excluded_error(&restriction, workload_class)),
+            None => Ok(()),
+        }
+    }
+
+    /// What Gail uses natively on `profile` for a request in
+    /// `workload_class`: native tools only for the classes in
+    /// `native_tools_workloads` (the provider's, else the orchestration
+    /// default, which leaves out trading); never native `json_schema` or
+    /// thinking for trading.
+    fn workload_capabilities(
+        &self,
+        profile: &ProviderProfile,
+        workload_class: WorkloadClass,
+    ) -> crate::agentic::ProviderCapabilities {
+        let mut capabilities = crate::agentic::provider_capabilities(profile);
+        let label = workload_class.label();
+        capabilities.native_tools &= profile
+            .native_tools_workloads
+            .as_ref()
+            .unwrap_or(&self.inner.config.orchestration.native_tools_workloads)
+            .iter()
+            .any(|item| item.trim().eq_ignore_ascii_case(label));
+        if workload_class == WorkloadClass::Trading {
+            capabilities.json_schema = false;
+            capabilities.thinking = false;
+        }
+        capabilities
+    }
+
+    /// [`Self::workload_capabilities`] for a workload label
+    /// (`interactive`, `solver` or `trading`).
+    pub(crate) fn workload_capabilities_for(
+        &self,
+        profile: &ProviderProfile,
+        workload: &str,
+    ) -> Option<crate::agentic::ProviderCapabilities> {
+        [
+            WorkloadClass::Interactive,
+            WorkloadClass::Solver,
+            WorkloadClass::Trading,
+        ]
+        .into_iter()
+        .find(|class| class.label() == workload)
+        .map(|class| self.workload_capabilities(profile, class))
+    }
+
+    /// The workload classes `profile` may serve, as configuration labels.
+    pub(crate) fn profile_workload_labels(&self, profile: &ProviderProfile) -> Vec<&'static str> {
+        [
+            WorkloadClass::Interactive,
+            WorkloadClass::Solver,
+            WorkloadClass::Trading,
+        ]
+        .into_iter()
+        .filter(|class| self.profile_allows_workload(profile, *class))
+        .map(WorkloadClass::label)
+        .collect()
+    }
+
+    /// The configured profile, if any, whose `workloads` allow-list excludes
+    /// `workload_class` on the endpoint `base_url`.
+    fn endpoint_workload_restriction(
+        &self,
+        base_url: &str,
+        workload_class: WorkloadClass,
+    ) -> Option<ProviderProfile> {
+        let base_url = base_url.trim();
+        if base_url.is_empty() {
+            return None;
+        }
+        self.inner
+            .config
+            .providers
+            .iter()
+            .filter(|profile| !profile.allows_workload(workload_class.label()))
+            .find(|profile| {
+                profile
+                    .base_url
+                    .as_deref()
+                    .is_some_and(|configured| same_endpoint(configured, base_url))
+            })
+            .cloned()
+    }
+
     pub(crate) async fn trained_candidate_is_admitted(&self, profile: &ProviderProfile) -> bool {
         if !is_trained_llamacpp_profile(profile) {
             return true;
@@ -1672,19 +1797,14 @@ impl GailService {
         }
     }
 
-    /// Apply the provider-specific prompt budget before queueing network work.
-    fn prepare_provider_request(
+    /// The context window Gail budgets prompts against for `profile`: the
+    /// configured `context_window_tokens`, else the local default for local
+    /// endpoints, else `None` (provider-managed).
+    pub(crate) fn effective_context_window_tokens(
         &self,
         profile: &ProviderProfile,
-        request: &mut ProviderCompletionRequest,
-    ) -> Option<PromptCompactionReport> {
-        if !env_bool_any(
-            &["GAIL_PROMPT_COMPACTION_ENABLED"],
-            self.inner.config.orchestration.prompt_compaction_enabled,
-        ) {
-            return None;
-        }
-        let context_window_tokens = profile.context_window_tokens.or_else(|| {
+    ) -> Option<usize> {
+        profile.context_window_tokens.or_else(|| {
             profile_uses_local_context_default(profile).then(|| {
                 let configured = self
                     .inner
@@ -1705,7 +1825,22 @@ impl GailService {
                     explicit as usize
                 }
             })
-        })?;
+        })
+    }
+
+    /// Apply the provider-specific prompt budget before queueing network work.
+    fn prepare_provider_request(
+        &self,
+        profile: &ProviderProfile,
+        request: &mut ProviderCompletionRequest,
+    ) -> Option<PromptCompactionReport> {
+        if !env_bool_any(
+            &["GAIL_PROMPT_COMPACTION_ENABLED"],
+            self.inner.config.orchestration.prompt_compaction_enabled,
+        ) {
+            return None;
+        }
+        let context_window_tokens = self.effective_context_window_tokens(profile)?;
         let chars_per_token = env_int_any(
             &["GAIL_PROMPT_CHARS_PER_TOKEN"],
             self.inner.config.orchestration.prompt_chars_per_token as u64,
@@ -2139,6 +2274,9 @@ impl GailService {
         info!(request_id = %request_id, workflow = ?effective_request.workflow, role = ?effective_request.role, request_category = ?effective_request.request_category, source = ?effective_request.source, lifecycle = "received", "GAIL_ORCHESTRATION_LIFECYCLE");
         info!(request_id = %request_id, lifecycle = "queued", "GAIL_ORCHESTRATION_LIFECYCLE");
         let profile = self.direct_provider_profile(&effective_request)?;
+        if let Some(restriction) = self.workload_restriction(&profile, workload_class) {
+            return Err(workload_excluded_error(&restriction, workload_class));
+        }
         if !self.trained_candidate_is_admitted(&profile).await {
             return Err(GailError::upstream(
                 profile.provider_type.as_str(),
@@ -2150,6 +2288,11 @@ impl GailService {
                 ),
             ));
         }
+        crate::agentic::apply_workload_capabilities(
+            &self.workload_capabilities(&profile, workload_class),
+            &mut effective_request,
+            workload_class == WorkloadClass::Trading,
+        );
         self.prepare_provider_request(&profile, &mut effective_request);
         if !effective_request.messages.iter().any(|message| {
             message.role.eq_ignore_ascii_case("user") && !message.flattened_text().trim().is_empty()
@@ -2231,7 +2374,7 @@ impl GailService {
         };
         drop(workload_permit);
         load_reservation_guard.release().await;
-        let response = match response_result {
+        let mut response = match response_result {
             Ok(response) => response,
             Err(error) => {
                 if error.is_timeout() {
@@ -2288,7 +2431,13 @@ impl GailService {
                 return Err(error);
             }
         };
-        if response.text.trim().is_empty() {
+        // Reasoning never stays in the text, except that trading replies
+        // (including the trading advisor's) are returned exactly as sent.
+        if workload_class != WorkloadClass::Trading {
+            crate::agentic::move_leading_reasoning(&mut response);
+        }
+        // A tool call with no text is a complete reply.
+        if !response.has_output() {
             let _ = self
                 .inner
                 .metrics
@@ -2353,7 +2502,8 @@ impl GailService {
             candidate.configured_model.as_str(),
         )
         .await;
-        let quality = quality_score(response.text.as_str(), expected_json);
+        let quality = invocation_quality(&response, expected_json);
+        let reply_text = crate::agentic::reply_record_text(&response.text, response.tool_calls());
         let mirror_output = self
             .run_aarnn_output_mirror(
                 request_id.as_str(),
@@ -2365,7 +2515,7 @@ impl GailService {
                 effective_request.request_category.as_deref(),
                 effective_request.system.as_deref(),
                 Some(prompt_text.as_str()),
-                response.text.as_str(),
+                reply_text.as_str(),
                 &effective_request.messages,
             )
             .await;
@@ -2387,6 +2537,8 @@ impl GailService {
         let mut latency_ms = response.latency_ms;
         let mut usage = response.usage.clone();
         let mut raw = response.raw.clone();
+        let mut reasoning_content = response.reasoning_content.clone();
+        let mut finish_reason = response.finish_reason.clone();
         let mut final_source = "llm".to_string();
         let aarnn_admitted = if let Some(trace) = mirror_output.as_ref() {
             self.aarnn_candidate_admitted(trace).await
@@ -2395,7 +2547,9 @@ impl GailService {
         };
         // Optionally promote an AARNN candidate reply over the LLM response when
         // the bridge confidence gates are explicitly configured to allow it.
+        // A tool-call reply is never replaced by text.
         if let (Some(bridge), Some(output_trace)) = (self.aarnn_bridge(), mirror_output.as_ref())
+            && response.tool_calls().is_none()
             && ((bridge.should_promote_candidate(
                 output_trace,
                 response.text.as_str(),
@@ -2420,6 +2574,8 @@ impl GailService {
                 "llm_model": response.model,
                 "llm_raw": response.raw,
             }));
+            reasoning_content = None;
+            finish_reason = None;
             final_source = "aarnn".to_string();
         }
         let trace = if mirror_input.is_some() || mirror_output.is_some() {
@@ -2462,6 +2618,9 @@ impl GailService {
             usage,
             trace,
             raw,
+            tool_calls: response.tool_calls.clone(),
+            reasoning_content,
+            finish_reason,
         };
         info!(request_id = %completion_response.request_id, lifecycle = "provider_completed", parsed_valid = true, "GAIL_ORCHESTRATION_LIFECYCLE");
         info!(request_id = %completion_response.request_id, lifecycle = "selected", "GAIL_ORCHESTRATION_LIFECYCLE");
@@ -2477,7 +2636,10 @@ impl GailService {
             request_category: effective_request.request_category,
             system_prompt: effective_request.system,
             prompt_text,
-            response_text: Some(completion_response.text.clone()),
+            response_text: Some(crate::agentic::reply_record_text(
+                &completion_response.text,
+                completion_response.tool_calls.as_deref(),
+            )),
             message_roles: effective_request
                 .messages
                 .iter()
@@ -2598,14 +2760,18 @@ impl GailService {
         let workflow = normalize_key(request.workflow.as_deref().unwrap_or("general"), "general");
         let role = normalize_key(request.role.as_deref().unwrap_or("general"), "general");
         let prompt_text = flatten_prompt_text(&request.messages, request.system.as_deref());
-        let workload_class = classify_workload_with_context(
-            workflow.as_str(),
-            role.as_str(),
-            request.request_category.as_deref(),
-            request.request_profile.as_deref(),
+        let workload_class = completion_workload_class(&request, prompt_text.as_str());
+        // Consecutive turns of one session prefer the endpoint that served
+        // the previous turn, so its prompt cache is reused. Trading routing
+        // is left as it is.
+        let session_key = crate::agentic::session_affinity_key(
             request.source.as_deref(),
-            Some(prompt_text.as_str()),
-        );
+            request.extensions.prompt_cache_key.as_deref(),
+        )
+        .filter(|_| workload_class != WorkloadClass::Trading);
+        let session_candidate = session_key
+            .as_deref()
+            .and_then(crate::agentic::session_affinity_candidate);
         let model_floor_b = self.model_floor_b(workload_class);
         let strict_no_downgrade = self.strict_no_downgrade();
         let selection_mode = request
@@ -2649,6 +2815,7 @@ impl GailService {
             strict_no_downgrade: Some(strict_no_downgrade),
             source: request.source.clone(),
             request_profile: request.request_profile.clone(),
+            extensions: request.extensions.clone(),
         };
 
         let prompt_tokens_estimate = estimate_prompt_tokens(&prompt_text);
@@ -2742,6 +2909,41 @@ impl GailService {
         let mut candidates = self.build_candidates(&request, include_configured);
         self.retain_admitted_dynamic_candidates(&request, &mut candidates)
             .await;
+        // Providers with a `workloads` allow-list never serve another class.
+        // Every later stage (ranking, session affinity, waves, fallback
+        // waves) draws from this list. An explicit model route keeps its
+        // existing pool semantics: an allowed replica of the same model may
+        // serve it, and a 400 follows only when none is left.
+        let mut workload_excluded: Vec<ProviderProfile> = Vec::new();
+        candidates.retain(|candidate| {
+            match self.workload_restriction(&candidate.profile, workload_class) {
+                Some(restriction) => {
+                    workload_excluded.push(restriction);
+                    false
+                }
+                None => true,
+            }
+        });
+        if !workload_excluded.is_empty() {
+            info!(
+                request_id = %request_id,
+                workflow = %workflow,
+                role = %role,
+                workload = workload_class.label(),
+                removed = workload_excluded.len(),
+                providers = %workload_excluded
+                    .iter()
+                    .map(|profile| profile.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                "filtered candidates whose workload allow-list excludes this request"
+            );
+        }
+        if candidates.is_empty()
+            && let Some(restricted) = workload_excluded.first()
+        {
+            return Err(workload_excluded_error(restricted, workload_class));
+        }
         if let Some(min_model_size_b) = model_floor_b.filter(|value| *value > 0.0) {
             let before = candidates.len();
             candidates.retain(|candidate| candidate_meets_model_floor(candidate, min_model_size_b));
@@ -3036,6 +3238,15 @@ impl GailService {
                     });
                 }
             }
+            let session_pick = (wave_index == 0 && forced_selected.is_none() && !bounded_fallback)
+                .then_some(session_candidate.as_deref())
+                .flatten()
+                .and_then(|candidate_id| {
+                    remaining.iter().find(|item| {
+                        item.health_ok && item.candidate.candidate_id() == candidate_id
+                    })
+                })
+                .map(|item| item.candidate.clone());
             let selected = if let Some(forced) = forced_selected {
                 forced
             } else if bounded_fallback {
@@ -3057,6 +3268,7 @@ impl GailService {
                     &dispatch_estimates,
                 )
             };
+            let selected = prefer_session_candidate(selected, session_pick);
             if selected.is_empty() {
                 if results.is_empty() {
                     return Err(GailError::bad_request(
@@ -3410,6 +3622,12 @@ impl GailService {
 
         let chosen = results.swap_remove(chosen_index);
         let chosen_response = chosen.response.expect("chosen successful result");
+        if let Some(key) = session_key.as_deref() {
+            crate::agentic::record_session_affinity(key, &chosen.candidate.candidate_id());
+        }
+        // A tool-call reply is mirrored and recorded as its rendered calls.
+        let chosen_reply_text =
+            crate::agentic::reply_record_text(&chosen_response.text, chosen_response.tool_calls());
         let selected_summary = chosen
             .candidate
             .summary(Some(chosen_response.model.as_str()));
@@ -3424,7 +3642,7 @@ impl GailService {
                 provider_request.request_category.as_deref(),
                 provider_request.system.as_deref(),
                 Some(mirrored_prompt_text.as_str()),
-                chosen_response.text.as_str(),
+                chosen_reply_text.as_str(),
                 &provider_request.messages,
             )
             .await;
@@ -3480,6 +3698,8 @@ impl GailService {
         let mut latency_ms = chosen_response.latency_ms;
         let mut usage = chosen_response.usage.clone();
         let mut raw = chosen_response.raw.clone();
+        let mut reasoning_content = chosen_response.reasoning_content.clone();
+        let mut finish_reason = chosen_response.finish_reason.clone();
         let mut final_source = "llm".to_string();
         let aarnn_admitted = if let Some(trace) = mirror_output.as_ref() {
             self.aarnn_candidate_admitted(trace).await
@@ -3487,8 +3707,10 @@ impl GailService {
             false
         };
         // Optionally promote an AARNN candidate reply over the selected LLM
-        // candidate when confidence/quality gates pass.
+        // candidate when confidence/quality gates pass. A tool-call reply is
+        // never replaced by text.
         if let (Some(bridge), Some(output_trace)) = (self.aarnn_bridge(), mirror_output.as_ref())
+            && chosen_response.tool_calls().is_none()
             && ((bridge.should_promote_candidate(
                 output_trace,
                 chosen_response.text.as_str(),
@@ -3513,6 +3735,8 @@ impl GailService {
                 "llm_model": chosen_response.model,
                 "llm_raw": chosen_response.raw,
             }));
+            reasoning_content = None;
+            finish_reason = None;
             final_source = "aarnn".to_string();
         }
 
@@ -3548,6 +3772,9 @@ impl GailService {
             usage,
             trace: Some(trace),
             raw,
+            tool_calls: chosen_response.tool_calls.clone(),
+            reasoning_content,
+            finish_reason,
         };
         self.record_completion_interaction(
             &request,
@@ -3628,6 +3855,9 @@ impl GailService {
                 "failures": failures,
                 "safety_action": "hold_no_trade",
             })),
+            tool_calls: None,
+            reasoning_content: None,
+            finish_reason: None,
         }
     }
 
@@ -4210,7 +4440,10 @@ impl GailService {
                 .or_else(|| request.request_category.clone()),
             system_prompt: provider_request.system.clone(),
             prompt_text: prompt_text.to_string(),
-            response_text: Some(response.text.clone()),
+            response_text: Some(crate::agentic::reply_record_text(
+                &response.text,
+                response.tool_calls.as_deref(),
+            )),
             message_roles: provider_request
                 .messages
                 .iter()
@@ -5557,6 +5790,23 @@ impl GailService {
         workload_class: WorkloadClass,
         wait_for_capacity: bool,
     ) -> InvocationResult {
+        // Native tools / json_schema where this endpoint supports them, the
+        // text emulation where it does not. With native tools the reply may
+        // be a tool call or prose, so the JSON quality gate follows only the
+        // prompt itself, not the removed tool hint.
+        let applied = crate::agentic::apply_workload_capabilities(
+            &self.workload_capabilities(&candidate.profile, workload_class),
+            &mut provider_request,
+            workload_class == WorkloadClass::Trading,
+        );
+        let expected_json = if applied.native_tools {
+            self::expected_json(
+                &provider_request.messages,
+                provider_request.system.as_deref(),
+            ) || request_category_expects_json(provider_request.request_category.as_deref())
+        } else {
+            expected_json
+        };
         self.prepare_provider_request(&candidate.profile, &mut provider_request);
         if let Some(signal) = self.nmc_signal_for_candidate(&candidate).await
             && signal.constrained
@@ -5685,9 +5935,15 @@ impl GailService {
                     }
                 };
                 match adapter.complete(&effective).await {
-                    Ok(response) => {
+                    Ok(mut response) => {
                         let latency_ms = started.elapsed().as_millis() as u64;
-                        if response.text.trim().is_empty() {
+                        // Reasoning never stays in the text, except that
+                        // trading replies are returned exactly as sent.
+                        if workload_class != WorkloadClass::Trading {
+                            crate::agentic::move_leading_reasoning(&mut response);
+                        }
+                        // A tool call with no text is a complete reply.
+                        if !response.has_output() {
                             if retry_empty && attempts < 2 {
                                 continue;
                             }
@@ -5733,7 +5989,7 @@ impl GailService {
                                 score: f64::NEG_INFINITY,
                             };
                         }
-                        let quality = quality_score(&response.text, expected_json);
+                        let quality = invocation_quality(&response, expected_json);
                         return InvocationResult {
                             candidate: candidate_for_invocation.clone(),
                             response: Some(response),
@@ -6470,7 +6726,7 @@ fn profile_uses_local_context_default(profile: &ProviderProfile) -> bool {
         })
 }
 
-fn provider_profile_is_usable(profile: &ProviderProfile) -> bool {
+pub(crate) fn provider_profile_is_usable(profile: &ProviderProfile) -> bool {
     let provider_type = normalize_provider_type(profile.provider_type.as_str());
     if provider_type.trim().is_empty() {
         return false;
@@ -6551,6 +6807,23 @@ fn candidate_host_label(candidate: &ProviderCandidate) -> String {
         .or_else(|| candidate.profile.base_url.as_deref())
         .unwrap_or("unknown")
         .to_string()
+}
+
+/// Put the session's previous endpoint first in a wave. It replaces the
+/// wave's last choice, so the wave size the dispatch policy chose is kept.
+fn prefer_session_candidate(
+    mut selected: Vec<ProviderCandidate>,
+    session_pick: Option<ProviderCandidate>,
+) -> Vec<ProviderCandidate> {
+    let Some(pick) = session_pick else {
+        return selected;
+    };
+    let pick_id = pick.candidate_id();
+    let wave_len = selected.len().max(1);
+    selected.retain(|candidate| candidate.candidate_id() != pick_id);
+    selected.insert(0, pick);
+    selected.truncate(wave_len);
+    selected
 }
 
 fn select_ranked_candidates(
@@ -7625,6 +7898,15 @@ fn quality_score(text: &str, expected_json: bool) -> f64 {
     score
 }
 
+/// Quality of one provider reply: a native tool call is scored on its own
+/// structure (it has no text to score), anything else by `quality_score`.
+fn invocation_quality(response: &ProviderInvocationResponse, expected_json: bool) -> f64 {
+    match response.tool_calls() {
+        Some(calls) => crate::agentic::tool_calls_quality(calls),
+        None => quality_score(&response.text, expected_json),
+    }
+}
+
 fn local_usage_telemetry(response: &ProviderInvocationResponse) -> LocalUsageTelemetry {
     let mut telemetry = LocalUsageTelemetry::default();
     if let Some(raw) = response.raw.as_ref()
@@ -7733,6 +8015,22 @@ fn model_size_tier(model: &str) -> u8 {
         Some(size) if size > 0.0 => 1,
         _ => 0,
     }
+}
+
+/// The 400 returned when a request names, or can only reach, providers
+/// whose `workloads` allow-list excludes the request's workload class.
+fn workload_excluded_error(profile: &ProviderProfile, workload_class: WorkloadClass) -> GailError {
+    let allowed = profile
+        .workloads
+        .as_deref()
+        .map(|items| items.join(", "))
+        .unwrap_or_default();
+    GailError::bad_request(format!(
+        "provider `{}` serves only the [{allowed}] workloads and this request is classified `{}`; \
+         use `gail-auto` or another provider",
+        profile.name,
+        workload_class.label()
+    ))
 }
 
 fn candidate_meets_model_floor(candidate: &ProviderCandidate, min_model_size_b: f64) -> bool {
@@ -8559,6 +8857,20 @@ fn prompt_requests_signal_synthesis_output(prompt_text: &str) -> bool {
             && lowered.contains("summary"))
 }
 
+/// The workload class `complete` assigns to `request`.
+fn completion_workload_class(request: &CompletionRequest, prompt_text: &str) -> WorkloadClass {
+    let workflow = normalize_key(request.workflow.as_deref().unwrap_or("general"), "general");
+    let role = normalize_key(request.role.as_deref().unwrap_or("general"), "general");
+    classify_workload_with_context(
+        workflow.as_str(),
+        role.as_str(),
+        request.request_category.as_deref(),
+        request.request_profile.as_deref(),
+        request.source.as_deref(),
+        Some(prompt_text),
+    )
+}
+
 #[cfg(test)]
 fn classify_workload(workflow: &str, role: &str) -> WorkloadClass {
     classify_workload_with_context(workflow, role, None, None, None, None)
@@ -8772,6 +9084,7 @@ mod tests {
         let messages = vec![ChatMessage {
             role: "user".to_string(),
             content: MessageContent::Text("Return only valid JSON with keys: summary".to_string()),
+            ..Default::default()
         }];
         assert!(expected_json(&messages, None));
     }
@@ -8933,6 +9246,7 @@ mod tests {
                 "Please explain the requirements in plain language and suggest next steps."
                     .to_string(),
             ),
+            ..Default::default()
         }];
         let tags = workflow_tags("assistant_requirements", "assistant", "requirements");
 
@@ -9980,6 +10294,7 @@ Return only a JSON data instance that satisfies this schema:
             messages: vec![ChatMessage {
                 role: "user".to_string(),
                 content: MessageContent::Text("Return a trading advisory.".to_string()),
+                ..Default::default()
             }],
             system: None,
             max_tokens: Some(64),
@@ -9993,6 +10308,7 @@ Return only a JSON data instance that satisfies this schema:
             strict_no_downgrade: None,
             source: Some("gail_trading".to_string()),
             request_profile: Some("trading".to_string()),
+            extensions: Default::default(),
         }
     }
 
@@ -10671,6 +10987,7 @@ Return only a JSON data instance that satisfies this schema:
             request_category: None,
             source: None,
             request_profile: None,
+            extensions: Default::default(),
         };
         assert!(should_include_configured_candidates(false, &request, true));
     }
@@ -10702,6 +11019,7 @@ Return only a JSON data instance that satisfies this schema:
             request_category: None,
             source: None,
             request_profile: None,
+            extensions: Default::default(),
         };
         assert!(!should_include_configured_candidates(false, &request, true));
         assert!(should_include_configured_candidates(false, &request, false));
@@ -11493,5 +11811,597 @@ Return only a JSON data instance that satisfies this schema:
             "retry hint {retry_after}s should be the remaining local health window"
         );
         assert_eq!(completion_posts(&sm01).await, 0);
+    }
+
+    // ----- Agentic completions: native tool calls through orchestration -----
+
+    fn tool_call(id: &str, arguments: &str) -> Value {
+        json!({
+            "id": id,
+            "type": "function",
+            "function": {"name": "lookup", "arguments": arguments}
+        })
+    }
+
+    fn tool_call_reply(model: &str, call: Value) -> Value {
+        json!({
+            "id": "chatcmpl-tools",
+            "object": "chat.completion",
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": null, "tool_calls": [call]},
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 7, "total_tokens": 16}
+        })
+    }
+
+    async fn chat_request_bodies(server: &wiremock::MockServer) -> Vec<Value> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.url.path().ends_with("/chat/completions"))
+            .filter_map(|request| serde_json::from_slice::<Value>(&request.body).ok())
+            // Gail's readiness probe is not part of the exchange under test.
+            .filter(|body| !body.to_string().contains("You are a readiness probe"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn best_of_n_accepts_empty_content_tool_calls_replies() {
+        // Two candidates in one wave both answer with tool calls and no
+        // text. Neither may count as an empty failure; the well-formed call
+        // wins and is returned verbatim.
+        let valid = wiremock::MockServer::start().await;
+        mount_llamacpp_models(&valid).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(tool_call_reply(
+                    "qwen3.5:9b",
+                    tool_call("call_ok", r#"{"query":"gail"}"#),
+                )),
+            )
+            .mount(&valid)
+            .await;
+        let malformed = wiremock::MockServer::start().await;
+        mount_llamacpp_models(&malformed).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(1_500))
+                    .set_body_json(tool_call_reply(
+                        "qwen3.5:27b",
+                        tool_call("call_bad", "{not json"),
+                    )),
+            )
+            .mount(&malformed)
+            .await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut second = local_llamacpp_profile("LlamaCppSecond", &malformed.uri());
+        second.model = Some("qwen3.5:27b".to_string());
+        let config = isolated_test_config(
+            temp.path(),
+            vec![
+                local_llamacpp_profile("LlamaCppFirst", &valid.uri()),
+                second,
+            ],
+        );
+        let service = GailService::new(config).await.expect("service");
+        let request: CompletionRequest = serde_json::from_value(json!({
+            "workflow": "general",
+            "role": "assistant",
+            "include_configured": true,
+            "selection_mode": "best",
+            "max_candidates": 2,
+            "messages": [{"role": "user", "content": "Look up gail."}],
+            "extensions": {
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}
+                    }
+                }],
+                "tool_choice": "auto"
+            }
+        }))
+        .expect("completion request");
+
+        let response = service
+            .complete(request)
+            .await
+            .expect("a tool-call reply is a successful completion");
+
+        assert_eq!(response.text, "");
+        assert_eq!(response.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(
+            response.tool_calls,
+            Some(vec![tool_call("call_ok", r#"{"query":"gail"}"#)])
+        );
+        let bodies = chat_request_bodies(&valid).await;
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["tools"][0]["function"]["name"], "lookup");
+        assert_eq!(bodies[0]["tool_choice"], "auto");
+        assert!(
+            bodies[0].get("response_format").is_none(),
+            "native tools must not force a JSON grammar: {}",
+            bodies[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn orchestration_forwards_tool_history_natively() {
+        let backend = wiremock::MockServer::start().await;
+        mount_llamacpp_models(&backend).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(chat_completion_body("Gail is a gateway.")),
+            )
+            .mount(&backend)
+            .await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = isolated_test_config(
+            temp.path(),
+            vec![local_llamacpp_profile("LlamaCppSM00", &backend.uri())],
+        );
+        let service = GailService::new(config).await.expect("service");
+        let request: CompletionRequest = serde_json::from_value(json!({
+            "workflow": "general",
+            "role": "assistant",
+            "include_configured": true,
+            "messages": [
+                {"role": "user", "content": "Look up gail."},
+                {"role": "assistant", "content": null, "tool_calls": [tool_call("call_1", r#"{"query":"gail"}"#)]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "Gail routes LLM calls."}
+            ],
+            "extensions": {"tools": [{"type": "function", "function": {"name": "lookup"}}]}
+        }))
+        .expect("completion request");
+
+        let response = service.complete(request).await.expect("completion");
+
+        assert_eq!(response.text, "Gail is a gateway.");
+        assert_eq!(response.tool_calls, None);
+        let bodies = chat_request_bodies(&backend).await;
+        assert_eq!(bodies.len(), 1);
+        let messages = bodies[0]["messages"].as_array().expect("messages");
+        let assistant = messages
+            .iter()
+            .find(|message| message["role"] == "assistant")
+            .expect("assistant turn");
+        assert_eq!(assistant["content"], Value::Null);
+        assert_eq!(assistant["tool_calls"][0]["id"], "call_1");
+        let tool = messages
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .expect("tool turn");
+        assert_eq!(tool["tool_call_id"], "call_1");
+        assert_eq!(tool["content"], "Gail routes LLM calls.");
+    }
+
+    // ----- Per-provider workload allow-list -----
+
+    fn solver_request(text: &str, max_candidates: usize) -> CompletionRequest {
+        serde_json::from_value(json!({
+            "workflow": "project_solver",
+            "role": "planner",
+            "include_configured": true,
+            "max_candidates": max_candidates,
+            "messages": [{"role": "user", "content": text}],
+        }))
+        .expect("completion request")
+    }
+
+    fn trading_only_profile(name: &str, base_url: &str) -> ProviderProfile {
+        ProviderProfile {
+            workloads: Some(vec!["trading".to_string(), "interactive".to_string()]),
+            preferred: true,
+            weight: 5.0,
+            ..local_llamacpp_profile(name, base_url)
+        }
+    }
+
+    async fn replying_backend(text: &str) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        mount_llamacpp_models(&server).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(chat_completion_body(text)),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[test]
+    fn workload_labels_match_the_configuration_classes() {
+        let labels = [
+            WorkloadClass::Interactive,
+            WorkloadClass::Solver,
+            WorkloadClass::Trading,
+        ]
+        .map(WorkloadClass::label);
+        assert_eq!(labels, crate::config::PROVIDER_WORKLOAD_CLASSES);
+    }
+
+    #[tokio::test]
+    async fn workload_allow_list_inherits_by_endpoint() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = isolated_test_config(
+            temp.path(),
+            vec![trading_only_profile(
+                "LlamaCppN1SDP",
+                "http://192.168.1.80:8080/v1",
+            )],
+        );
+        let service = GailService::new(config).await.expect("service");
+        // A request-built profile that only carries the endpoint URL.
+        let by_url = ProviderProfile {
+            provider_type: "openai".to_string(),
+            base_url: Some("http://192.168.1.80:8080/v1/".to_string()),
+            ..ProviderProfile::default()
+        };
+        assert!(!service.profile_allows_workload(&by_url, WorkloadClass::Solver));
+        assert!(service.profile_allows_workload(&by_url, WorkloadClass::Trading));
+        assert_eq!(
+            service.profile_workload_labels(&by_url),
+            vec!["interactive", "trading"]
+        );
+        let elsewhere = ProviderProfile {
+            base_url: Some("http://192.168.1.81:8080/v1".to_string()),
+            ..by_url
+        };
+        assert!(service.profile_allows_workload(&elsewhere, WorkloadClass::Solver));
+    }
+
+    #[tokio::test]
+    async fn workload_allow_list_keeps_auto_routed_solver_work_off_restricted_provider() {
+        let n1sdp = replying_backend("from n1sdp").await;
+        let qc01 = replying_backend("from qc01").await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = isolated_test_config(
+            temp.path(),
+            vec![
+                trading_only_profile("LlamaCppN1SDP", &n1sdp.uri()),
+                local_llamacpp_profile("LlamaCppQC01", &qc01.uri()),
+            ],
+        );
+        let service = GailService::new(config).await.expect("service");
+
+        for _ in 0..3 {
+            let response = service
+                .complete(solver_request("Plan the code solution.", 2))
+                .await
+                .expect("solver completion");
+            assert!(response.text.contains("qc01"), "{response:?}");
+        }
+        assert_eq!(completion_posts(&n1sdp).await, 0);
+    }
+
+    #[tokio::test]
+    async fn workload_allow_list_still_serves_the_classes_it_allows() {
+        let n1sdp = replying_backend("from n1sdp").await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = isolated_test_config(
+            temp.path(),
+            vec![trading_only_profile("LlamaCppN1SDP", &n1sdp.uri())],
+        );
+        let service = GailService::new(config).await.expect("service");
+
+        let interactive = service
+            .complete(interactive_request("Say hello."))
+            .await
+            .expect("interactive work is allowed");
+        assert!(interactive.text.contains("n1sdp"));
+        let posts_after_interactive = completion_posts(&n1sdp).await;
+
+        // `gail-auto` keeps its implicit local fallback, so solver work is
+        // not refused here; it simply never reaches the restricted host.
+        if let Ok(response) = service
+            .complete(solver_request("Plan the code solution.", 2))
+            .await
+        {
+            assert!(!response.text.contains("n1sdp"), "{response:?}");
+        }
+        assert_eq!(completion_posts(&n1sdp).await, posts_after_interactive);
+    }
+
+    #[tokio::test]
+    async fn workload_allow_list_applies_to_fallback_waves() {
+        // qc01 ranks first and fails; the next wave must not fall back to
+        // the restricted provider.
+        let n1sdp = replying_backend("from n1sdp").await;
+        let qc01 = wiremock::MockServer::start().await;
+        mount_llamacpp_models(&qc01).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .mount(&qc01)
+            .await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut n1sdp_profile = trading_only_profile("LlamaCppN1SDP", &n1sdp.uri());
+        n1sdp_profile.preferred = false;
+        n1sdp_profile.weight = 0.0;
+        let qc01_profile = ProviderProfile {
+            preferred: true,
+            weight: 5.0,
+            ..local_llamacpp_profile("LlamaCppQC01", &qc01.uri())
+        };
+        let config = isolated_test_config(temp.path(), vec![qc01_profile, n1sdp_profile]);
+        let service = GailService::new(config).await.expect("service");
+
+        let result = service
+            .complete(solver_request("Plan the code solution.", 1))
+            .await;
+
+        if let Ok(response) = &result {
+            assert!(!response.text.contains("n1sdp"), "{response:?}");
+        }
+        assert!(completion_posts(&qc01).await >= 1);
+        assert_eq!(completion_posts(&n1sdp).await, 0);
+    }
+
+    #[tokio::test]
+    async fn workload_allow_list_applies_to_explicit_model_routes() {
+        // A bare model name or alias resolves to one configured profile's
+        // endpoint plus the pool serving that model. The restricted replica
+        // drops out; an allowed replica serves the request.
+        let n1sdp = replying_backend("from n1sdp").await;
+        let qc01 = replying_backend("from qc01").await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = isolated_test_config(
+            temp.path(),
+            vec![
+                trading_only_profile("LlamaCppN1SDP", &n1sdp.uri()),
+                local_llamacpp_profile("LlamaCppQC01", &qc01.uri()),
+            ],
+        );
+        let service = GailService::new(config).await.expect("service");
+        let explicit = |base_url: &str| -> CompletionRequest {
+            serde_json::from_value(json!({
+                "workflow": "project_solver",
+                "role": "planner",
+                "preferred_provider": "openai",
+                "preferred_model": "qwen3.5:9b",
+                "preferred_api_key": "llamacpp-local",
+                "base_url": base_url,
+                "include_configured": true,
+                "selection_mode": "fastest",
+                "max_candidates": 2,
+                "messages": [{"role": "user", "content": "Plan the code solution."}],
+            }))
+            .expect("completion request")
+        };
+
+        let response = service
+            .complete(explicit(&n1sdp.uri()))
+            .await
+            .expect("an allowed replica serves the model");
+        assert!(response.text.contains("qc01"), "{response:?}");
+        assert_eq!(completion_posts(&n1sdp).await, 0);
+
+        // With no allowed replica left the request fails clearly.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = isolated_test_config(
+            temp.path(),
+            vec![trading_only_profile("LlamaCppN1SDP", &n1sdp.uri())],
+        );
+        let service = GailService::new(config).await.expect("service");
+        let error = service
+            .complete(explicit(&n1sdp.uri()))
+            .await
+            .expect_err("restricted-only model must be refused");
+        assert!(matches!(error, GailError::BadRequest(_)), "{error}");
+        assert!(error.to_string().contains("LlamaCppN1SDP"), "{error}");
+        assert_eq!(completion_posts(&n1sdp).await, 0);
+    }
+
+    #[tokio::test]
+    async fn workload_allow_list_applies_to_direct_completions() {
+        let n1sdp = replying_backend(r#"{"action":"hold","confidence":0.5}"#).await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = isolated_test_config(
+            temp.path(),
+            vec![trading_only_profile("LlamaCppN1SDP", &n1sdp.uri())],
+        );
+        let service = GailService::new(config).await.expect("service");
+        let direct = |workflow: &str, category: Option<&str>| -> ProviderCompletionRequest {
+            serde_json::from_value(json!({
+                "provider": "openai",
+                "model": "qwen3.5:9b",
+                "api_key": "llamacpp-local",
+                "base_url": n1sdp.uri(),
+                "messages": [{"role": "user", "content": "BTC/USDT outlook?"}],
+                "workflow": workflow,
+                "role": "assistant",
+                "request_category": category,
+            }))
+            .expect("direct request")
+        };
+
+        service
+            .direct_complete(direct("trading", Some("trading_advisory")))
+            .await
+            .expect("trading is allowed on the advisor host");
+        let posts_after_trading = completion_posts(&n1sdp).await;
+        assert!(posts_after_trading >= 1);
+
+        let error = service
+            .direct_complete(direct("project_solver", None))
+            .await
+            .expect_err("solver work must be refused on the advisor host");
+        assert!(matches!(error, GailError::BadRequest(_)), "{error}");
+        assert!(error.to_string().contains("LlamaCppN1SDP"), "{error}");
+        assert_eq!(completion_posts(&n1sdp).await, posts_after_trading);
+    }
+
+    // ----- Session affinity -----
+
+    #[test]
+    fn session_pick_leads_the_wave_without_growing_it() {
+        let candidate = |name: &str, port: u16| {
+            ProviderCandidate::from_profile(local_llamacpp_profile(
+                name,
+                &format!("http://127.0.0.1:{port}/v1"),
+            ))
+        };
+        let wave = vec![candidate("a", 1), candidate("b", 2)];
+        let ids = |wave: &[ProviderCandidate]| {
+            wave.iter()
+                .map(ProviderCandidate::candidate_id)
+                .collect::<Vec<_>>()
+        };
+
+        let unchanged = prefer_session_candidate(wave.clone(), None);
+        assert_eq!(ids(&unchanged), ids(&wave));
+
+        let reordered = prefer_session_candidate(wave.clone(), Some(candidate("b", 2)));
+        assert_eq!(
+            ids(&reordered),
+            vec![wave[1].candidate_id(), wave[0].candidate_id()]
+        );
+
+        let replaced = prefer_session_candidate(wave.clone(), Some(candidate("c", 3)));
+        assert_eq!(replaced.len(), 2);
+        assert_eq!(replaced[0].candidate_id(), candidate("c", 3).candidate_id());
+        assert_eq!(replaced[1].candidate_id(), wave[0].candidate_id());
+    }
+
+    #[tokio::test]
+    async fn turns_of_one_session_stay_on_one_endpoint() {
+        let first = replying_backend("from first").await;
+        let second = replying_backend("from second").await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = isolated_test_config(
+            temp.path(),
+            vec![
+                local_llamacpp_profile("LlamaCppFirst", &first.uri()),
+                local_llamacpp_profile("LlamaCppSecond", &second.uri()),
+            ],
+        );
+        let service = GailService::new(config).await.expect("service");
+        let session = format!("session-{}", Uuid::new_v4());
+        let turn = |text: &str| -> CompletionRequest {
+            serde_json::from_value(json!({
+                "workflow": "general",
+                "role": "assistant",
+                "source": "refiner",
+                "include_configured": true,
+                "max_candidates": 1,
+                "messages": [{"role": "user", "content": text}],
+                "extensions": {"prompt_cache_key": session}
+            }))
+            .expect("completion request")
+        };
+
+        let opening = service.complete(turn("Turn one.")).await.expect("turn one");
+        for text in ["Turn two.", "Turn three.", "Turn four."] {
+            let response = service.complete(turn(text)).await.expect("later turn");
+            assert_eq!(response.text, opening.text, "the session moved endpoints");
+        }
+    }
+
+    // ----- Trading replies are returned exactly as sent -----
+
+    #[tokio::test]
+    async fn leading_think_block_moves_to_reasoning_except_for_trading() {
+        let content = "<think>\nweigh it\n</think>\n\n{\"action\":\"hold\",\"confidence\":0.5}";
+        let backend = replying_backend(content).await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = isolated_test_config(
+            temp.path(),
+            vec![local_llamacpp_profile("LlamaCppSM00", &backend.uri())],
+        );
+        let service = GailService::new(config).await.expect("service");
+
+        let advisory: ProviderCompletionRequest = serde_json::from_value(json!({
+            "provider": "openai",
+            "model": "qwen3.5:9b",
+            "api_key": "llamacpp-local",
+            "base_url": backend.uri(),
+            "messages": [{"role": "user", "content": "BTC/USDT outlook?"}],
+            "workflow": "trading",
+            "role": "assistant",
+            "request_category": "trading_advisory",
+            "request_profile": "trading",
+            "source": "gail_trading",
+        }))
+        .expect("advisory request");
+        let advice = service
+            .direct_complete(advisory)
+            .await
+            .expect("trading advisory");
+        assert_eq!(advice.text, content, "trading text must be unchanged");
+        assert_eq!(advice.reasoning_content, None);
+
+        let octobot: CompletionRequest = serde_json::from_value(json!({
+            "workflow": "general",
+            "role": "assistant",
+            "source": "octobot",
+            "include_configured": true,
+            "messages": [{"role": "user", "content": "BTC/USDT outlook?"}],
+        }))
+        .expect("octobot request");
+        let trading = service.complete(octobot).await.expect("trading completion");
+        assert_eq!(trading.text, content, "trading text must be unchanged");
+        assert_eq!(trading.reasoning_content, None);
+
+        let interactive = service
+            .complete(interactive_request("Should I hold?"))
+            .await
+            .expect("interactive completion");
+        assert_eq!(interactive.text, "{\"action\":\"hold\",\"confidence\":0.5}");
+        assert_eq!(interactive.reasoning_content.as_deref(), Some("weigh it"));
+    }
+
+    #[test]
+    fn native_tools_follow_the_workload_list() {
+        let config = GailConfig::default();
+        assert_eq!(
+            config.orchestration.native_tools_workloads,
+            vec!["interactive".to_string(), "solver".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn workload_capabilities_gate_native_features() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let opted_in = ProviderProfile {
+            native_tools_workloads: Some(vec!["trading".to_string()]),
+            ..local_llamacpp_profile("LlamaCppOptIn", "http://192.168.1.90:8080/v1")
+        };
+        let config = isolated_test_config(
+            temp.path(),
+            vec![
+                local_llamacpp_profile("LlamaCppDefault", "http://192.168.1.91:8080/v1"),
+                opted_in,
+            ],
+        );
+        let service = GailService::new(config).await.expect("service");
+        let default = service.config().providers[0].clone();
+        let opted_in = service.config().providers[1].clone();
+
+        let solver = service.workload_capabilities(&default, WorkloadClass::Solver);
+        assert!(solver.native_tools && solver.json_schema && solver.thinking);
+        let trading = service.workload_capabilities(&default, WorkloadClass::Trading);
+        assert!(!trading.native_tools && !trading.json_schema && !trading.thinking);
+
+        // A provider's own list replaces the default one.
+        let trading = service.workload_capabilities(&opted_in, WorkloadClass::Trading);
+        assert!(trading.native_tools);
+        assert!(!trading.json_schema && !trading.thinking);
+        assert!(
+            !service
+                .workload_capabilities(&opted_in, WorkloadClass::Solver)
+                .native_tools
+        );
     }
 }
