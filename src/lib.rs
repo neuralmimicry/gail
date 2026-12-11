@@ -34,4 +34,5 @@ pub mod routing;
 pub mod specialists;
 pub mod trading;
 pub(crate) mod trading_dashboard;
+pub mod trainer_base_models;
 pub mod trainer_worker;

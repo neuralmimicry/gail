@@ -302,7 +302,7 @@ falls back from requested QLoRA SFT to unquantized LoRA SFT. Replace that
 artifact before treating the output as production Qwen 3.5 QLoRA training.
 
 Ollama's Safetensors adapter importer does not support the Qwen3.5 hybrid
-architecture. A production Qwen3.5 adapter must therefore be converted to a
+or Qwen4 MoE architectures. A production adapter for either must therefore be converted to a
 GGUF LoRA adapter with a pinned llama.cpp converter and configured through
 `trainer.ollama_adapter_conversion_command`, or be served by a compatible
 Transformers/vLLM node. Gail refuses the incompatible Safetensors request
@@ -315,7 +315,10 @@ requires a genuine PEFT adapter with paired `lora_A`/`lora_B` Safetensors
 tensors, converts it with llama.cpp's architecture-aware exporter, and
 verifies the GGUF header before `/api/create`. Set `GAIL_GGUF_BASE_MODEL_ID`
 when the adapter records an Ollama tag instead of a Hugging Face model ID (the
-Ansible deployment defaults this to `Qwen/Qwen3.5-4B`). The legacy Rust
+Ansible deployment defaults this to `Qwen/Qwen3.5-4B`); the wrapper refuses an
+ID from a different model family than the serving tag. Base-model families,
+the Qwen4 LoRA targets and why a Qwen4-35B-A3B LoRA is heavy are described in
+[docs/trainer-base-models.md](./docs/trainer-base-models.md). The legacy Rust
 TorchScript development fixture is not a Qwen adapter and is deliberately
 rejected; use the Python PEFT trainer or another genuine model-compatible
 exporter to produce the input adapter.
