@@ -1,6 +1,7 @@
 pub mod aarnn_bridge;
 pub mod adaptive_schema;
 pub mod aer;
+pub mod agentic;
 pub mod alexa;
 pub mod api_issues;
 pub mod app;
@@ -18,6 +19,7 @@ pub mod llm_ledger;
 pub mod metrics;
 pub mod mirror_worker;
 pub mod model_credentials;
+pub mod model_rotation;
 pub mod models;
 pub mod nmc_telemetry;
 pub mod numerical;

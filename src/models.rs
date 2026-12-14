@@ -46,6 +46,21 @@ pub enum MessageContent {
     Parts(Vec<ContentPart>),
 }
 
+impl Default for MessageContent {
+    fn default() -> Self {
+        Self::Text(String::new())
+    }
+}
+
+/// OpenAI allows `content: null` (or no content) on an assistant message that
+/// carries `tool_calls`. Read both as empty text.
+fn nullable_message_content<'de, D>(deserializer: D) -> Result<MessageContent, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<MessageContent>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 impl MessageContent {
     pub fn flattened_text(&self) -> String {
         match self {
@@ -75,15 +90,87 @@ impl MessageContent {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
+    #[serde(default, deserialize_with = "nullable_message_content")]
     pub content: MessageContent,
+    /// Assistant tool calls, kept verbatim (OpenAI chat-completions shape) so
+    /// a tool conversation round-trips to providers with native tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<Value>>,
+    /// On a `role: "tool"` message, the id of the call it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Optional participant or tool name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl ChatMessage {
     pub fn flattened_text(&self) -> String {
         self.content.flattened_text()
+    }
+
+    /// The message's non-empty `tool_calls`, if any.
+    pub fn tool_calls(&self) -> Option<&[Value]> {
+        self.tool_calls.as_deref().filter(|calls| !calls.is_empty())
+    }
+
+    /// Whether the message is part of a tool conversation: an assistant tool
+    /// call or a tool result.
+    pub fn is_tool_exchange(&self) -> bool {
+        self.tool_calls().is_some()
+            || self.tool_call_id.is_some()
+            || self.role.eq_ignore_ascii_case("tool")
+    }
+}
+
+/// OpenAI chat-completions features that Gail forwards natively to providers
+/// that support them, and emulates (or drops) for providers that do not.
+///
+/// Set by `/v1/chat/completions`; native API callers may pass the same
+/// object as `extensions`. Every field is optional and an empty value is
+/// never serialized, so requests without it are unchanged.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ChatExtensions {
+    /// OpenAI `tools` (function definitions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
+    /// A `json_schema` response format, forwarded as-is where supported so
+    /// the provider can constrain its output (llama.cpp: grammar).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<Value>,
+    /// Explicit thinking request. `Some(true)` only when the caller asked for
+    /// reasoning; `None` keeps each provider's default (local llama.cpp:
+    /// thinking off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_thinking: Option<bool>,
+    /// Caller-supplied llama.cpp `chat_template_kwargs`, merged into the
+    /// request for local llama.cpp endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_template_kwargs: Option<Value>,
+    /// Caller prompt-cache / session key. Consecutive requests with the same
+    /// key prefer the same endpoint, so its prompt cache is reused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
+}
+
+impl ChatExtensions {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// The non-empty `tools` array, if any.
+    pub fn tools(&self) -> Option<&Vec<Value>> {
+        self.tools
+            .as_ref()
+            .and_then(Value::as_array)
+            .filter(|tools| !tools.is_empty())
     }
 }
 
@@ -128,6 +215,10 @@ pub struct ProviderCompletionRequest {
     /// `project_solver`). Gail derives one from workflow/tags when omitted.
     #[serde(default)]
     pub request_profile: Option<String>,
+    /// Native tools, `json_schema` and thinking controls (see
+    /// [`ChatExtensions`]).
+    #[serde(default, skip_serializing_if = "ChatExtensions::is_empty")]
+    pub extensions: ChatExtensions,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -161,6 +252,10 @@ pub struct CompletionRequest {
     pub source: Option<String>,
     #[serde(default)]
     pub request_profile: Option<String>,
+    /// Native tools, `json_schema` and thinking controls (see
+    /// [`ChatExtensions`]).
+    #[serde(default, skip_serializing_if = "ChatExtensions::is_empty")]
+    pub extensions: ChatExtensions,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -195,6 +290,16 @@ pub struct OpenAIChatCompletionRequest {
     pub tool_choice: Option<Value>,
     pub parallel_tool_calls: Option<bool>,
     pub reasoning: Option<OpenAIReasoningConfig>,
+    /// OpenAI chat-completions reasoning effort. `low`, `medium` or `high`
+    /// also turns thinking on for local llama.cpp models.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// llama.cpp chat-template arguments, e.g. `{"enable_thinking": true}`.
+    #[serde(default)]
+    pub chat_template_kwargs: Option<Value>,
+    /// OpenAI prompt-cache key; Gail also uses it for session affinity.
+    #[serde(default)]
+    pub prompt_cache_key: Option<String>,
     pub workflow: Option<String>,
     pub role: Option<String>,
     pub provider: Option<String>,
@@ -289,6 +394,15 @@ pub struct CompletionResponse {
     pub usage: Option<TokenUsage>,
     pub trace: Option<CompletionTrace>,
     pub raw: Option<Value>,
+    /// Native tool calls returned by the provider, verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<Value>>,
+    /// Reasoning returned separately from `text` (never mixed into it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    /// The provider's `finish_reason`, when it reported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

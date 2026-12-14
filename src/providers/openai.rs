@@ -10,10 +10,10 @@ use serde_json::{Value, json};
 use tokio::time::sleep;
 
 use crate::{
-    adaptive_schema,
+    adaptive_schema, agentic,
     config::ProviderProfile,
     errors::{GailError, Result},
-    models::{MessageContent, ProviderCompletionRequest, TokenUsage},
+    models::{ChatMessage, MessageContent, ProviderCompletionRequest, TokenUsage},
 };
 
 use super::{
@@ -145,6 +145,31 @@ impl OpenAIProvider {
         let use_responses = self.supports_responses
             && !local_llamacpp_request
             && (env_bool("OPENAI_USE_RESPONSES", false) || effective_effort.is_some());
+        // Gail does not translate native tools, `json_schema` or tool history
+        // into Responses items. Requests that take the Responses path (some
+        // models are served only there) keep the text emulation they had
+        // before native passthrough existed.
+        let responses_request;
+        let request = if use_responses
+            && (request.extensions.tools().is_some()
+                || request.extensions.response_format.is_some()
+                || request.messages.iter().any(ChatMessage::is_tool_exchange))
+        {
+            let mut emulated = request.clone();
+            agentic::apply_provider_capabilities(
+                &agentic::ProviderCapabilities::default(),
+                &mut emulated,
+            );
+            responses_request = emulated;
+            &responses_request
+        } else {
+            request
+        };
+        // Native tools, `json_schema` and tool history use the chat
+        // completions shape.
+        let needs_chat_shape = request.extensions.tools().is_some()
+            || request.extensions.response_format.is_some()
+            || request.messages.iter().any(ChatMessage::is_tool_exchange);
         let temperature = request.temperature.unwrap_or(0.2);
         let base_timeout = request.timeout_seconds.unwrap_or(env_int(
             "OPENAI_TIMEOUT_SECONDS",
@@ -310,12 +335,26 @@ impl OpenAIProvider {
 
         let url = endpoint(&base_url, "chat/completions");
         let local_trading_request = is_local_trading_request(request, &base_url);
-        let local_json_request = local_llamacpp_request
-            && looks_like_json_request(&request.messages, request.system.as_deref());
-        for attempt in 0..2 {
+        // A provider that rejects native tools or `json_schema` gets the
+        // request once more in the text-emulated form.
+        let mut active = std::borrow::Cow::Borrowed(request);
+        let mut emulated = false;
+        let mut model_fallback_attempted = false;
+        for attempt in 0..3 {
+            let request = active.as_ref();
+            let extensions = &request.extensions;
+            let native_tools = !local_trading_request && extensions.tools().is_some();
+            let native_json_schema = !local_trading_request && extensions.response_format.is_some();
+            // Thinking stays off on local endpoints unless the caller asked
+            // for it explicitly (and never for trading).
+            let thinking = !local_trading_request && extensions.enable_thinking == Some(true);
+            let local_json_request = local_llamacpp_request
+                && !native_tools
+                && !native_json_schema
+                && looks_like_json_request(&request.messages, request.system.as_deref());
             let mut messages = Vec::new();
             if let Some(system) = request.system.as_ref() {
-                let content = if local_llamacpp_request {
+                let content = if local_llamacpp_request && !thinking {
                     format!("{system}\n/no_think")
                 } else {
                     system.clone()
@@ -323,35 +362,71 @@ impl OpenAIProvider {
                 messages.push(json!({"role": "system", "content": content}));
             }
             for message in &request.messages {
-                messages.push(json!({
-                    "role": message.role,
-                    "content": message_content_to_openai_chat(&message.content),
-                }));
+                messages.push(openai_chat_message(message));
             }
             let mut payload = json!({
                 "model": model,
                 "messages": messages,
                 "temperature": temperature,
             });
+            // Reasoning models reached on the chat path (because the request
+            // needs its shape) take the effort here; they reject temperature.
+            if needs_chat_shape
+                && let Some(effort) = effective_effort.as_deref()
+                && !local_llamacpp_request
+            {
+                payload["reasoning_effort"] = json!(effort);
+                if let Some(object) = payload.as_object_mut() {
+                    object.remove("temperature");
+                }
+            }
             if let Some(max_tokens) = request.max_tokens {
                 payload["max_tokens"] = json!(max_tokens);
             }
-            if local_trading_request || local_json_request {
+            if native_tools {
+                payload["tools"] = json!(extensions.tools());
+                if let Some(tool_choice) = extensions.tool_choice.as_ref() {
+                    payload["tool_choice"] = tool_choice.clone();
+                }
+                if let Some(parallel) = extensions.parallel_tool_calls {
+                    payload["parallel_tool_calls"] = json!(parallel);
+                }
+            }
+            if local_trading_request {
                 // llama.cpp accepts this OpenAI-compatible extension and
                 // avoids spending the output budget on a reasoning channel.
                 payload["chat_template_kwargs"] = json!({"enable_thinking": false});
                 payload["response_format"] = json!({"type": "json_object"});
-            } else if local_llamacpp_request {
-                // Qwen models served by llama.cpp otherwise spend a small
-                // max_tokens budget entirely in reasoning_content, leaving
-                // message.content empty. Treat every native endpoint as a
-                // non-thinking transport so normal Gail requests remain
-                // usable and do not trigger unnecessary fallback waves.
-                payload["chat_template_kwargs"] = json!({"enable_thinking": false});
+            } else {
+                if local_llamacpp_request {
+                    // Qwen models served by llama.cpp otherwise spend a small
+                    // max_tokens budget entirely in reasoning_content, leaving
+                    // message.content empty. Treat every native endpoint as a
+                    // non-thinking transport unless the caller explicitly
+                    // asked for reasoning, so normal Gail requests remain
+                    // usable and do not trigger unnecessary fallback waves.
+                    payload["chat_template_kwargs"] = agentic::llamacpp_chat_template_kwargs(
+                        extensions.chat_template_kwargs.as_ref(),
+                        thinking,
+                    );
+                }
+                if let Some(format) = extensions
+                    .response_format
+                    .as_ref()
+                    .filter(|_| native_json_schema)
+                {
+                    // Forward the schema as-is: llama.cpp turns it into a
+                    // grammar, OpenAI into structured outputs.
+                    payload["response_format"] = format.clone();
+                } else if local_json_request {
+                    payload["response_format"] = json!({"type": "json_object"});
+                }
             }
             if self.supports_prompt_cache
-                && let Some(cache_key) =
-                    prompt_cache_key(request.system.as_deref(), Some(&model), "chat")
+                && let Some(cache_key) = extensions
+                    .prompt_cache_key
+                    .clone()
+                    .or_else(|| prompt_cache_key(request.system.as_deref(), Some(&model), "chat"))
             {
                 payload["prompt_cache_key"] = json!(cache_key);
             }
@@ -401,11 +476,16 @@ impl OpenAIProvider {
                     // legacy text-completion endpoint but omit chat routes.
                     // Keep those native runners usable by translating the
                     // structured conversation into a bounded prompt.
+                    let mut legacy = request.clone();
+                    agentic::apply_provider_capabilities(
+                        &agentic::ProviderCapabilities::default(),
+                        &mut legacy,
+                    );
                     return self
                         .complete_legacy_text(
                             &base_url,
                             &headers,
-                            request,
+                            &legacy,
                             &model,
                             temperature as f64,
                             request.max_tokens,
@@ -414,10 +494,33 @@ impl OpenAIProvider {
                         )
                         .await;
                 }
-                if attempt == 0
+                if !emulated
+                    && (native_tools
+                        || native_json_schema
+                        || request.messages.iter().any(ChatMessage::is_tool_exchange))
+                    && agentic::native_feature_rejected(status, &message)
+                {
+                    tracing::warn!(
+                        provider = %self.provider_name,
+                        model = %model,
+                        status = status.as_u16(),
+                        error = %message,
+                        "provider rejected native tools/json_schema; retrying with text emulation"
+                    );
+                    let mut fallback = request.clone();
+                    agentic::apply_provider_capabilities(
+                        &agentic::ProviderCapabilities::default(),
+                        &mut fallback,
+                    );
+                    active = std::borrow::Cow::Owned(fallback);
+                    emulated = true;
+                    continue;
+                }
+                if !model_fallback_attempted
                     && is_model_not_found(status, &message)
                     && model != self.default_model
                 {
+                    model_fallback_attempted = true;
                     model = self.default_model.clone();
                     continue;
                 }
@@ -427,24 +530,20 @@ impl OpenAIProvider {
                     message,
                 ));
             }
-            let text = data
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|choices| choices.first())
-                .and_then(|choice| choice.get("message"))
-                .and_then(|message| message.get("content"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
             let usage = extract_openai_usage(&data);
-            return Ok(response_with_usage(
-                text,
+            let reply = parse_chat_completion_reply(&data, thinking);
+            let mut response = response_with_usage(
+                reply.text,
                 data,
                 latency_ms,
                 self.provider_name.as_str(),
                 &model,
                 usage,
-            ));
+            );
+            response.tool_calls = reply.tool_calls;
+            response.reasoning_content = reply.reasoning_content;
+            response.finish_reason = reply.finish_reason;
+            return Ok(response);
         }
         Err(GailError::upstream(
             self.provider_name.as_str(),
@@ -982,6 +1081,80 @@ fn message_content_to_openai_chat(content: &MessageContent) -> Value {
                 .collect::<Vec<_>>();
             json!(content)
         }
+    }
+}
+
+/// One chat-completions message. Messages without tool fields serialize
+/// exactly as before (`role` and `content`); tool calls, tool call ids and
+/// names are forwarded verbatim, with `content: null` on a tool-call-only
+/// assistant turn.
+fn openai_chat_message(message: &ChatMessage) -> Value {
+    let mut item = json!({
+        "role": message.role,
+        "content": message_content_to_openai_chat(&message.content),
+    });
+    if let Some(calls) = message.tool_calls() {
+        item["tool_calls"] = json!(calls);
+        if message.flattened_text().trim().is_empty() {
+            item["content"] = Value::Null;
+        }
+    }
+    if let Some(tool_call_id) = message.tool_call_id.as_ref() {
+        item["tool_call_id"] = json!(tool_call_id);
+    }
+    if let Some(name) = message.name.as_ref() {
+        item["name"] = json!(name);
+    }
+    item
+}
+
+/// The parts of a chat-completions reply Gail returns.
+#[derive(Debug, Default, PartialEq)]
+struct ChatCompletionReply {
+    text: String,
+    tool_calls: Option<Vec<Value>>,
+    reasoning_content: Option<String>,
+    finish_reason: Option<String>,
+}
+
+fn parse_chat_completion_reply(data: &Value, thinking_requested: bool) -> ChatCompletionReply {
+    let choice = data
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first());
+    let message = choice.and_then(|choice| choice.get("message"));
+    let content = message
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    // Without a thinking request the content is returned as sent; outside
+    // trading, orchestration moves a leading think block afterwards.
+    let (text, inline_reasoning) = if thinking_requested {
+        agentic::split_reasoning(content, true)
+    } else {
+        (content.to_string(), None)
+    };
+    let reasoning_content = message
+        .and_then(|message| message.get("reasoning_content"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reasoning| !reasoning.is_empty())
+        .map(ToOwned::to_owned)
+        .or(inline_reasoning);
+    let tool_calls = message
+        .and_then(|message| message.get("tool_calls"))
+        .and_then(Value::as_array)
+        .filter(|calls| !calls.is_empty())
+        .cloned();
+    let finish_reason = choice
+        .and_then(|choice| choice.get("finish_reason"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    ChatCompletionReply {
+        text,
+        tool_calls,
+        reasoning_content,
+        finish_reason,
     }
 }
 

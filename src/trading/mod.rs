@@ -1804,7 +1804,7 @@ async fn run_single_evaluation(
                     .await
             {
                 state
-                    .log(
+                    .log_skip(
                         "info",
                         "regime_overlay",
                         format!("Trade skipped: {reason}"),
@@ -4501,9 +4501,8 @@ async fn execute_if_warranted(
     if let Some(reason) =
         regime_overlay::execution_block_reason(config, state, decision, side).await
     {
-        info!("trading: {reason}");
         state
-            .log(
+            .log_skip(
                 "warn",
                 "regime_overlay",
                 format!("Trade skipped: {reason}"),
@@ -4521,9 +4520,8 @@ async fn execute_if_warranted(
     // The BGB fee float is a cost of trading, not a position: no decision
     // path may buy or sell it (its own top-ups do not come through here).
     if let Some(reason) = bgb_float::execution_block_reason(config, &decision.symbol) {
-        info!("trading: {reason}");
         state
-            .log(
+            .log_skip(
                 "warn",
                 "bgb_fee_float",
                 format!("Trade skipped: {reason}"),
@@ -4533,36 +4531,46 @@ async fn execute_if_warranted(
         return ExecutionOutcome::NotExecuted;
     }
 
+    let target = json!({ "exchange": decision.exchange, "symbol": decision.symbol, "side": side });
     if !decision.override_applied {
         let now = now_ts();
         let advisory_age = (now - decision.created_at).max(0.0);
         if advisory_age > config.advisory_ttl_seconds {
             state
-                .log_warn(
+                .log_skip(
+                    "warn",
                     "execute",
                     format!(
                         "Trade skipped: advisory expired ({advisory_age:.1}s > {:.1}s)",
                         config.advisory_ttl_seconds
                     ),
+                    target,
                 )
                 .await;
             return ExecutionOutcome::NotExecuted;
         }
         let Some(market_fetched_at) = decision.market_fetched_at else {
             state
-                .log_warn("execute", "Trade skipped: decision has no market timestamp")
+                .log_skip(
+                    "warn",
+                    "execute",
+                    "Trade skipped: decision has no market timestamp",
+                    target,
+                )
                 .await;
             return ExecutionOutcome::NotExecuted;
         };
         let market_age = (now - market_fetched_at).max(0.0);
         if market_age > config.market_snapshot_ttl_seconds {
             state
-                .log_warn(
+                .log_skip(
+                    "warn",
                     "execute",
                     format!(
                         "Trade skipped: source market snapshot expired ({market_age:.1}s > {:.1}s)",
                         config.market_snapshot_ttl_seconds
                     ),
+                    target,
                 )
                 .await;
             return ExecutionOutcome::NotExecuted;
@@ -4571,13 +4579,15 @@ async fn execute_if_warranted(
         // estimate; the net-edge gate applies to per-trade signals only.
         if overlay_intent.is_none() && !decision.economics.is_worthwhile() {
             state
-                .log_warn(
+                .log_skip(
+                    "warn",
                     "execute",
                     format!(
                         "Trade skipped: expected net edge {:.1}bps below {:.1}bps",
                         decision.economics.expected_net_edge_bps,
                         decision.economics.required_net_edge_bps
                     ),
+                    target,
                 )
                 .await;
             return ExecutionOutcome::NotExecuted;
@@ -4897,9 +4907,11 @@ async fn execute_if_warranted(
             Ok(snapshot) => snapshot,
             Err(error) => {
                 state
-                    .log_warn(
+                    .log_skip(
+                        "warn",
                         "execute",
                         format!("Trade skipped: immediate repricing failed: {error}"),
+                        target,
                     )
                     .await;
                 return ExecutionOutcome::NotExecuted;
@@ -4908,16 +4920,23 @@ async fn execute_if_warranted(
         let fresh_age = (now_ts() - fresh_snapshot.fetched_at).max(0.0);
         if fresh_age > config.market_snapshot_ttl_seconds {
             state
-                .log_warn(
+                .log_skip(
+                    "warn",
                     "execute",
                     format!("Trade skipped: repricing snapshot is {fresh_age:.1}s old"),
+                    target,
                 )
                 .await;
             return ExecutionOutcome::NotExecuted;
         }
         let Some(reference_price) = decision.reference_price else {
             state
-                .log_warn("execute", "Trade skipped: decision has no reference price")
+                .log_skip(
+                    "warn",
+                    "execute",
+                    "Trade skipped: decision has no reference price",
+                    target,
+                )
                 .await;
             return ExecutionOutcome::NotExecuted;
         };
@@ -4946,7 +4965,7 @@ async fn execute_if_warranted(
             && repriced_net_edge_bps + f64::EPSILON < decision.economics.required_net_edge_bps;
         if adverse_drift_bps > config.max_reprice_drift_bps || edge_below_requirement {
             state
-                .log(
+                .log_skip(
                     "warn",
                     "execute",
                     "Trade skipped after immediate price-drift/economics check",
@@ -4977,7 +4996,12 @@ async fn execute_if_warranted(
 
     let Some(intent_key) = execution_intent_key(side, &execution_exchange, &decision.symbol) else {
         state
-            .log_warn("execute", "Unable to derive order intent — trade skipped")
+            .log_skip(
+                "warn",
+                "execute",
+                "Unable to derive order intent — trade skipped",
+                target,
+            )
             .await;
         return ExecutionOutcome::NotExecuted;
     };
@@ -5026,9 +5050,11 @@ async fn execute_if_warranted(
     if !effective_live_execution {
         if decision.override_applied {
             state
-                .log_warn(
+                .log_skip(
+                    "warn",
                     "paper",
                     "Operator overrides are not counted as paper qualification evidence",
+                    target,
                 )
                 .await;
             return ExecutionOutcome::NotExecuted;
@@ -5153,11 +5179,13 @@ async fn execute_if_warranted(
     if config.paper_qualification_required {
         if !paper_qualified {
             state
-                .log(
+                .log_skip(
                     "error",
                     "execute",
                     "Live order blocked: current build has not passed paper qualification",
                     json!({
+                        "exchange": execution_exchange,
+                        "symbol": decision.symbol,
                         "build_revision": build_revision,
                         "required_evaluations": config.paper_qualification_min_evaluations,
                         "required_validated_intents": config.paper_qualification_min_validated_intents,
@@ -5169,11 +5197,13 @@ async fn execute_if_warranted(
     }
     if config.backtesting_enabled && !profitability_gate_passed {
         state
-            .log(
+            .log_skip(
                 "warn",
                 "execute",
                 "Live order blocked: latest backtest has not met profitability gate",
                 json!({
+                    "exchange": execution_exchange,
+                    "symbol": decision.symbol,
                     "required_profitability_pct": config.backtest_profitability_threshold,
                 }),
             )
@@ -5218,9 +5248,11 @@ async fn execute_if_warranted(
     {
         release_execution_intent(state, &intent_key).await;
         state
-            .log_error(
+            .log_skip(
+                "error",
                 "execute",
                 format!("Trade skipped: unable to persist execution intent lease: {err}"),
+                target,
             )
             .await;
         return ExecutionOutcome::NotExecuted;

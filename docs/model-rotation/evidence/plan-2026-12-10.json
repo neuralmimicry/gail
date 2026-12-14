@@ -1,0 +1,938 @@
+{
+  "catalog": {
+    "families": [
+      {
+        "family": "qwen",
+        "models": [
+          {
+            "active_params_b": 3.0,
+            "alias": "qwen4:35b-a3b",
+            "architecture": "qwen4_moe",
+            "created_at": "2026-12-03T02:45:46.000Z",
+            "family": "qwen",
+            "generation": {
+              "major": 4,
+              "minor": 0
+            },
+            "gguf": {
+              "llama_cpp_pull": 33626,
+              "quants": [
+                {
+                  "files": [
+                    {
+                      "name": "Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf",
+                      "sha256": "6461af7b5ba3b888925e85cfbd15834705e30e69234c528963170b1ee051efd1",
+                      "size": 10948256
+                    },
+                    {
+                      "name": "Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf",
+                      "sha256": "71b83f6501e5356adffa7ae5c4dbb485018e2c47b9c1784b44d903cc31af174f",
+                      "size": 23459811904
+                    },
+                    {
+                      "name": "Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf",
+                      "sha256": "92caba995e51efe9f9ccca4752f14d4cf753d893e7ed57d5d171483f66a86f8f",
+                      "size": 4393913760
+                    }
+                  ],
+                  "quant": "Q2_K",
+                  "total_bytes": 27864673920
+                },
+                {
+                  "files": [
+                    {
+                      "name": "Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf",
+                      "sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+                      "size": 10948032
+                    },
+                    {
+                      "name": "Qwen4-35B-A3B-Q4_K-00002-of-00003.gguf",
+                      "sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634",
+                      "size": 27989660224
+                    },
+                    {
+                      "name": "Qwen4-35B-A3B-Q4_K-00003-of-00003.gguf",
+                      "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7",
+                      "size": 4897230240
+                    }
+                  ],
+                  "quant": "Q4_K",
+                  "total_bytes": 32897838496
+                },
+                {
+                  "files": [
+                    {
+                      "name": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+                      "sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+                      "size": 10948032
+                    },
+                    {
+                      "name": "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+                      "sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634",
+                      "size": 27989660224
+                    },
+                    {
+                      "name": "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+                      "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7",
+                      "size": 4897230240
+                    }
+                  ],
+                  "quant": "Q4_K_M",
+                  "total_bytes": 32897838496
+                },
+                {
+                  "files": [
+                    {
+                      "name": "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+                      "sha256": "b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97",
+                      "size": 10948032
+                    },
+                    {
+                      "name": "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf",
+                      "sha256": "3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7",
+                      "size": 42619392576
+                    },
+                    {
+                      "name": "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf",
+                      "sha256": "1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d",
+                      "size": 6373625248
+                    }
+                  ],
+                  "quant": "Q8_0",
+                  "total_bytes": 49003965856
+                }
+              ],
+              "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+              "revision": "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11",
+              "sidecars": [
+                {
+                  "name": "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+                  "sha256": "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491",
+                  "size": 614194208
+                },
+                {
+                  "name": "mtp-Qwen4-35B-A3B-BF16.gguf",
+                  "sha256": "1897fef74c257e268b30741b90b53437ffeaaab75fc1b25edfb3aebbf67520b9",
+                  "size": 3763560128
+                },
+                {
+                  "name": "mtp-Qwen4-35B-A3B-Q4_0.gguf",
+                  "sha256": "a0ffbc982c16e9a51d47a1cd71259ee1aef68bcf37f1435b1d6df23949e2ae57",
+                  "size": 1087188640
+                },
+                {
+                  "name": "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+                  "sha256": "26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2",
+                  "size": 2006806176
+                }
+              ]
+            },
+            "id": "Qwen/Qwen4-35B-A3B",
+            "num_layers": 40,
+            "params_b": 35.0,
+            "pipeline_tag": "image-text-to-text"
+          },
+          {
+            "active_params_b": 95.0,
+            "alias": "qwen3.8:2.4t-a95b",
+            "architecture": "qwen3_5_moe_text",
+            "created_at": "2026-08-08T01:50:52.000Z",
+            "family": "qwen",
+            "generation": {
+              "major": 3,
+              "minor": 8
+            },
+            "gguf": null,
+            "id": "Qwen/Qwen3.8-2.4T-A95B",
+            "num_layers": null,
+            "params_b": 2400.0,
+            "pipeline_tag": "text-generation"
+          },
+          {
+            "active_params_b": null,
+            "alias": "qwen3.8:27b",
+            "architecture": "qwen3_5",
+            "created_at": "2026-08-05T08:22:59.000Z",
+            "family": "qwen",
+            "generation": {
+              "major": 3,
+              "minor": 8
+            },
+            "gguf": null,
+            "id": "Qwen/Qwen3.8-27B",
+            "num_layers": null,
+            "params_b": 27.0,
+            "pipeline_tag": "image-text-to-text"
+          },
+          {
+            "active_params_b": null,
+            "alias": "qwen3.8:flash-next",
+            "architecture": "qwen4_exp",
+            "created_at": "2026-08-24T08:24:59.000Z",
+            "family": "qwen",
+            "generation": {
+              "major": 3,
+              "minor": 8
+            },
+            "gguf": null,
+            "id": "Qwen/Qwen3.8-Flash-Next",
+            "num_layers": null,
+            "params_b": null,
+            "pipeline_tag": "image-text-to-text"
+          },
+          {
+            "active_params_b": 3.0,
+            "alias": "qwen3.6:35b-a3b",
+            "architecture": "qwen3_5_moe",
+            "created_at": "2026-04-15T05:59:19.000Z",
+            "family": "qwen",
+            "generation": {
+              "major": 3,
+              "minor": 6
+            },
+            "gguf": null,
+            "id": "Qwen/Qwen3.6-35B-A3B",
+            "num_layers": null,
+            "params_b": 35.0,
+            "pipeline_tag": "image-text-to-text"
+          },
+          {
+            "active_params_b": null,
+            "alias": "qwen3.6:27b",
+            "architecture": "qwen3_5",
+            "created_at": "2026-04-21T07:50:43.000Z",
+            "family": "qwen",
+            "generation": {
+              "major": 3,
+              "minor": 6
+            },
+            "gguf": null,
+            "id": "Qwen/Qwen3.6-27B",
+            "num_layers": null,
+            "params_b": 27.0,
+            "pipeline_tag": "image-text-to-text"
+          },
+          {
+            "active_params_b": 17.0,
+            "alias": "qwen3.5:397b-a17b",
+            "architecture": "qwen3_5_moe",
+            "created_at": "2026-02-16T04:55:12.000Z",
+            "family": "qwen",
+            "generation": {
+              "major": 3,
+              "minor": 5
+            },
+            "gguf": null,
+            "id": "Qwen/Qwen3.5-397B-A17B",
+            "num_layers": null,
+            "params_b": 397.0,
+            "pipeline_tag": "image-text-to-text"
+          },
+          {
+            "active_params_b": 10.0,
+            "alias": "qwen3.5:122b-a10b",
+            "architecture": "qwen3_5_moe",
+            "created_at": "2026-02-24T09:43:37.000Z",
+            "family": "qwen",
+            "generation": {
+              "major": 3,
+              "minor": 5
+            },
+            "gguf": null,
+            "id": "Qwen/Qwen3.5-122B-A10B",
+            "num_layers": null,
+            "params_b": 122.0,
+            "pipeline_tag": "image-text-to-text"
+          },
+          {
+            "active_params_b": 3.0,
+            "alias": "qwen3.5:35b-a3b",
+            "architecture": "qwen3_5_moe",
+            "created_at": "2026-02-24T09:39:25.000Z",
+            "family": "qwen",
+            "generation": {
+              "major": 3,
+              "minor": 5
+            },
+            "gguf": null,
+            "id": "Qwen/Qwen3.5-35B-A3B",
+            "num_layers": null,
+            "params_b": 35.0,
+            "pipeline_tag": "image-text-to-text"
+          },
+          {
+            "active_params_b": null,
+            "alias": "qwen3.5:27b",
+            "architecture": "qwen3_5",
+            "created_at": "2026-02-24T09:41:56.000Z",
+            "family": "qwen",
+            "generation": {
+              "major": 3,
+              "minor": 5
+            },
+            "gguf": null,
+            "id": "Qwen/Qwen3.5-27B",
+            "num_layers": null,
+            "params_b": 27.0,
+            "pipeline_tag": "image-text-to-text"
+          },
+          {
+            "active_params_b": null,
+            "alias": "qwen3.5:9b",
+            "architecture": "qwen3_5",
+            "created_at": "2026-02-27T12:58:26.000Z",
+            "family": "qwen",
+            "generation": {
+              "major": 3,
+              "minor": 5
+            },
+            "gguf": null,
+            "id": "Qwen/Qwen3.5-9B",
+            "num_layers": null,
+            "params_b": 9.0,
+            "pipeline_tag": "image-text-to-text"
+          },
+          {
+            "active_params_b": null,
+            "alias": "qwen3.5:4b",
+            "architecture": "qwen3_5",
+            "created_at": "2026-02-27T14:45:03.000Z",
+            "family": "qwen",
+            "generation": {
+              "major": 3,
+              "minor": 5
+            },
+            "gguf": null,
+            "id": "Qwen/Qwen3.5-4B",
+            "num_layers": null,
+            "params_b": 4.0,
+            "pipeline_tag": "image-text-to-text"
+          },
+          {
+            "active_params_b": null,
+            "alias": "qwen3.5:2b",
+            "architecture": "qwen3_5",
+            "created_at": "2026-02-28T23:56:16.000Z",
+            "family": "qwen",
+            "generation": {
+              "major": 3,
+              "minor": 5
+            },
+            "gguf": null,
+            "id": "Qwen/Qwen3.5-2B",
+            "num_layers": null,
+            "params_b": 2.0,
+            "pipeline_tag": "image-text-to-text"
+          },
+          {
+            "active_params_b": null,
+            "alias": "qwen3.5:0.8b",
+            "architecture": "qwen3_5",
+            "created_at": "2026-02-28T23:57:01.000Z",
+            "family": "qwen",
+            "generation": {
+              "major": 3,
+              "minor": 5
+            },
+            "gguf": null,
+            "id": "Qwen/Qwen3.5-0.8B",
+            "num_layers": null,
+            "params_b": 0.8,
+            "pipeline_tag": "image-text-to-text"
+          }
+        ],
+        "skipped": [
+          {
+            "id": "Qwen/Qwen4-35B-A3B-FP8",
+            "reason": "quantised derivative"
+          },
+          {
+            "id": "Qwen/Qwen-Image-2.1-Turbo",
+            "reason": "pipeline `text-to-image` is not a chat LLM"
+          },
+          {
+            "id": "Qwen/Qwen-Image-2.1-PE-I2I",
+            "reason": "no pipeline tag"
+          },
+          {
+            "id": "Qwen/Qwen-Image-2.1-PE-T2I",
+            "reason": "pipeline `text-to-image` is not a chat LLM"
+          },
+          {
+            "id": "Qwen/Qwen-Image-2.1",
+            "reason": "pipeline `text-to-image` is not a chat LLM"
+          },
+          {
+            "id": "Qwen/Qwen-Drive-1.0-4B",
+            "reason": "excluded by `\\b(asr|tts|aligner|sae-|image|drive|embedding|reranker|guard|math|coder|omni|audio|vl)\\b`"
+          },
+          {
+            "id": "Qwen/Qwen3.8-Flash-Next-FP8",
+            "reason": "quantised derivative"
+          },
+          {
+            "id": "Qwen/Qwen3.8-27B-FP8",
+            "reason": "quantised derivative"
+          },
+          {
+            "id": "Qwen/Qwen3.8-2.4T-A95B-FP8",
+            "reason": "quantised derivative"
+          },
+          {
+            "id": "Qwen/Qwen3-ForcedAligner-0.6B-hf",
+            "reason": "pipeline `token-classification` is not a chat LLM"
+          },
+          {
+            "id": "Qwen/Qwen3-ASR-0.6B-hf",
+            "reason": "pipeline `automatic-speech-recognition` is not a chat LLM"
+          },
+          {
+            "id": "Qwen/Qwen3-ASR-1.7B-hf",
+            "reason": "pipeline `automatic-speech-recognition` is not a chat LLM"
+          },
+          {
+            "id": "Qwen/Qwen-AgentWorld-35B-A3B",
+            "reason": "no generation in name"
+          },
+          {
+            "id": "Qwen/Qwen-Image-Bench",
+            "reason": "excluded by `\\b(asr|tts|aligner|sae-|image|drive|embedding|reranker|guard|math|coder|omni|audio|vl)\\b`"
+          },
+          {
+            "id": "Qwen/SAE-Res-Qwen3.5-35B-A3B-Base-W128K-L0_100",
+            "reason": "no pipeline tag"
+          },
+          {
+            "id": "Qwen/SAE-Res-Qwen3.5-35B-A3B-Base-W32K-L0_50",
+            "reason": "no pipeline tag"
+          },
+          {
+            "id": "Qwen/SAE-Res-Qwen3-30B-A3B-Base-W128K-L0_100",
+            "reason": "no pipeline tag"
+          },
+          {
+            "id": "Qwen/SAE-Res-Qwen3-30B-A3B-Base-W32K-L0_50",
+            "reason": "no pipeline tag"
+          },
+          {
+            "id": "Qwen/SAE-Res-Qwen3.5-27B-W80K-L0_100",
+            "reason": "no pipeline tag"
+          },
+          {
+            "id": "Qwen/SAE-Res-Qwen3.5-27B-W80K-L0_50",
+            "reason": "no pipeline tag"
+          },
+          {
+            "id": "Qwen/SAE-Res-Qwen3.5-9B-Base-W64K-L0_100",
+            "reason": "no pipeline tag"
+          },
+          {
+            "id": "Qwen/SAE-Res-Qwen3.5-9B-Base-W64K-L0_50",
+            "reason": "no pipeline tag"
+          },
+          {
+            "id": "Qwen/SAE-Res-Qwen3.5-2B-Base-W32K-L0_100",
+            "reason": "no pipeline tag"
+          },
+          {
+            "id": "Qwen/SAE-Res-Qwen3.5-2B-Base-W32K-L0_50",
+            "reason": "no pipeline tag"
+          },
+          {
+            "id": "Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_100",
+            "reason": "no pipeline tag"
+          },
+          {
+            "id": "Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50",
+            "reason": "no pipeline tag"
+          },
+          {
+            "id": "Qwen/SAE-Res-Qwen3-1.7B-Base-W32K-L0_100",
+            "reason": "no pipeline tag"
+          },
+          {
+            "id": "Qwen/SAE-Res-Qwen3-1.7B-Base-W32K-L0_50",
+            "reason": "no pipeline tag"
+          },
+          {
+            "id": "Qwen/Qwen3.6-27B-FP8",
+            "reason": "quantised derivative"
+          },
+          {
+            "id": "Qwen/Qwen3.6-35B-A3B-FP8",
+            "reason": "quantised derivative"
+          },
+          {
+            "id": "Qwen/Qwen3.5-35B-A3B-GPTQ-Int4",
+            "reason": "quantised derivative"
+          },
+          {
+            "id": "Qwen/Qwen3.5-27B-GPTQ-Int4",
+            "reason": "excluded by `-(fp8|awq|gptq|int4|int8|gguf|mlx|onnx|bnb)\\b`"
+          },
+          {
+            "id": "Qwen/Qwen3.5-397B-A17B-GPTQ-Int4",
+            "reason": "quantised derivative"
+          },
+          {
+            "id": "Qwen/Qwen3.5-122B-A10B-GPTQ-Int4",
+            "reason": "excluded by `-(fp8|awq|gptq|int4|int8|gguf|mlx|onnx|bnb)\\b`"
+          },
+          {
+            "id": "Qwen/Qwen3.5-0.8B-Base",
+            "reason": "excluded by `-base$`"
+          },
+          {
+            "id": "Qwen/Qwen3.5-2B-Base",
+            "reason": "excluded by `-base$`"
+          },
+          {
+            "id": "Qwen/Qwen3.5-4B-Base",
+            "reason": "excluded by `-base$`"
+          },
+          {
+            "id": "Qwen/Qwen3.5-9B-Base",
+            "reason": "excluded by `-base$`"
+          },
+          {
+            "id": "Qwen/Qwen3.5-35B-A3B-FP8",
+            "reason": "quantised derivative"
+          },
+          {
+            "id": "Qwen/Qwen3.5-27B-FP8",
+            "reason": "quantised derivative"
+          },
+          {
+            "id": "Qwen/Qwen3.5-122B-A10B-FP8",
+            "reason": "quantised derivative"
+          },
+          {
+            "id": "Qwen/Qwen3.5-35B-A3B-Base",
+            "reason": "excluded by `-base$`"
+          },
+          {
+            "id": "Qwen/Qwen3.5-397B-A17B-FP8",
+            "reason": "quantised derivative"
+          },
+          {
+            "id": "Qwen/WebWorld-32B",
+            "reason": "no generation in name"
+          },
+          {
+            "id": "Qwen/WebWorld-14B",
+            "reason": "no generation in name"
+          },
+          {
+            "id": "Qwen/WebWorld-8B",
+            "reason": "no generation in name"
+          }
+        ]
+      }
+    ],
+    "fetched_at": "2026-12-10T12:10:24Z",
+    "source": "https://huggingface.co"
+  },
+  "plan": {
+    "catalog_fetched_at": "2026-12-10T12:10:24Z",
+    "generated_at": "2026-12-10T12:10:24Z",
+    "hosts": [
+      {
+        "action": "rotate",
+        "allow_unique_tier_swap": false,
+        "budget": {
+          "disk_free_gib": 84.0,
+          "ram_gib": 33.0,
+          "vram_gib": 0.0
+        },
+        "considered": [
+          "Qwen/Qwen4-35B-A3B: Q8_0 needs 47.6 GiB RAM (Conservative), budget 33.0 GiB"
+        ],
+        "current_generation": {
+          "major": 3,
+          "minor": 5
+        },
+        "current_model": "qwen3.5:9b",
+        "desired": {
+          "alias": "qwen4:35b-a3b",
+          "architecture": "qwen4_moe",
+          "estimate": {
+            "basis": "conservative",
+            "kv_cache_gib": 2.0,
+            "ram_gib": 32.6,
+            "vram_gib": 0.0,
+            "weights_gib": 30.6
+          },
+          "extra_args": [],
+          "files": [
+            {
+              "name": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+              "sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+              "size": 10948032
+            },
+            {
+              "name": "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+              "sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634",
+              "size": 27989660224
+            },
+            {
+              "name": "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+              "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7",
+              "size": 4897230240
+            }
+          ],
+          "generation": {
+            "major": 4,
+            "minor": 0
+          },
+          "llama_cpp_pull": 33626,
+          "model_id": "Qwen/Qwen4-35B-A3B",
+          "quant": "Q4_K_M",
+          "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+          "revision": "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11",
+          "total_bytes": 32897838496
+        },
+        "family": "qwen",
+        "host": "qc00",
+        "profile": null,
+        "reason": "Qwen/Qwen4-35B-A3B Q4_K_M fits (32.6 GiB RAM, 0.0 GiB VRAM, Conservative estimate); newer than qwen3.5:9b",
+        "tier": "cpu-overflow",
+        "unique_tier": false
+      },
+      {
+        "action": "rotate",
+        "allow_unique_tier_swap": false,
+        "budget": {
+          "disk_free_gib": 2100.0,
+          "ram_gib": 62.400000000000006,
+          "vram_gib": 0.0
+        },
+        "considered": [],
+        "current_generation": {
+          "major": 3,
+          "minor": 5
+        },
+        "current_model": "qwen3.5:4b",
+        "desired": {
+          "alias": "qwen4:35b-a3b",
+          "architecture": "qwen4_moe",
+          "estimate": {
+            "basis": "conservative",
+            "kv_cache_gib": 2.0,
+            "ram_gib": 47.6,
+            "vram_gib": 0.0,
+            "weights_gib": 45.6
+          },
+          "extra_args": [],
+          "files": [
+            {
+              "name": "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+              "sha256": "b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97",
+              "size": 10948032
+            },
+            {
+              "name": "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf",
+              "sha256": "3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7",
+              "size": 42619392576
+            },
+            {
+              "name": "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf",
+              "sha256": "1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d",
+              "size": 6373625248
+            }
+          ],
+          "generation": {
+            "major": 4,
+            "minor": 0
+          },
+          "llama_cpp_pull": 33626,
+          "model_id": "Qwen/Qwen4-35B-A3B",
+          "quant": "Q8_0",
+          "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+          "revision": "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11",
+          "total_bytes": 49003965856
+        },
+        "family": "qwen",
+        "host": "qc01",
+        "profile": null,
+        "reason": "Qwen/Qwen4-35B-A3B Q8_0 fits (47.6 GiB RAM, 0.0 GiB VRAM, Conservative estimate); newer than qwen3.5:4b",
+        "tier": "control-plane",
+        "unique_tier": false
+      },
+      {
+        "action": "keep",
+        "allow_unique_tier_swap": false,
+        "budget": {
+          "disk_free_gib": 35.0,
+          "ram_gib": 19.0,
+          "vram_gib": 0.0
+        },
+        "considered": [
+          "Qwen/Qwen4-35B-A3B: Q8_0 needs 55.6 GiB disk incl. margin, 35.0 GiB free",
+          "Qwen/Qwen4-35B-A3B: Q4_K_M needs 40.6 GiB disk incl. margin, 35.0 GiB free",
+          "Qwen/Qwen4-35B-A3B: Q4_K needs 40.6 GiB disk incl. margin, 35.0 GiB free",
+          "Qwen/Qwen4-35B-A3B: Q2_K needs 36.0 GiB disk incl. margin, 35.0 GiB free"
+        ],
+        "current_generation": {
+          "major": 3,
+          "minor": 5
+        },
+        "current_model": "qwen3.5:9b",
+        "desired": null,
+        "family": "qwen",
+        "host": "qc02",
+        "profile": null,
+        "reason": "no release of generation 4 fits this host; keeping qwen3.5:9b",
+        "tier": "cpu-overflow",
+        "unique_tier": false
+      },
+      {
+        "action": "keep",
+        "allow_unique_tier_swap": false,
+        "budget": {
+          "disk_free_gib": 38.0,
+          "ram_gib": 17.0,
+          "vram_gib": 0.0
+        },
+        "considered": [
+          "Qwen/Qwen4-35B-A3B: Q8_0 needs 55.6 GiB disk incl. margin, 38.0 GiB free",
+          "Qwen/Qwen4-35B-A3B: Q4_K_M needs 40.6 GiB disk incl. margin, 38.0 GiB free",
+          "Qwen/Qwen4-35B-A3B: Q4_K needs 40.6 GiB disk incl. margin, 38.0 GiB free",
+          "Qwen/Qwen4-35B-A3B: Q2_K needs 28.0 GiB RAM (Conservative), budget 17.0 GiB"
+        ],
+        "current_generation": {
+          "major": 3,
+          "minor": 5
+        },
+        "current_model": "qwen3.5:9b",
+        "desired": null,
+        "family": "qwen",
+        "host": "qc03",
+        "profile": null,
+        "reason": "no release of generation 4 fits this host; keeping qwen3.5:9b",
+        "tier": "cpu-overflow",
+        "unique_tier": false
+      },
+      {
+        "action": "keep",
+        "allow_unique_tier_swap": false,
+        "budget": {
+          "disk_free_gib": 30.0,
+          "ram_gib": 14.0,
+          "vram_gib": 0.0
+        },
+        "considered": [
+          "Qwen/Qwen4-35B-A3B: Q8_0 needs 55.6 GiB disk incl. margin, 30.0 GiB free",
+          "Qwen/Qwen4-35B-A3B: Q4_K_M needs 40.6 GiB disk incl. margin, 30.0 GiB free",
+          "Qwen/Qwen4-35B-A3B: Q4_K needs 40.6 GiB disk incl. margin, 30.0 GiB free",
+          "Qwen/Qwen4-35B-A3B: Q2_K needs 36.0 GiB disk incl. margin, 30.0 GiB free"
+        ],
+        "current_generation": {
+          "major": 3,
+          "minor": 5
+        },
+        "current_model": "qwen3.5:9b",
+        "desired": null,
+        "family": "qwen",
+        "host": "qc04",
+        "profile": null,
+        "reason": "no release of generation 4 fits this host; keeping qwen3.5:9b",
+        "tier": "cpu-overflow",
+        "unique_tier": false
+      },
+      {
+        "action": "keep",
+        "allow_unique_tier_swap": false,
+        "budget": {
+          "disk_free_gib": 166.0,
+          "ram_gib": 18.0,
+          "vram_gib": 0.0
+        },
+        "considered": [
+          "Qwen/Qwen4-35B-A3B: Q8_0 needs 47.6 GiB RAM (Conservative), budget 18.0 GiB",
+          "Qwen/Qwen4-35B-A3B: Q4_K_M needs 32.6 GiB RAM (Conservative), budget 18.0 GiB",
+          "Qwen/Qwen4-35B-A3B: Q4_K needs 32.6 GiB RAM (Conservative), budget 18.0 GiB",
+          "Qwen/Qwen4-35B-A3B: Q2_K needs 28.0 GiB RAM (Conservative), budget 18.0 GiB"
+        ],
+        "current_generation": {
+          "major": 3,
+          "minor": 5
+        },
+        "current_model": "qwen3.5:9b",
+        "desired": null,
+        "family": "qwen",
+        "host": "qc05",
+        "profile": null,
+        "reason": "no release of generation 4 fits this host; keeping qwen3.5:9b",
+        "tier": "cpu-overflow",
+        "unique_tier": false
+      },
+      {
+        "action": "rotate",
+        "allow_unique_tier_swap": false,
+        "budget": {
+          "disk_free_gib": 559.0,
+          "ram_gib": 52.5,
+          "vram_gib": 8.8
+        },
+        "considered": [],
+        "current_generation": {
+          "major": 3,
+          "minor": 5
+        },
+        "current_model": "qwen3.5:9b",
+        "desired": {
+          "alias": "qwen4:35b-a3b",
+          "architecture": "qwen4_moe",
+          "estimate": {
+            "basis": "conservative",
+            "kv_cache_gib": 2.0,
+            "ram_gib": 39.3,
+            "vram_gib": 8.3,
+            "weights_gib": 45.6
+          },
+          "extra_args": [
+            "-ngl",
+            "999",
+            "--n-cpu-moe",
+            "35"
+          ],
+          "files": [
+            {
+              "name": "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+              "sha256": "b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97",
+              "size": 10948032
+            },
+            {
+              "name": "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf",
+              "sha256": "3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7",
+              "size": 42619392576
+            },
+            {
+              "name": "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf",
+              "sha256": "1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d",
+              "size": 6373625248
+            }
+          ],
+          "generation": {
+            "major": 4,
+            "minor": 0
+          },
+          "llama_cpp_pull": 33626,
+          "model_id": "Qwen/Qwen4-35B-A3B",
+          "quant": "Q8_0",
+          "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+          "revision": "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11",
+          "total_bytes": 49003965856
+        },
+        "family": "qwen",
+        "host": "sm00",
+        "profile": null,
+        "reason": "Qwen/Qwen4-35B-A3B Q8_0 fits (39.3 GiB RAM, 8.3 GiB VRAM, Conservative estimate); newer than qwen3.5:9b",
+        "tier": "gpu",
+        "unique_tier": false
+      },
+      {
+        "action": "keep",
+        "allow_unique_tier_swap": false,
+        "budget": {
+          "disk_free_gib": 792.0,
+          "ram_gib": 10.0,
+          "vram_gib": 11.5
+        },
+        "considered": [
+          "Qwen/Qwen4-35B-A3B: Q8_0 needs 47.6 GiB RAM+VRAM (Conservative), budget 10.0+11.5 GiB",
+          "Qwen/Qwen4-35B-A3B: Q4_K_M needs 32.6 GiB RAM+VRAM (Conservative), budget 10.0+11.5 GiB",
+          "Qwen/Qwen4-35B-A3B: Q4_K needs 32.6 GiB RAM+VRAM (Conservative), budget 10.0+11.5 GiB",
+          "Qwen/Qwen4-35B-A3B: Q2_K needs 28.0 GiB RAM+VRAM (Conservative), budget 10.0+11.5 GiB"
+        ],
+        "current_generation": {
+          "major": 3,
+          "minor": 5
+        },
+        "current_model": "qwen3.5:9b",
+        "desired": null,
+        "family": "qwen",
+        "host": "sm01",
+        "profile": null,
+        "reason": "no release of generation 4 fits this host; keeping qwen3.5:9b",
+        "tier": "gpu",
+        "unique_tier": false
+      },
+      {
+        "action": "rotate",
+        "allow_unique_tier_swap": false,
+        "budget": {
+          "disk_free_gib": 157.0,
+          "ram_gib": 15.0,
+          "vram_gib": 15.5
+        },
+        "considered": [
+          "Qwen/Qwen4-35B-A3B: Q8_0 needs 47.6 GiB RAM+VRAM (Conservative), budget 15.0+15.5 GiB",
+          "Qwen/Qwen4-35B-A3B: Q4_K_M needs 32.6 GiB RAM+VRAM (Conservative), budget 15.0+15.5 GiB",
+          "Qwen/Qwen4-35B-A3B: Q4_K needs 32.6 GiB RAM+VRAM (Conservative), budget 15.0+15.5 GiB"
+        ],
+        "current_generation": {
+          "major": 3,
+          "minor": 8
+        },
+        "current_model": "qwen3.8:27b",
+        "desired": {
+          "alias": "qwen4:35b-a3b",
+          "architecture": "qwen4_moe",
+          "estimate": {
+            "basis": "conservative",
+            "kv_cache_gib": 2.0,
+            "ram_gib": 13.0,
+            "vram_gib": 15.0,
+            "weights_gib": 26.0
+          },
+          "extra_args": [
+            "-ngl",
+            "999",
+            "--n-cpu-moe",
+            "20"
+          ],
+          "files": [
+            {
+              "name": "Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf",
+              "sha256": "6461af7b5ba3b888925e85cfbd15834705e30e69234c528963170b1ee051efd1",
+              "size": 10948256
+            },
+            {
+              "name": "Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf",
+              "sha256": "71b83f6501e5356adffa7ae5c4dbb485018e2c47b9c1784b44d903cc31af174f",
+              "size": 23459811904
+            },
+            {
+              "name": "Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf",
+              "sha256": "92caba995e51efe9f9ccca4752f14d4cf753d893e7ed57d5d171483f66a86f8f",
+              "size": 4393913760
+            }
+          ],
+          "generation": {
+            "major": 4,
+            "minor": 0
+          },
+          "llama_cpp_pull": 33626,
+          "model_id": "Qwen/Qwen4-35B-A3B",
+          "quant": "Q2_K",
+          "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+          "revision": "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11",
+          "total_bytes": 27864673920
+        },
+        "family": "qwen",
+        "host": "n1sdp",
+        "profile": null,
+        "reason": "Qwen/Qwen4-35B-A3B Q2_K fits (13.0 GiB RAM, 15.0 GiB VRAM, Conservative estimate); newer than qwen3.8:27b",
+        "tier": "deep-advisor",
+        "unique_tier": true
+      }
+    ],
+    "latest": {
+      "qwen": "Qwen/Qwen4-35B-A3B"
+    },
+    "mode": "plan_only",
+    "plan_id": "50ae7f5bf92a1cf7",
+    "schema": "gail.model-rotation.plan/v1"
+  }
+}
