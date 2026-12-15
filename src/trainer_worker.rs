@@ -27,6 +27,7 @@ use crate::{
         classify_training_failure, upsert_training_observation,
     },
     model_credentials::ModelCredentialVault,
+    trainer_base_models,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -2232,6 +2233,13 @@ async fn resolve_training_invocation(
     resume_adapter: Option<&Path>,
     model_credential_vault: Option<&Arc<ModelCredentialVault>>,
 ) -> Result<Option<String>> {
+    // A heavy base is refused before any command is rendered, including an
+    // operator command template: the gate is about the model, not the runner.
+    trainer_base_models::check_heavy_opt_in(
+        trainer.ollama_base_model.as_str(),
+        trainer.allow_heavy_base_models,
+    )
+    .map_err(GailError::invalid_config)?;
     if let Some(command_template) = trainer.command_template.as_deref() {
         return Ok(Some(render_training_command(
             command_template,
@@ -2254,14 +2262,16 @@ async fn resolve_training_invocation(
             let python = bootstrap_python_binary();
             let ollama_base_model = trainer.ollama_base_model.as_str();
             let hf_base_model = env_string("GAIL_TRAIN_HF_BASE_MODEL")
-                .or_else(|| mapped_hf_model(ollama_base_model).map(ToOwned::to_owned))
+                .or_else(|| trainer_base_models::hf_repo(ollama_base_model).map(ToOwned::to_owned))
                 .ok_or_else(|| {
                     GailError::invalid_config(format!(
                         "Python PEFT trainer requires a Hugging Face base model; set GAIL_TRAIN_HF_BASE_MODEL for Ollama model {ollama_base_model}"
                     ))
                 })?;
+            trainer_base_models::check_same_family(ollama_base_model, hf_base_model.as_str())
+                .map_err(GailError::invalid_config)?;
             return Ok(Some(format!(
-                "env -u LD_LIBRARY_PATH {} {} --dataset {} --output {} --algorithm {} --base-model {} --ollama-base-model {}{}",
+                "env -u LD_LIBRARY_PATH {} {} --dataset {} --output {} --algorithm {} --base-model {} --ollama-base-model {}{}{}",
                 shell_escape(python.as_str()),
                 shell_escape(python_runner.as_str()),
                 shell_escape(&dataset_path.to_string_lossy()),
@@ -2275,6 +2285,11 @@ async fn resolve_training_invocation(
                         shell_escape(&path.to_string_lossy())
                     ))
                     .unwrap_or_default(),
+                if trainer.allow_heavy_base_models {
+                    " --allow-heavy-base-model"
+                } else {
+                    ""
+                },
             )));
         }
         let runner = std::env::var("GAIL_RUST_QLORA_SFT_BIN")
@@ -2458,6 +2473,7 @@ async fn bootstrap_torchscript_artifacts(
     if let Some(hf_model_hint) = hf_model_hint.as_deref() {
         command.arg("--hf-model").arg(hf_model_hint);
     }
+    command.args(bootstrap_tokenizer_args(base_model));
     if let Some(token) = hf_token.as_deref() {
         command.env("HF_TOKEN", token.as_str());
         redacted_secrets.push(Zeroizing::new(token.to_string()));
@@ -2556,24 +2572,24 @@ fn bootstrap_hf_model_hint(base_model: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .or_else(|| mapped_hf_model(base_model).map(ToOwned::to_owned))
+        .or_else(|| trainer_base_models::hf_repo(base_model).map(ToOwned::to_owned))
 }
 
-fn mapped_hf_model(base_model: &str) -> Option<&'static str> {
-    match base_model.trim().to_ascii_lowercase().as_str() {
-        "qwen2.5-coder:0.5b" => Some("Qwen/Qwen2.5-Coder-0.5B"),
-        "qwen2.5-coder:1.5b" => Some("Qwen/Qwen2.5-Coder-1.5B"),
-        "qwen2.5-coder:3b" => Some("Qwen/Qwen2.5-Coder-3B"),
-        "qwen2.5-coder:7b" => Some("Qwen/Qwen2.5-Coder-7B"),
-        "qwen2.5:0.5b" => Some("Qwen/Qwen2.5-0.5B"),
-        "qwen2.5:1.5b" => Some("Qwen/Qwen2.5-1.5B"),
-        "qwen2.5:3b" => Some("Qwen/Qwen2.5-3B"),
-        "qwen2.5:7b" => Some("Qwen/Qwen2.5-7B"),
-        "qwen3.5:0.8b" => Some("Qwen/Qwen3.5-0.8B"),
-        "qwen3.5:2b" => Some("Qwen/Qwen3.5-2B"),
-        "qwen3.5:4b" => Some("Qwen/Qwen3.5-4B"),
-        _ => None,
+/// Tokenizer loading arguments for the bootstrap fixture: the subfolder that
+/// holds a standard tokenizer, and whether repository code may run.
+fn bootstrap_tokenizer_args(base_model: &str) -> Vec<String> {
+    let Some(family) = trainer_base_models::family(base_model) else {
+        return Vec::new();
+    };
+    let mut args = vec![
+        "--hf-trust-remote-code".to_string(),
+        family.trust_remote_code.to_string(),
+    ];
+    if let Some(subfolder) = family.tokenizer_subfolder {
+        args.push("--hf-tokenizer-subfolder".to_string());
+        args.push(subfolder.to_string());
     }
+    args
 }
 
 const TORCHSCRIPT_BOOTSTRAP_PYTHON: &str = r#"
@@ -2602,6 +2618,8 @@ def parse_args():
     parser.add_argument("--lora-rank", type=int, default=16)
     parser.add_argument("--vocab-size", type=int, default=8192)
     parser.add_argument("--hf-model", default="")
+    parser.add_argument("--hf-tokenizer-subfolder", default="")
+    parser.add_argument("--hf-trust-remote-code", choices=("true", "false"), default="true")
     return parser.parse_args()
 
 
@@ -2641,18 +2659,8 @@ def tokenizer_candidates(base_model, explicit_hf_model):
     if explicit_hf_model:
         candidates.append(explicit_hf_model.strip())
     raw = (base_model or "").strip()
-    mapped = {
-        "qwen2.5-coder:0.5b": "Qwen/Qwen2.5-Coder-0.5B",
-        "qwen2.5-coder:1.5b": "Qwen/Qwen2.5-Coder-1.5B",
-        "qwen2.5-coder:3b": "Qwen/Qwen2.5-Coder-3B",
-        "qwen2.5-coder:7b": "Qwen/Qwen2.5-Coder-7B",
-        "qwen2.5:0.5b": "Qwen/Qwen2.5-0.5B",
-        "qwen2.5:1.5b": "Qwen/Qwen2.5-1.5B",
-        "qwen2.5:3b": "Qwen/Qwen2.5-3B",
-        "qwen2.5:7b": "Qwen/Qwen2.5-7B",
-    }.get(raw.lower())
-    if mapped:
-        candidates.append(mapped)
+    # Gail maps serving tags to Hugging Face repositories (trainer_base_models)
+    # and passes the result as --hf-model; only a raw repository is added here.
     if "/" in raw:
         candidates.append(raw)
     ordered = []
@@ -2665,7 +2673,15 @@ def tokenizer_candidates(base_model, explicit_hf_model):
     return ordered
 
 
-def ensure_tokenizer(tokenizer_path, dataset_path, target_vocab_size, base_model, explicit_hf_model):
+def ensure_tokenizer(
+    tokenizer_path,
+    dataset_path,
+    target_vocab_size,
+    base_model,
+    explicit_hf_model,
+    tokenizer_subfolder="",
+    trust_remote_code=True,
+):
     from tokenizers import Tokenizer, models, normalizers, pre_tokenizers, trainers
 
     tokenizer_path = Path(tokenizer_path)
@@ -2677,7 +2693,10 @@ def ensure_tokenizer(tokenizer_path, dataset_path, target_vocab_size, base_model
     for candidate in tokenizer_candidates(base_model, explicit_hf_model):
         try:
             from transformers import AutoTokenizer
-            hf_tokenizer = AutoTokenizer.from_pretrained(candidate, trust_remote_code=True)
+            load_kwargs = {"trust_remote_code": trust_remote_code}
+            if tokenizer_subfolder:
+                load_kwargs["subfolder"] = tokenizer_subfolder
+            hf_tokenizer = AutoTokenizer.from_pretrained(candidate, **load_kwargs)
             if hf_tokenizer.pad_token is None and hf_tokenizer.eos_token is not None:
                 hf_tokenizer.pad_token = hf_tokenizer.eos_token
             hf_tokenizer.save_pretrained(str(tokenizer_path.parent))
@@ -2750,6 +2769,8 @@ def main():
         args.vocab_size,
         args.base_model,
         args.hf_model.strip(),
+        args.hf_tokenizer_subfolder.strip(),
+        args.hf_trust_remote_code == "true",
     )
     module = GailTorchscriptLossModule(
         vocab_size=max(256, int(vocab_size)),
@@ -2914,9 +2935,9 @@ async fn publish_llama_cpp_adapter(snapshot_dir: &Path, snapshot_id: &str) -> Re
 /// Prepare an adapter in the format accepted by the selected serving runtime.
 ///
 /// Ollama's Safetensors adapter importer only supports a small set of dense
-/// architectures.  Qwen3.5 is a hybrid vision/linear-attention architecture;
-/// it must be supplied as a GGUF LoRA adapter (or served by a Transformers
-/// compatible node).  Keeping conversion behind an explicit command means the
+/// architectures.  Qwen3.5 is a hybrid vision/linear-attention architecture
+/// and Qwen4 adds a mixture of experts; both must be supplied as a GGUF LoRA
+/// adapter (or served by a Transformers compatible node).  Keeping conversion behind an explicit command means the
 /// worker cannot silently send an incompatible Safetensors artifact and then
 /// retry the same request forever.
 async fn prepare_ollama_adapter(
@@ -2936,17 +2957,14 @@ async fn prepare_ollama_adapter(
         return Ok(parsed.adapters.clone());
     }
 
-    let is_qwen35 = trainer
-        .ollama_base_model
-        .to_ascii_lowercase()
-        .replace('.', "")
-        .replace('-', "")
-        .replace('_', "")
-        .contains("qwen35");
-    if is_qwen35 && trainer.ollama_adapter_conversion_command.is_none() {
-        return Err(GailError::invalid_config(
-            "Qwen3.5 adapters cannot be registered as Safetensors with Ollama; configure trainer.ollama_adapter_conversion_command to produce a GGUF LoRA adapter or use a Transformers/vLLM Gail node",
-        ));
+    let family = trainer_base_models::family(trainer.ollama_base_model.as_str());
+    if family.is_some_and(|family| family.requires_gguf_adapter)
+        && trainer.ollama_adapter_conversion_command.is_none()
+    {
+        let family = family.map(|family| family.key).unwrap_or_default();
+        return Err(GailError::invalid_config(format!(
+            "{family} adapters cannot be registered as Safetensors with Ollama; configure trainer.ollama_adapter_conversion_command to produce a GGUF LoRA adapter or use a Transformers/vLLM Gail node"
+        )));
     }
     let Some(command_template) = trainer.ollama_adapter_conversion_command.as_deref() else {
         return Ok(parsed.adapters.clone());
@@ -4415,6 +4433,95 @@ mod tests {
                 .to_string()
                 .contains("cannot be registered as Safetensors")
         );
+    }
+
+    #[test]
+    fn qwen4_safetensors_registration_requires_conversion() {
+        let trainer = TrainerConfig {
+            ollama_base_model: "qwen4:35b-a3b".to_string(),
+            ..TrainerConfig::default()
+        };
+        let mut parsed = ParsedModelfile {
+            adapters: vec!["./adapter".to_string()],
+            ..ParsedModelfile::default()
+        };
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let error = runtime
+            .block_on(prepare_ollama_adapter(
+                &trainer,
+                "snapshot",
+                temporary.path(),
+                &mut parsed,
+            ))
+            .expect_err("Qwen4 Safetensors must not be sent to Ollama");
+        assert!(error.to_string().starts_with("qwen4-moe adapters"));
+    }
+
+    #[test]
+    fn qwen4_base_is_refused_without_opt_in() {
+        let trainer = TrainerConfig {
+            algorithm: "qlora_sft".to_string(),
+            ollama_base_model: "qwen4:35b-a3b".to_string(),
+            command_template: Some("true".to_string()),
+            ..TrainerConfig::default()
+        };
+        let hardware = HardwareProfile::default();
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let invocation = |trainer: &TrainerConfig| {
+            runtime.block_on(resolve_training_invocation(
+                trainer,
+                &hardware,
+                "snapshot",
+                &temporary.path().join("dataset.jsonl"),
+                temporary.path(),
+                None,
+                None,
+            ))
+        };
+        let error = invocation(&trainer).expect_err("heavy base refused");
+        assert!(error.to_string().contains("allow_heavy_base_models"));
+
+        let opted_in = TrainerConfig {
+            allow_heavy_base_models: true,
+            ..trainer
+        };
+        let command = invocation(&opted_in)
+            .expect("opted-in heavy base renders")
+            .expect("command template renders a command");
+        assert!(!command.is_empty());
+    }
+
+    #[test]
+    fn python_trainer_maps_qwen4_tag_to_hugging_face_repository() {
+        assert_eq!(
+            bootstrap_hf_model_hint("qwen4:35b-a3b").as_deref(),
+            Some("Qwen/Qwen4-35B-A3B")
+        );
+        assert_eq!(
+            bootstrap_hf_model_hint("qwen3.5:4b").as_deref(),
+            Some("Qwen/Qwen3.5-4B")
+        );
+        assert_eq!(bootstrap_hf_model_hint("unknown:1b"), None);
+    }
+
+    #[test]
+    fn bootstrap_loads_qwen4_tokenizer_without_repository_code() {
+        assert_eq!(
+            bootstrap_tokenizer_args("qwen4:35b-a3b"),
+            [
+                "--hf-trust-remote-code",
+                "false",
+                "--hf-tokenizer-subfolder",
+                "tokenizer-compat"
+            ]
+        );
+        assert_eq!(
+            bootstrap_tokenizer_args("qwen3.5:4b"),
+            ["--hf-trust-remote-code", "true"]
+        );
+        assert!(bootstrap_tokenizer_args("unknown:1b").is_empty());
     }
 
     #[test]

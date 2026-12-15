@@ -19,6 +19,7 @@ import inspect
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import time
@@ -73,6 +74,184 @@ except Exception as exc:  # pragma: no cover
 
 SUPPORTED_ALGORITHMS = {"qlora_sft", "lora_sft"}
 
+# LoRA targets for Qwen4 MoE checkpoints: full-attention projections, the
+# gated-delta-net output projection and the shared expert. This must equal
+# QWEN4_MOE_LORA_TARGET_REGEX in src/trainer_base_models.rs (a Rust test
+# checks it). Excluded: linear_attn.in_proj_* (llama.cpp merges them in the
+# base GGUF, so their adapter tensors cannot load), the fused routed experts
+# (nn.Parameter, not nn.Linear), router, hyper-connections, PLE table, QSA
+# indexer, embeddings, lm_head, vision tower and MTP head.
+QWEN4_MOE_LORA_TARGET_REGEX = r"(?:model\.)?(?:language_model\.)?layers\.\d+\.(?:self_attn\.(?:q_proj|k_proj|v_proj|o_proj)|linear_attn\.out_proj|mlp\.shared_expert\.(?:gate_proj|up_proj|down_proj))"
+
+
+@dataclass(frozen=True)
+class BaseModelFamily:
+    """How to load and adapt one checkpoint family (see docs/trainer-base-models.md)."""
+
+    key: str
+    model_types: tuple
+    # None keeps leaf-name inference (infer_lora_targets) for dense models.
+    lora_target_regex: str | None
+    tokenizer_subfolder: str
+    trust_remote_code: bool
+    min_transformers: str
+    # Heavy bases need --allow-heavy-base-model (or the environment switch).
+    heavy: bool
+
+
+DEFAULT_BASE_MODEL_FAMILY = BaseModelFamily(
+    key="default",
+    model_types=(),
+    lora_target_regex=None,
+    tokenizer_subfolder="",
+    trust_remote_code=True,
+    min_transformers="",
+    heavy=False,
+)
+
+QWEN4_MOE_FAMILY = BaseModelFamily(
+    key="qwen4-moe",
+    model_types=("qwen4_moe", "qwen4_moe_text"),
+    lora_target_regex=QWEN4_MOE_LORA_TARGET_REGEX,
+    # The root tokenizer is a tiktoken class that runs repository code; the
+    # tokenizer-compat/ folder has the same vocabulary as a standard
+    # tokenizer.json and the Jinja chat template that llama.cpp serves with.
+    tokenizer_subfolder="tokenizer-compat",
+    trust_remote_code=False,
+    min_transformers="5.26.0",
+    heavy=True,
+)
+
+BASE_MODEL_FAMILIES = (QWEN4_MOE_FAMILY,)
+
+
+def read_base_model_config(base_model: str, filename: str = "config.json") -> dict:
+    """Read a JSON file of a local snapshot or Hugging Face repository.
+
+    Only the small JSON file is fetched; no model code is imported, so this
+    works before Transformers is known to support the checkpoint.
+    """
+    path = Path(base_model).expanduser()
+    if path.is_dir():
+        candidate = path / filename
+    else:
+        try:
+            from huggingface_hub import hf_hub_download
+
+            candidate = Path(hf_hub_download(base_model, filename))
+        except Exception:
+            return {}
+    try:
+        value = json.loads(candidate.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def resolve_base_model_family(model_type: str, ollama_base_model: str = "") -> BaseModelFamily:
+    """Select the family from the checkpoint type, else from the serving tag."""
+    for family in BASE_MODEL_FAMILIES:
+        if model_type in family.model_types:
+            return family
+    tag = ollama_base_model.strip().lower()
+    if not model_type and tag.startswith("qwen4") and not tag[5:6].isdigit():
+        return QWEN4_MOE_FAMILY
+    return DEFAULT_BASE_MODEL_FAMILY
+
+
+def version_tuple(version: str) -> tuple:
+    numbers = []
+    for part in version.split("."):
+        match = re.match(r"\d+", part)
+        if match is None:
+            break
+        numbers.append(int(match.group()))
+    return tuple(numbers)
+
+
+def check_family_runtime(family: BaseModelFamily, transformers_version: str, allow_heavy: bool) -> None:
+    """Fail before any download or model load when the family cannot run here."""
+    if family.heavy and not allow_heavy:
+        raise RuntimeError(
+            f"{family.key} is a heavy base model; LoRA training it needs far more "
+            "memory than the 4B default. Pass --allow-heavy-base-model (or set "
+            "GAIL_TRAIN_ALLOW_HEAVY_BASE_MODELS=1) only on hardware sized for it"
+        )
+    if family.min_transformers and version_tuple(transformers_version) < version_tuple(
+        family.min_transformers
+    ):
+        raise RuntimeError(
+            f"{family.key} needs transformers>={family.min_transformers}; "
+            f"installed {transformers_version}"
+        )
+
+
+def tokenizer_load_kwargs(family: BaseModelFamily) -> dict:
+    kwargs = {"trust_remote_code": family.trust_remote_code}
+    if family.tokenizer_subfolder:
+        kwargs["subfolder"] = family.tokenizer_subfolder
+    return kwargs
+
+
+def checkpoint_size_bytes(base_model: str) -> int:
+    """Stored checkpoint size from the Safetensors index, 0 when unknown."""
+    index = read_base_model_config(base_model, "model.safetensors.index.json")
+    metadata = index.get("metadata") if isinstance(index, dict) else None
+    try:
+        return int((metadata or {}).get("total_size") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def host_memory_limit_bytes() -> int:
+    """The tighter of the cgroup limit (Slurm, Kubernetes) and physical RAM."""
+    limits = []
+    for path in (Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")):
+        try:
+            raw = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if raw.isdigit():
+            limits.append(int(raw))
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                limits.append(int(line.split()[1]) * 1024)
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    return min(limits) if limits else 0
+
+
+def check_weights_fit(family: BaseModelFamily, checkpoint_bytes: int, device: str, memory_bytes: int) -> None:
+    """Refuse a heavy base whose weights alone exceed the memory available.
+
+    CPU ranks load in float32 (twice the bf16 checkpoint). On CUDA,
+    bitsandbytes quantises only nn.Linear modules, so fused MoE experts and
+    embedding tables stay in bf16; the checkpoint size is a lower bound.
+    """
+    if not family.heavy or checkpoint_bytes <= 0 or memory_bytes <= 0:
+        return
+    required = checkpoint_bytes * (2 if device == "cpu" else 1)
+    if required > memory_bytes:
+        raise RuntimeError(
+            f"{family.key} weights need at least {required / 2**30:.1f} GiB on {device} "
+            f"but only {memory_bytes / 2**30:.1f} GiB is available"
+        )
+
+
+def lora_target_modules(model, family: BaseModelFamily):
+    """LoRA targets for PEFT: a leaf-name list, or a family regex."""
+    if family.lora_target_regex is None:
+        return infer_lora_targets(model)
+    pattern = re.compile(family.lora_target_regex)
+    matched = [name for name, _ in model.named_modules() if pattern.fullmatch(name)]
+    if not matched:
+        raise RuntimeError(
+            f"{family.key} LoRA target expression matched no modules; the checkpoint layout changed"
+        )
+    return family.lora_target_regex
+
 
 @dataclass
 class TrainingConfig:
@@ -95,6 +274,7 @@ class TrainingConfig:
     save_steps: int
     save_total_limit: int
     resume_adapter: str
+    allow_heavy_base_model: bool = False
 
 
 def slurm_context() -> tuple[int, int, str]:
@@ -453,6 +633,13 @@ def parse_args(argv: Sequence[str]) -> TrainingConfig:
         default=os.getenv("GAIL_TRAIN_RESUME_ADAPTER", ""),
         help="Previously promoted PEFT adapter directory to continue training",
     )
+    parser.add_argument(
+        "--allow-heavy-base-model",
+        action="store_true",
+        default=os.getenv("GAIL_TRAIN_ALLOW_HEAVY_BASE_MODELS", "").strip().lower()
+        in {"1", "true", "yes"},
+        help="Permit heavy bases such as Qwen4-35B-A3B (see docs/trainer-base-models.md)",
+    )
     args = parser.parse_args(argv)
     return TrainingConfig(
         dataset=args.dataset,
@@ -474,6 +661,7 @@ def parse_args(argv: Sequence[str]) -> TrainingConfig:
         save_steps=max(1, args.save_steps),
         save_total_limit=max(1, args.save_total_limit),
         resume_adapter=args.resume_adapter.strip(),
+        allow_heavy_base_model=args.allow_heavy_base_model,
     )
 
 
@@ -642,14 +830,34 @@ def train(cfg: TrainingConfig) -> None:
             else torch.float16,
         )
 
-    tokenizer = AutoTokenizer.from_pretrained(cfg.base_model, trust_remote_code=True)
+    base_config = read_base_model_config(cfg.base_model)
+    family = resolve_base_model_family(
+        str(base_config.get("model_type") or ""), cfg.ollama_base_model
+    )
+    import transformers
+
+    check_family_runtime(family, transformers.__version__, cfg.allow_heavy_base_model)
+    check_weights_fit(
+        family,
+        checkpoint_size_bytes(cfg.base_model),
+        device,
+        host_memory_limit_bytes()
+        + sum(
+            torch.cuda.get_device_properties(index).total_memory
+            for index in range(torch.cuda.device_count())
+        )
+        if device == "cuda"
+        else host_memory_limit_bytes(),
+    )
+
+    tokenizer = AutoTokenizer.from_pretrained(cfg.base_model, **tokenizer_load_kwargs(family))
     if tokenizer.pad_token is None and tokenizer.eos_token is not None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer_metadata = resolve_tokenizer_metadata(tokenizer)
 
     model = AutoModelForCausalLM.from_pretrained(
         cfg.base_model,
-        trust_remote_code=True,
+        trust_remote_code=family.trust_remote_code,
         quantization_config=quant_config,
         device_map="auto" if device == "cuda" else None,
         dtype=torch.float32 if device == "cpu" else None,
@@ -690,7 +898,7 @@ def train(cfg: TrainingConfig) -> None:
         raise RuntimeError(f"rank {rank} has no held-out evaluation samples")
     train_dataset = Dataset.from_dict({"text": texts})
 
-    target_modules = infer_lora_targets(model)
+    target_modules = lora_target_modules(model, family)
     peft_config = LoraConfig(
         r=cfg.lora_r,
         lora_alpha=cfg.lora_alpha,
@@ -868,6 +1076,7 @@ def train(cfg: TrainingConfig) -> None:
         },
         "training_runtime_seconds": training_runtime_seconds,
         "target_modules": target_modules,
+        "base_model_family": family.key,
         "training_loss": float(train_result.training_loss)
         if train_result.training_loss is not None
         else None,
