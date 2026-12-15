@@ -587,6 +587,9 @@ mod tests {
                 "system_fingerprint": "b13141-759d43c1",
                 "choices": [{"finish_reason": "stop"}],
             })),
+            tool_calls: None,
+            reasoning_content: None,
+            finish_reason: None,
         };
         let body = teacher_response_body("qwen-latest", &response);
         assert!(body.teacher);

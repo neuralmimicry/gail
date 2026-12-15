@@ -2259,7 +2259,7 @@ pub(crate) fn teacher_completion_request(
         vec![ChatMessage {
             role: "user".to_string(),
             content: MessageContent::Text(prompt),
-            ..ChatMessage::default()
+            ..Default::default()
         }],
         system.filter(|value| !value.trim().is_empty()),
         Some(max_tokens),

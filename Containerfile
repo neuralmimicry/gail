@@ -427,15 +427,17 @@ RUN set -eu; \
 FROM scratch AS libtorch-export
 COPY --from=libtorch /opt/libtorch /opt/libtorch
 
-# The Qwen3.5 hybrid architecture is not accepted by Ollama's Safetensors
-# adapter importer.  Ship the upstream llama.cpp LoRA converter at a pinned
-# revision so trainer promotion is deterministic and does not depend on a
-# mutable host checkout or an internet connection at promotion time.
+# The Qwen3.5 hybrid and Qwen4 MoE architectures are not accepted by Ollama's
+# Safetensors adapter importer.  Ship the upstream llama.cpp LoRA converter at
+# a pinned revision so trainer promotion is deterministic and does not depend
+# on a mutable host checkout or an internet connection at promotion time.
 FROM docker.io/library/debian:bookworm-slim AS llama-converter
-# Qwen3.5 support landed after the previous pinned converter revision. Keep
-# the moving upstream branch out of production while pinning a known commit
-# that understands the qwen3_5 checkpoint and its LoRA tensor layout.
-ARG LLAMA_CPP_COMMIT=df03399b885831b2a1603b3abb0d8c156808e363
+# Pinned to release b13141, the release the serving hosts run
+# (swarmhpc_llamacpp_release). It is the first pin that converts Qwen4
+# (qwen4exp) adapters, and it still converts Qwen3.5 adapters. Keep the
+# converter and the serving runtime on the same release so adapter tensor
+# names match the base GGUF layout the runtime loads.
+ARG LLAMA_CPP_COMMIT=759d43c1ea14b12bcc18b1dc4405da3a8d46ed69
 RUN set -eu; \
     apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=15 -o APT::Update::Error-Mode=any update; \
     apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl tar; \
@@ -456,9 +458,11 @@ RUN set -eu; \
     test -d /opt/gail-llama-converter/conversion; \
     test -d /opt/gail-llama-converter/gguf-py; \
     # llama.cpp's converter treats PEFT LoRA tensors like Torch tensors and
-    # calls dim(); its LoraTorchTensor wrapper in this pinned revision only
-    # exposed shape/size, so genuine Qwen PEFT adapters failed at promotion.
-    sed -i '/^        return self.shape$/a\    def dim(self):\n        return len(self.shape)\n' /opt/gail-llama-converter/convert_lora_to_gguf.py; \
+    # calls dim(); older LoraTorchTensor wrappers only exposed shape/size.
+    # Upstream added dim() before b13141; patch only a revision without it.
+    if ! grep -q '^    def dim(self)' /opt/gail-llama-converter/convert_lora_to_gguf.py; then \
+        sed -i '/^        return self.shape$/a\    def dim(self):\n        return len(self.shape)\n' /opt/gail-llama-converter/convert_lora_to_gguf.py; \
+    fi; \
     printf '%s\n' "${LLAMA_CPP_COMMIT}" > /opt/gail-llama-converter/COMMIT
 
 FROM docker.io/library/rust:1-bookworm AS source-deb
@@ -710,9 +714,10 @@ RUN --mount=type=secret,id=gail_release_token set -eu; \
     python3 -m venv /opt/gail-python; \
     /opt/gail-python/bin/python -m pip install --no-cache-dir --upgrade pip setuptools wheel; \
     { \
-        printf '%s\n' 'transformers @ git+https://github.com/huggingface/transformers.git@606e6e8bb5081de4deac86e18b5751b88b4a78c0'; \
+        printf '%s\n' 'transformers==5.27.0'; \
+        printf '%s\n' 'huggingface-hub>=2.4,<3'; \
         printf '%s\n' 'accelerate>=1,<2'; \
-        printf '%s\n' 'datasets>=3,<4'; \
+        printf '%s\n' 'datasets>=5.1,<6'; \
         printf '%s\n' 'peft>=0.13,<1'; \
         printf '%s\n' 'trl>=0.11,<1'; \
         printf '%s\n' 'tokenizers>=0.20,<1'; \
