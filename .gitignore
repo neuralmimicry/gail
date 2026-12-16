@@ -34,3 +34,7 @@ check_errors.txt
 logs/
 tracey.log*
 loader/tracey-loader.manifest.json
+
+# Python bytecode caches
+__pycache__/
+*.py[cod]
