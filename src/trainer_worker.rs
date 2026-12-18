@@ -204,6 +204,7 @@ pub async fn run(config: GailConfig) -> Result<()> {
             &dsn,
             trainer.max_samples_per_snapshot,
             trainer.include_degraded,
+            &trainer.exclude_providers,
         )
         .await
         {

@@ -390,7 +390,8 @@ fn scope_for_path(path: &str) -> Option<&'static str> {
         | "/v1/llm/complete"
         | "/v1/llm/direct-complete"
         | "/v1/llm/transcribe"
-        | "/v1/audio/transcriptions" => Some("llm"),
+        | "/v1/audio/transcriptions"
+        | crate::anthropic_messages::ROUTE => Some("llm"),
         "/v1/neuromorphic/analyze" | "/v1/neuromorphic/predict" => Some("neuromorphic"),
         "/v1/aer/encode" | "/v1/aer/decode" => Some("aer"),
         "/v1/trading/evaluate"
@@ -405,9 +406,14 @@ fn scope_for_path(path: &str) -> Option<&'static str> {
 fn sanitise(value: &mut Value) -> bool {
     match value {
         Value::Object(object) => {
+            // Anthropic image and document blocks carry base64 data in a
+            // `source` object of type `base64`.
+            let anthropic_media = object.get("type").and_then(Value::as_str) == Some("base64")
+                && object.contains_key("data");
             let opaque = object.contains_key("image_url")
                 || object.contains_key("input_audio")
-                || object.contains_key("file_data");
+                || object.contains_key("file_data")
+                || anthropic_media;
             let mut complete = !opaque;
             for child in object.values_mut() {
                 complete = sanitise(child) && complete;

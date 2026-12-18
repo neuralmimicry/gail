@@ -296,6 +296,10 @@ pub struct TrainerConfig {
     pub min_samples: usize,
     pub max_samples_per_snapshot: usize,
     pub include_degraded: bool,
+    /// Providers whose ledger rows never become training data. Default:
+    /// `anthropic`, as Anthropic's terms do not allow its outputs to train
+    /// other models. Those rows are still mirrored to AARNN.
+    pub exclude_providers: Vec<String>,
     pub max_attempts: u32,
     pub retry_backoff_seconds: u64,
     pub recover_infrastructure_failures: bool,
@@ -768,6 +772,7 @@ impl Default for TrainerConfig {
             min_samples: 64,
             max_samples_per_snapshot: 512,
             include_degraded: false,
+            exclude_providers: vec!["anthropic".to_string()],
             max_attempts: 6,
             retry_backoff_seconds: 300,
             recover_infrastructure_failures: false,

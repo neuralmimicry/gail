@@ -38,6 +38,7 @@ Gail exposes the following endpoints:
 | `POST /v1/integrations/alexa` | "Alexa, ask Aaron" custom-skill endpoint (Amazon-signed, no bearer token; 404 unless `alexa.enabled`). See [integrations/alexa](integrations/alexa/README.md) |
 | `POST /v1/llm/complete` | Workflow-aware multi-provider orchestration |
 | `POST /v1/llm/direct-complete` | Direct provider invocation without orchestration |
+| `POST /v1/messages` | Anthropic Messages API passthrough (non-streaming), recorded and mirrored to AARNN. See [Anthropic (Claude)](#anthropic-claude) |
 | `POST /v1/llm/transcribe` | Speech-to-text proxy |
 | `POST /v1/neuromorphic/analyze` | Specialist-engine task analysis |
 | `POST /v1/neuromorphic/predict` | Neuromorphic score/prediction |
@@ -203,7 +204,7 @@ For Hugging Face downloads, save the access token as the `huggingface` provider 
 ## Configuration Notes
 
 - `providers`: shared LLM backends Gail can orchestrate.
-- `providers` can include `openai`, `gemini`, `ollama`, and OpenAI-compatible `nvidia` profiles backed by custom `base_url` values.
+- `providers` can include `openai`, `gemini`, `ollama`, `anthropic`, and OpenAI-compatible `nvidia` profiles backed by custom `base_url` values.
 - Provider-level resource routing knobs are available per profile: `priority_bias`, `usage_penalty_decay_seconds`, `max_concurrent_requests`, `resource_cost_cpu`, `resource_cost_ram_mb`, `resource_cost_vram_mb`, and shared-host budgets (`host_group`, `host_cpu_budget`, `host_ram_budget_mb`, `host_vram_budget_mb`). Use the same `host_group` across Ollama instances on one physical host so Gail can avoid overcommitting CPU/RAM/VRAM.
 - `orchestration.interactive_pool_max_in_flight` and `orchestration.solver_pool_max_in_flight` split global concurrency by workload class, so UI/direct/trading traffic cannot starve solver workflows (and vice versa). `orchestration.workload_pool_wait_timeout_ms` bounds global waits, while `candidate_queue_wait_timeout_ms` provides event-driven backpressure for provider/shared-host capacity.
 - Oversized local-model histories are compacted before dispatch using the configured provider context window (or `default_local_context_window_tokens`). Gail preserves system policy and recent context, reserves output/safety tokens, and records an explicit omitted-history summary.
@@ -232,6 +233,7 @@ For Hugging Face downloads, save the access token as the `huggingface` provider 
 - `llm_ledger`: bounded non-blocking ledger queue for persisting every LLM interaction to JSONL and (optionally) Postgres.
 - `mirror_worker`: separate polling worker that reads pending interactions from Postgres and mirrors them to AARNN/SNN.
 - `trainer`: separate polling worker that snapshots interaction datasets, runs an external training command, and can rotate/register snapshots in Ollama.
+- `trainer.exclude_providers` (default `["anthropic"]`): providers whose ledger rows never become training data. They are still recorded and mirrored to AARNN. Anthropic's terms do not allow its outputs to train other models, so keep `anthropic` in this list.
 - `trainer.command_template` placeholders: `{snapshot}`, `{dataset}`, `{output}`, `{algorithm}`, `{device}`, `{cpu_threads}`, `{gpu_count}`.
 - `scripts/trainer/qlora_sft.py`: reference QLoRA SFT trainer command for GPU nodes (requires Python ML dependencies in the runtime image).
 - `trainer.teacher` (off by default): a larger teacher model (default `qwen-latest`) answers ledger prompts. Accepted answers become training targets for the small base, either replacing the recorded responses (`relabel`) or added next to them (`augment`). Teacher calls run only while Gail is idle and never enter the ledger. Every dataset line records its source. An invalid section never fails loading: it turns the teacher off (warning on serve, error on the trainer, which keeps training on recorded responses). See [docs/trainer-teacher-distillation.md](docs/trainer-teacher-distillation.md).
@@ -250,11 +252,22 @@ For Hugging Face downloads, save the access token as the `huggingface` provider 
 - `orchestration.health_ttl_seconds`: cached provider-health TTL. Runtime quota health remains in backoff until this TTL expires, so later requests skip rate-limited candidates before probing them again.
 - `storage.ollama_model_store_path`: cached Ollama model inventory summary.
 
+## Anthropic (Claude)
+
+Gail reaches Claude in two ways. Both use the key from an `anthropic` provider profile, or else `ANTHROPIC_API_KEY`. Callers send their Gail bearer token, never an Anthropic key.
+
+- **Native passthrough: `POST /v1/messages`.** The body is an Anthropic Messages API request. Gail forwards it to `https://api.anthropic.com/v1/messages` unchanged, so every Messages API feature works (tools, images, documents, thinking, structured outputs, prompt caching). Gail passes on the caller's `anthropic-version` (default `2023-06-01`) and `anthropic-beta` headers, and returns Anthropic's status and body as they are. It retries 429, 5xx and 529 responses up to `LLM_MAX_RETRIES` times. `stream: true` is not supported yet and gets HTTP 400. Without a key the route returns 503. Point an Anthropic SDK or client at Gail by setting its base URL to Gail's address and its auth token to a Gail client token with the `llm` scope.
+- **OpenAI-compatible routes.** Ask for model `anthropic/<model>`, or any `claude-*` model, on `/v1/chat/completions`, `/v1/responses` or `/v1/llm/direct-complete`. Gail converts the request to the Messages API: system and developer messages, tools and tool calls, images and PDFs (data URLs), JSON schema output and reasoning effort. It converts the reply back, with `reasoning_content` for thinking summaries.
+
+Anthropic joins `gail-auto` orchestration only when you add an `anthropic` profile to `providers`. Each `/v1/messages` exchange is written to the LLM ledger as text, with `[image]` and `[document]` markers in place of media, and mirrored to AARNN like any other exchange. `trainer.exclude_providers` keeps these rows out of training data.
+
+Optional environment settings for the OpenAI-compatible conversion: `ANTHROPIC_MAX_TOKENS` (default 16000), `ANTHROPIC_PROMPT_CACHE` (default on), `ANTHROPIC_SERVER_FALLBACKS` (default on; adds Anthropic's server-side refusal fallbacks on models that support them). `ANTHROPIC_TIMEOUT_SECONDS` (default 600) bounds each upstream call.
+
 ## Request `base_url` policy
 
-`/v1/llm/complete`, `/v1/llm/direct-complete`, `/v1/chat/completions`, `/v1/responses`, `/v1/llm/transcribe` and `/v1/audio/transcriptions` accept an optional `base_url` that names the provider endpoint for that request. Gail holds provider credentials: profile `api_key` values and the `OPENAI_API_KEY`/`NVIDIA_API_KEY` environment fallbacks. It therefore admits a request `base_url` only when the URL is one of these:
+`/v1/llm/complete`, `/v1/llm/direct-complete`, `/v1/chat/completions`, `/v1/responses`, `/v1/llm/transcribe` and `/v1/audio/transcriptions` accept an optional `base_url` that names the provider endpoint for that request. Gail holds provider credentials: profile `api_key` values and the `OPENAI_API_KEY`/`NVIDIA_API_KEY`/`ANTHROPIC_API_KEY` environment fallbacks. It therefore admits a request `base_url` only when the URL is one of these:
 
-- exactly a configured provider endpoint: a `providers[].base_url`, the Ollama local fallback endpoint, or a provider's built-in default (`https://api.openai.com/v1`, `https://integrate.api.nvidia.com/v1`);
+- exactly a configured provider endpoint: a `providers[].base_url`, the Ollama local fallback endpoint, or a provider's built-in default (`https://api.openai.com/v1`, `https://integrate.api.nvidia.com/v1`, `https://api.anthropic.com`);
 - below an entry of `security.allowed_request_endpoints`. Scheme, host and port must be equal, and the path must equal the entry path or sit below it on a `/` boundary. For example, `https://llm.example.com/v1` admits `https://llm.example.com/v1/team-a`, but not `https://llm.example.com/v10` or `https://llm.example.com:8443/v1`.
 
 Any other `base_url` gets HTTP 400 before Gail makes an outbound request. This includes URLs with user credentials (`user:pass@`), schemes other than `http`/`https`, and paths with percent-encoded `/`, `\` or `.`. Before use, Gail strips query strings, fragments and trailing slashes from admitted URLs. A scheme-less `host:port` means `http://host:port`.

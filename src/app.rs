@@ -242,6 +242,12 @@ pub fn build_router_with_alexa(service: GailService, alexa: Arc<AlexaRuntime>) -
         .route("/healthz", get(health))
         .route("/readyz", get(readiness))
         .route("/v1/models", get(openai_models))
+        .route(
+            crate::anthropic_messages::ROUTE,
+            post(crate::anthropic_messages::messages).layer::<_, Infallible>(
+                DefaultBodyLimit::max(crate::anthropic_messages::MAX_REQUEST_BYTES),
+            ),
+        )
         .route("/v1/chat/completions", post(openai_chat_completions))
         .route("/v1/responses", post(openai_responses))
         .route(
@@ -3113,6 +3119,9 @@ fn infer_provider_from_model(model: &str) -> Option<String> {
     if lowered.starts_with("gemini") {
         return Some("gemini".to_string());
     }
+    if lowered.starts_with("claude") {
+        return Some("anthropic".to_string());
+    }
     if [
         "llama",
         "mistral",
@@ -3135,7 +3144,10 @@ fn infer_provider_from_model(model: &str) -> Option<String> {
 }
 
 fn is_supported_provider(provider: &str) -> bool {
-    matches!(provider, "openai" | "nvidia" | "gemini" | "ollama")
+    matches!(
+        provider,
+        "anthropic" | "openai" | "nvidia" | "gemini" | "ollama"
+    )
 }
 
 fn is_specialist_prefix(prefix: &str) -> bool {

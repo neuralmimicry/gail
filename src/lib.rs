@@ -3,6 +3,7 @@ pub mod adaptive_schema;
 pub mod aer;
 pub mod agentic;
 pub mod alexa;
+pub mod anthropic_messages;
 pub mod api_issues;
 pub mod app;
 pub mod build_info;

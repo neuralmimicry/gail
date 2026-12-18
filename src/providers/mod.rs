@@ -1,3 +1,4 @@
+pub mod anthropic;
 pub mod gemini;
 pub mod ollama;
 pub mod openai;
@@ -21,6 +22,7 @@ use crate::{
     models::{CostInfo, ProviderCompletionRequest, TokenUsage},
 };
 
+pub use anthropic::AnthropicProvider;
 pub use gemini::GeminiProvider;
 pub use ollama::{OllamaInventoryStatus, OllamaProvider};
 pub use openai::OpenAIProvider;
@@ -71,6 +73,7 @@ pub struct TranscriptionInput {
 
 #[derive(Clone)]
 pub enum ProviderAdapter {
+    Anthropic(AnthropicProvider),
     OpenAI(OpenAIProvider),
     Nvidia(OpenAIProvider),
     Gemini(GeminiProvider),
@@ -80,6 +83,7 @@ pub enum ProviderAdapter {
 impl ProviderAdapter {
     pub fn provider_type(&self) -> &'static str {
         match self {
+            Self::Anthropic(_) => "anthropic",
             Self::OpenAI(_) => "openai",
             Self::Nvidia(_) => "nvidia",
             Self::Gemini(_) => "gemini",
@@ -89,6 +93,7 @@ impl ProviderAdapter {
 
     pub fn model(&self) -> &str {
         match self {
+            Self::Anthropic(provider) => provider.model(),
             Self::OpenAI(provider) => provider.model(),
             Self::Nvidia(provider) => provider.model(),
             Self::Gemini(provider) => provider.model(),
@@ -101,6 +106,7 @@ impl ProviderAdapter {
         request: &ProviderCompletionRequest,
     ) -> Result<ProviderInvocationResponse> {
         match self {
+            Self::Anthropic(provider) => provider.complete(request).await,
             Self::OpenAI(provider) => provider.complete(request).await,
             Self::Nvidia(provider) => provider.complete(request).await,
             Self::Gemini(provider) => provider.complete(request).await,
@@ -113,6 +119,7 @@ impl ProviderAdapter {
         input: &TranscriptionInput,
     ) -> Result<ProviderInvocationResponse> {
         match self {
+            Self::Anthropic(provider) => provider.transcribe(input).await,
             Self::OpenAI(provider) => provider.transcribe(input).await,
             Self::Nvidia(provider) => provider.transcribe(input).await,
             Self::Gemini(provider) => provider.transcribe(input).await,
@@ -122,6 +129,7 @@ impl ProviderAdapter {
 
     pub async fn health(&self, timeout_seconds: Option<u64>) -> Result<ProviderHealth> {
         match self {
+            Self::Anthropic(provider) => provider.health(timeout_seconds).await,
             Self::OpenAI(provider) => provider.health(timeout_seconds).await,
             Self::Nvidia(provider) => provider.health(timeout_seconds).await,
             Self::Gemini(provider) => provider.health(timeout_seconds).await,
@@ -145,6 +153,9 @@ pub fn build_adapter(client: Client, profile: &ProviderProfile) -> Result<Provid
         "nvidia" => Ok(ProviderAdapter::Nvidia(OpenAIProvider::new_nvidia(
             client, profile,
         )?)),
+        "anthropic" => Ok(ProviderAdapter::Anthropic(AnthropicProvider::new(
+            client, profile,
+        )?)),
         "gemini" => Ok(ProviderAdapter::Gemini(GeminiProvider::new(
             client, profile,
         )?)),
@@ -162,6 +173,7 @@ pub fn normalize_provider_type(raw: &str) -> String {
     match cleaned.as_str() {
         "chatgpt" | "gpt" => "openai".to_string(),
         "google" => "gemini".to_string(),
+        "claude" => "anthropic".to_string(),
         "nim" | "nvidia_nim" => "nvidia".to_string(),
         other => other.to_string(),
     }

@@ -55,19 +55,30 @@ pub struct AppliedCapabilities {
 ///
 /// Defaults: the OpenAI-compatible adapters (`openai`, which also serves
 /// local llama.cpp, and `nvidia`) have native tools; `openai` also has
-/// `json_schema`. `gemini` and `ollama` (which uses `/api/generate`) have
-/// neither and keep the text emulation. `supports_native_tools`,
-/// `supports_json_schema` and `supports_thinking` on a provider profile
-/// override the defaults; an override cannot add a feature the adapter does
-/// not implement. `GAIL_NATIVE_TOOLS=0` and `GAIL_NATIVE_JSON_SCHEMA=0` turn
-/// the native paths off estate-wide.
+/// `json_schema`. The `anthropic` adapter translates tools, `json_schema`
+/// and thinking to the Messages API, so it has all three. `gemini` and
+/// `ollama` (which uses `/api/generate`) have neither and keep the text
+/// emulation. `supports_native_tools`, `supports_json_schema` and
+/// `supports_thinking` on a provider profile override the defaults; an
+/// override cannot add a feature the adapter does not implement.
+/// `GAIL_NATIVE_TOOLS=0` and `GAIL_NATIVE_JSON_SCHEMA=0` turn the native
+/// paths off estate-wide.
 pub fn provider_capabilities(profile: &ProviderProfile) -> ProviderCapabilities {
     let provider = normalize_provider_type(profile.provider_type.as_str());
+    let model = profile.model.as_deref().unwrap_or_default();
+    if provider == "anthropic" {
+        return ProviderCapabilities {
+            native_tools: env_bool("GAIL_NATIVE_TOOLS", true)
+                && profile.supports_native_tools.unwrap_or(true),
+            json_schema: env_bool("GAIL_NATIVE_JSON_SCHEMA", true)
+                && profile.supports_json_schema.unwrap_or(true),
+            thinking: profile.supports_thinking.unwrap_or(true),
+        };
+    }
     let openai_compatible = matches!(provider.as_str(), "openai" | "nvidia");
     if !openai_compatible {
         return ProviderCapabilities::default();
     }
-    let model = profile.model.as_deref().unwrap_or_default();
     ProviderCapabilities {
         native_tools: env_bool("GAIL_NATIVE_TOOLS", true)
             && profile.supports_native_tools.unwrap_or(true),

@@ -14,7 +14,8 @@
 //!
 //! * exactly a configured provider endpoint: a `providers[].base_url`, the
 //!   implicit Ollama local fallback, or a provider's built-in default
-//!   (`https://api.openai.com/v1`, `https://integrate.api.nvidia.com/v1`);
+//!   (`https://api.openai.com/v1`, `https://integrate.api.nvidia.com/v1`,
+//!   `https://api.anthropic.com`);
 //! * under an entry of `security.allowed_request_endpoints`. The scheme,
 //!   host and port must be equal, and the path must equal the entry's path or
 //!   sit below it on a `/` segment boundary.
@@ -42,6 +43,7 @@ use crate::{
     config::GailConfig,
     errors::{GailError, Result},
     providers::{
+        anthropic::ANTHROPIC_DEFAULT_BASE_URL,
         normalize_provider_type,
         openai::{NVIDIA_DEFAULT_BASE_URL, OPENAI_DEFAULT_BASE_URL},
     },
@@ -235,6 +237,7 @@ impl RequestEndpointPolicy {
         }
         add("openai", OPENAI_DEFAULT_BASE_URL);
         add("nvidia", NVIDIA_DEFAULT_BASE_URL);
+        add("anthropic", ANTHROPIC_DEFAULT_BASE_URL);
         add("ollama", ollama_fallback_base_url);
 
         let mut allowed = Vec::new();

@@ -552,12 +552,24 @@ pub async fn schedule_validation_now(dsn: &str) -> Result<u64, tokio_postgres::E
         .await
 }
 
+/// The trainer's excluded providers, normalised for the SQL filter
+/// (`trainer.exclude_providers`).
+fn excluded_training_providers(providers: &[String]) -> Vec<String> {
+    providers
+        .iter()
+        .map(|provider| crate::providers::normalize_provider_type(provider))
+        .filter(|provider| !provider.is_empty())
+        .collect()
+}
+
 pub async fn fetch_pending_training(
     dsn: &str,
     batch_size: usize,
     include_degraded: bool,
+    exclude_providers: &[String],
 ) -> Result<Vec<LedgerInteraction>, tokio_postgres::Error> {
     let client = connect_client(dsn).await?;
+    let excluded = excluded_training_providers(exclude_providers);
     let status_filter = if include_degraded {
         "status IN ('ok', 'degraded')"
     } else {
@@ -591,6 +603,7 @@ pub async fn fetch_pending_training(
           AND (next_train_at IS NULL OR next_train_at <= now())
           AND COALESCE(response_text, '') <> ''
           AND {status_filter}
+          AND NOT (lower(COALESCE(provider_resolved, provider_requested, '')) = ANY($2))
         -- Retries represent already-spent training work and must not be
         -- starved by a continuous stream of new interactions.
         ORDER BY
@@ -600,7 +613,7 @@ pub async fn fetch_pending_training(
         "#
     );
     let rows = client
-        .query(query.as_str(), &[&(batch_size as i64)])
+        .query(query.as_str(), &[&(batch_size as i64), &excluded])
         .await?;
     Ok(rows
         .into_iter()

@@ -98,6 +98,18 @@ providers:
     specialties: ["research", "long_context", "reasoning", "code"]
     weight: 0.22
     source: "example"
+  # Claude joins gail-auto orchestration only with a profile like this one.
+  # Without it, Claude is still reached through POST /v1/messages or an
+  # explicit `anthropic/<model>` or `claude-*` model name, using
+  # ANTHROPIC_API_KEY.
+  # - name: "AnthropicClaude"
+  #   provider: anthropic
+  #   model: "claude-opus-5-5"
+  #   api_key: "${ANTHROPIC_API_KEY}"
+  #   roles: ["planner", "reviewer", "assistant"]
+  #   specialties: ["planning", "review", "code", "reasoning"]
+  #   weight: 0.2
+  #   source: "example"
   - name: "NVIDIAMiniMaxPlanner"
     provider: nvidia
     model: "${GAIL_NVIDIA_MINIMAX_MODEL}"
@@ -250,6 +262,8 @@ trainer:
   min_samples: 128
   max_samples_per_snapshot: 1024
   include_degraded: false
+  # Ledger rows from these providers never become training data.
+  exclude_providers: ["anthropic"]
   max_attempts: 6
   retry_backoff_seconds: 300
   recover_infrastructure_failures: false

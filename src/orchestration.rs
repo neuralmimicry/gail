@@ -838,6 +838,11 @@ impl GailService {
         &self.inner.config
     }
 
+    /// The shared outbound HTTP client.
+    pub fn http_client(&self) -> &Client {
+        &self.inner.client
+    }
+
     pub fn governance(&self) -> &crate::governance::Governance {
         &self.inner.governance
     }
@@ -4249,7 +4254,7 @@ impl GailService {
         Value::Null
     }
 
-    async fn spawn_aarnn_mirror(
+    pub(crate) async fn spawn_aarnn_mirror(
         &self,
         exchange: AarnnMirrorExchange,
     ) -> Option<oneshot::Receiver<crate::models::AarnnMirrorInvocationTrace>> {
@@ -4274,7 +4279,7 @@ impl GailService {
         bridge.enqueue(exchange, true).await
     }
 
-    async fn await_aarnn_mirror_task(
+    pub(crate) async fn await_aarnn_mirror_task(
         &self,
         task: Option<oneshot::Receiver<crate::models::AarnnMirrorInvocationTrace>>,
     ) -> Option<crate::models::AarnnMirrorInvocationTrace> {
@@ -4328,7 +4333,7 @@ impl GailService {
         })
     }
 
-    async fn run_aarnn_output_mirror(
+    pub(crate) async fn run_aarnn_output_mirror(
         &self,
         request_id: &str,
         conversation_id: &str,
@@ -4364,7 +4369,7 @@ impl GailService {
         .await
     }
 
-    fn build_aarnn_exchange(
+    pub(crate) fn build_aarnn_exchange(
         &self,
         request_id: &str,
         conversation_id: &str,
@@ -4399,7 +4404,7 @@ impl GailService {
         }
     }
 
-    async fn record_llm_interaction(&self, mut record: LlmLedgerRecord) {
+    pub(crate) async fn record_llm_interaction(&self, mut record: LlmLedgerRecord) {
         // Aria owns the redacted decision audit. Assessment prompts must not enter
         // Gail's content logs, comparative validation or asynchronous training ledger.
         // Teacher answers must never become training data themselves.
@@ -6788,6 +6793,10 @@ pub(crate) fn provider_profile_is_usable(profile: &ProviderProfile) -> bool {
         "nvidia" => {
             has_usable_value(profile.api_key.as_deref())
                 || env_has_usable_value(&["NVIDIA_API_KEY"])
+        }
+        "anthropic" => {
+            has_usable_value(profile.api_key.as_deref())
+                || env_has_usable_value(&[crate::providers::anthropic::ANTHROPIC_API_KEY_ENV])
         }
         "gemini" => {
             has_usable_value(profile.api_key.as_deref())
