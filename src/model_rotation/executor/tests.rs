@@ -2,11 +2,13 @@ use std::sync::{Arc, Mutex};
 
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path, query_param},
+    matchers::{body_string_contains, header, method, path, query_param},
 };
 
 use super::*;
 use crate::model_rotation::{
+    eval::{EVAL_SET_ID, TASKS, reference_answer},
+    facts::{GpuFacts, LlamaCppFacts, StorageFacts},
     gguf::synthetic_gguf,
     planner::{Budget, EstimateBasis, ResidentEstimate},
 };
@@ -72,6 +74,66 @@ fn smoke_ok() -> ResponseTemplate {
     }))
 }
 
+/// Answer Gail's eval set on `server`: correctly, except the tasks listed in
+/// `wrong`, at `tokens_per_second`.
+async fn answer_eval(server: &MockServer, tokens_per_second: f64, wrong: &[&str]) {
+    for task in TASKS {
+        let content = if wrong.contains(&task.id) {
+            "no idea"
+        } else {
+            reference_answer(task.id)
+        };
+        let marker: String = task
+            .prompt
+            .lines()
+            .next()
+            .unwrap()
+            .chars()
+            .take(24)
+            .collect();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains(marker))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"content": content}}],
+                "timings": {"predicted_per_second": tokens_per_second, "prompt_per_second": 40.0},
+            })))
+            .mount(server)
+            .await;
+    }
+}
+
+fn host_facts() -> HostFacts {
+    HostFacts {
+        measured_at: "2026-12-23T00:00:00Z".to_string(),
+        measured_at_unix: now_unix(),
+        mem_total_gib: Some(125.7),
+        mem_available_gib: Some(100.0),
+        disk_free_gib: Some(300.0),
+        storage: StorageFacts {
+            class: StorageClass::Nvme,
+            ..StorageFacts::default()
+        },
+        llama_cpp: LlamaCppFacts {
+            build: Some(13141),
+            ..LlamaCppFacts::default()
+        },
+        ..HostFacts::default()
+    }
+}
+
+fn fresh_eval(alias: &str, score: f64) -> EvalSummary {
+    EvalSummary {
+        eval_set: EVAL_SET_ID.to_string(),
+        alias: alias.to_string(),
+        score,
+        passed: 8,
+        total: 8,
+        measured_at_unix: now_unix(),
+        ..EvalSummary::default()
+    }
+}
+
 impl Fixture {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -129,12 +191,24 @@ impl Fixture {
                 kv_cache_gib: 2.0,
                 ram_gib: 22.0,
                 vram_gib: 0.0,
+                paged_from_disk_gib: 0.0,
             },
             extra_args: Vec::new(),
+            gguf_architecture: None,
+            min_llama_cpp_build: None,
+            params_b: Some(35.0),
+            active_params_b: Some(3.0),
+            placement: None,
+            speed: None,
+            intelligence: None,
         }
     }
 
     fn write_plan(&self, mode: RotationMode, unique_tier: bool) {
+        self.write_plan_with(mode, unique_tier, self.desired());
+    }
+
+    fn write_plan_with(&self, mode: RotationMode, unique_tier: bool, desired: DesiredModel) {
         let plan = RotationPlan {
             schema: crate::model_rotation::PLAN_SCHEMA.to_string(),
             plan_id: "plan1".to_string(),
@@ -153,14 +227,21 @@ impl Fixture {
                 reason: "fits".to_string(),
                 current_model: Some("qwen3.5:9b".to_string()),
                 current_generation: None,
-                desired: Some(self.desired()),
+                desired: Some(desired),
                 budget: Budget {
                     ram_gib: 33.0,
                     vram_gib: 0.0,
                     disk_free_gib: 80.0,
+                    basis: Default::default(),
                 },
                 considered: Vec::new(),
+                capacity: None,
+                action_items: Vec::new(),
+                blocked_by: None,
+                routing: None,
+                comparison: Vec::new(),
             }],
+            notes: Vec::new(),
         };
         fs::write(
             self.root.join("plan.json"),
@@ -170,6 +251,15 @@ impl Fixture {
     }
 
     fn executor(&self, mode: RotationMode, mem_available_gib: f64) -> Executor {
+        self.executor_with(mode, mem_available_gib, host_facts())
+    }
+
+    fn executor_with(
+        &self,
+        mode: RotationMode,
+        mem_available_gib: f64,
+        facts: HostFacts,
+    ) -> Executor {
         let config = ModelRotationConfig {
             plan_path: self.root.join("plan.json").display().to_string(),
             status_dir: self.root.join("status").display().to_string(),
@@ -199,6 +289,7 @@ impl Fixture {
             token: Some("test-token".to_string()),
             service_base: self.production.uri(),
             mem_available: Box::new(move || Some(mem_available_gib)),
+            collect_facts: Arc::new(move |_| facts.clone()),
             health_poll: Duration::from_millis(20),
         }
     }
@@ -234,6 +325,26 @@ impl Fixture {
     fn status(&self) -> HostStatus {
         serde_json::from_slice(&fs::read(self.root.join("status/qc00.json")).unwrap()).unwrap()
     }
+
+    /// A previous run's status (carried baselines and failures).
+    fn previous(&self, status: HostStatus) {
+        fs::create_dir_all(self.root.join("status")).unwrap();
+        fs::write(
+            self.root.join("status/qc00.json"),
+            serde_json::to_vec(&status).unwrap(),
+        )
+        .unwrap();
+    }
+
+    async fn chat_requests(&self, server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.url.path() == "/v1/chat/completions")
+            .count()
+    }
 }
 
 #[tokio::test]
@@ -253,6 +364,14 @@ async fn plan_only_reports_without_downloading_or_launching() {
     assert!(!fixture.root.join("models").exists());
     assert!(fixture.launches.lock().unwrap().is_empty());
     assert_eq!(fixture.status().state, "planned", "status file written");
+    // Facts are measured on every run; plan_only never loads production.
+    let facts = status.facts.as_ref().unwrap();
+    assert_eq!(facts.mem_total_gib, Some(125.7));
+    assert_eq!(
+        facts.current.as_ref().unwrap().models,
+        vec!["qwen3.5:9b".to_string()]
+    );
+    assert_eq!(fixture.chat_requests(&fixture.production).await, 0);
 }
 
 #[tokio::test]
@@ -260,21 +379,26 @@ async fn canary_mode_downloads_verifies_and_canaries_without_touching_the_unit()
     let fixture = Fixture::new().await;
     fixture.write_plan(RotationMode::Canary, false);
     fixture.production_serves(&["qwen3.5:9b"]).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(smoke_ok())
-        .mount(&fixture.canary)
-        .await;
+    answer_eval(&fixture.production, 9.0, &["code_trace"]).await;
+    answer_eval(&fixture.canary, 18.5, &[]).await;
     let executor = fixture.executor(RotationMode::Rotate, 100.0);
     let (outcome, status) = executor.run_once().await;
     assert_eq!(outcome, Outcome::Done, "{status:?}");
     assert_eq!(status.state, "canary_passed");
     assert_eq!(status.architecture.as_deref(), Some("qwen4_moe"));
+    // The incumbent's baseline was measured on the production unit.
+    let incumbent = status.incumbent_eval.as_ref().unwrap();
+    assert_eq!(incumbent.alias, "qwen3.5:9b");
+    assert_eq!(incumbent.score, 0.875);
+    assert_eq!(status.usable, Some(true));
     let canary = status.canary.unwrap();
-    assert!(canary.passed && canary.side_by_side && canary.json_ok);
+    assert!(canary.passed && canary.side_by_side && canary.json_ok && canary.usable);
     assert_eq!(canary.tokens_per_second, Some(18.5));
+    assert_eq!(canary.prompt_tokens_per_second, Some(40.0));
+    assert_eq!(canary.eval.as_ref().unwrap().score, 1.0);
+    assert!(canary.mmap, "NVMe: the canary runs with mmap, as production");
     let launches = fixture.launches.lock().unwrap();
-    assert!(launches[0].contains(&"--no-mmap".to_string()));
+    assert!(!launches[0].contains(&"--no-mmap".to_string()));
     assert!(launches[0].contains(&"qwen4:35b-a3b".to_string()));
     assert!(
         fixture.service.writes.lock().unwrap().is_empty(),
@@ -306,29 +430,117 @@ async fn failed_canary_keeps_the_incumbent() {
     let (outcome, status) = executor.run_once().await;
     assert_eq!(outcome, Outcome::Unhealthy);
     assert_eq!(status.state, "canary_failed");
+    assert_eq!(status.canary.as_ref().unwrap().failure.as_deref(), Some("json"));
     assert!(fixture.service.writes.lock().unwrap().is_empty());
     assert_eq!(*fixture.service.restarts.lock().unwrap(), 0);
+    // Remembered, so the planner waits for a new revision.
+    let failed = &fixture.status().failed_candidates;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].kind, "canary_failed");
+    assert_eq!(failed[0].revision.as_deref(), Some("rev1"));
+    // A second failure replaces, not duplicates, the entry.
+    let (_, status) = fixture
+        .executor(RotationMode::Rotate, 100.0)
+        .run_once()
+        .await;
+    assert_eq!(status.failed_candidates.len(), 1);
 }
 
 #[tokio::test]
-async fn slow_canary_fails_the_tokens_per_second_floor() {
+async fn a_slow_canary_passes_and_is_only_marked_unusable() {
     let fixture = Fixture::new().await;
     fixture.write_plan(RotationMode::Canary, false);
     fixture.production_serves(&["qwen3.5:9b"]).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{"message": {"content": "{\"ok\": true, \"n\": 7}"}}],
-            "timings": {"predicted_per_second": 0.4},
-        })))
-        .mount(&fixture.canary)
+    answer_eval(&fixture.canary, 0.3, &[]).await;
+    let (outcome, status) = fixture
+        .executor(RotationMode::Canary, 100.0)
+        .run_once()
         .await;
+    assert_eq!(outcome, Outcome::Done, "{status:?}");
+    assert_eq!(status.state, "canary_passed");
+    let canary = status.canary.unwrap();
+    assert!(canary.passed);
+    assert!(!canary.usable);
+    assert!(canary.detail.contains("routing floor"), "{}", canary.detail);
+    assert!(status.failed_candidates.is_empty());
+}
+
+#[tokio::test]
+async fn an_eval_regression_fails_the_canary() {
+    let fixture = Fixture::new().await;
+    fixture.previous(HostStatus {
+        host: "qc00".to_string(),
+        incumbent_eval: Some(fresh_eval("qwen3.5:9b", 1.0)),
+        ..HostStatus::default()
+    });
+    fixture.write_plan(RotationMode::Canary, false);
+    fixture.production_serves(&["qwen3.5:9b"]).await;
+    // 0.625: above the 0.5 floor, more than 0.15 below the incumbent.
+    answer_eval(&fixture.canary, 20.0, &["unit_price", "trading_advisory"]).await;
     let (outcome, status) = fixture
         .executor(RotationMode::Canary, 100.0)
         .run_once()
         .await;
     assert_eq!(outcome, Outcome::Unhealthy);
-    assert!(status.detail.contains("below"), "{}", status.detail);
+    assert_eq!(status.state, "canary_failed");
+    let canary = status.canary.as_ref().unwrap();
+    assert_eq!(canary.failure.as_deref(), Some("eval_regression"));
+    assert_eq!(canary.eval.as_ref().unwrap().score, 0.625);
+    assert_eq!(
+        fixture.chat_requests(&fixture.production).await,
+        0,
+        "a fresh baseline is reused"
+    );
+    assert_eq!(status.failed_candidates.len(), 1);
+}
+
+#[tokio::test]
+async fn hdd_hosts_canary_without_mmap() {
+    let fixture = Fixture::new().await;
+    fixture.write_plan(RotationMode::Canary, false);
+    fixture.production_serves(&["qwen3.5:9b"]).await;
+    answer_eval(&fixture.canary, 12.0, &[]).await;
+    let mut facts = host_facts();
+    facts.storage.class = StorageClass::Hdd;
+    let (outcome, status) = fixture
+        .executor_with(RotationMode::Canary, 100.0, facts)
+        .run_once()
+        .await;
+    assert_eq!(outcome, Outcome::Done, "{status:?}");
+    assert!(!status.canary.unwrap().mmap);
+    assert!(fixture.launches.lock().unwrap()[0].contains(&"--no-mmap".to_string()));
+}
+
+#[tokio::test]
+async fn a_canary_runs_on_the_cpu_when_production_holds_the_vram() {
+    let fixture = Fixture::new().await;
+    let mut desired = fixture.desired();
+    desired.estimate.ram_gib = 16.0;
+    desired.estimate.vram_gib = 7.5;
+    desired.extra_args = vec!["-ngl".into(), "999".into(), "--n-cpu-moe".into(), "36".into()];
+    fixture.write_plan_with(RotationMode::Canary, false, desired);
+    fixture.production_serves(&["qwen3.5:9b"]).await;
+    answer_eval(&fixture.canary, 3.0, &[]).await;
+    let mut facts = host_facts();
+    facts.gpus = vec![GpuFacts {
+        name: "NVIDIA GeForce RTX 3060".to_string(),
+        vram_total_gib: 12.0,
+        vram_free_gib: 5.0,
+        ..GpuFacts::default()
+    }];
+    let (outcome, status) = fixture
+        .executor_with(RotationMode::Canary, 100.0, facts)
+        .run_once()
+        .await;
+    assert_eq!(outcome, Outcome::Done, "{status:?}");
+    let canary = status.canary.unwrap();
+    assert!(canary.cpu_only && canary.passed && canary.usable);
+    let launch = fixture.launches.lock().unwrap()[0].clone();
+    assert!(
+        launch.windows(2).any(|pair| pair == ["-ngl", "0"]),
+        "{launch:?}"
+    );
+    assert!(!launch.contains(&"--n-cpu-moe".to_string()));
 }
 
 #[tokio::test]
@@ -337,11 +549,7 @@ async fn gate_refuses_without_failover() {
     fixture.write_plan(RotationMode::Rotate, false);
     fixture.production_serves(&["qwen3.5:9b"]).await;
     fixture.gate(true, false).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(smoke_ok())
-        .mount(&fixture.canary)
-        .await;
+    answer_eval(&fixture.canary, 18.5, &[]).await;
     let (outcome, status) = fixture
         .executor(RotationMode::Rotate, 100.0)
         .run_once()
@@ -358,11 +566,7 @@ async fn busy_endpoint_and_held_lock_defer_the_swap() {
     fixture.write_plan(RotationMode::Rotate, false);
     fixture.production_serves(&["qwen3.5:9b"]).await;
     fixture.gate(false, true).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(smoke_ok())
-        .mount(&fixture.canary)
-        .await;
+    answer_eval(&fixture.canary, 18.5, &[]).await;
     let (outcome, _) = fixture
         .executor(RotationMode::Rotate, 100.0)
         .run_once()
@@ -400,11 +604,7 @@ async fn failed_health_after_the_swap_rolls_back() {
         .mount(&fixture.production)
         .await;
     fixture.gate(true, true).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(smoke_ok())
-        .mount(&fixture.canary)
-        .await;
+    answer_eval(&fixture.canary, 18.5, &[]).await;
     let (outcome, status) = fixture
         .executor(RotationMode::Rotate, 100.0)
         .run_once()
@@ -430,6 +630,7 @@ async fn failed_health_after_the_swap_rolls_back() {
         "previous drop-in restored"
     );
     assert_eq!(*fixture.service.restarts.lock().unwrap(), 2);
+    assert_eq!(status.failed_candidates[0].kind, "rolled_back");
 }
 
 #[tokio::test]
@@ -458,11 +659,7 @@ async fn healthy_swap_rotates_the_unit() {
         .mount(&fixture.production)
         .await;
     fixture.gate(true, true).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(smoke_ok())
-        .mount(&fixture.canary)
-        .await;
+    answer_eval(&fixture.canary, 18.5, &[]).await;
     let (outcome, status) = fixture
         .executor(RotationMode::Rotate, 100.0)
         .run_once()
@@ -538,6 +735,163 @@ async fn refuses_a_llama_cpp_build_without_the_architecture() {
     assert_eq!(outcome, Outcome::Refused);
     assert_eq!(status.state, "refused_llama_cpp");
     assert!(status.detail.contains("PR 33626"), "{}", status.detail);
+}
+
+#[tokio::test]
+async fn a_slow_swap_is_kept_not_rolled_back() {
+    let fixture = Fixture::new().await;
+    fixture.write_plan(RotationMode::Rotate, false);
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "qwen3.5:9b"}]})),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&fixture.production)
+        .await;
+    fixture.production_serves(&["qwen4:35b-a3b"]).await;
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&fixture.production)
+        .await;
+    answer_eval(&fixture.production, 0.2, &[]).await;
+    fixture.gate(true, true).await;
+    answer_eval(&fixture.canary, 0.2, &[]).await;
+    let (outcome, status) = fixture
+        .executor(RotationMode::Rotate, 100.0)
+        .run_once()
+        .await;
+    assert_eq!(outcome, Outcome::Done, "{status:?}");
+    assert_eq!(status.state, "rotated");
+    assert_eq!(status.usable, Some(false));
+    assert!(status.detail.contains("not a rollback"), "{}", status.detail);
+    assert_eq!(fixture.service.writes.lock().unwrap().len(), 1, "no rollback");
+}
+
+#[tokio::test]
+async fn an_in_place_eval_failure_rolls_back() {
+    let fixture = Fixture::new().await;
+    fixture.previous(HostStatus {
+        host: "qc00".to_string(),
+        incumbent_eval: Some(fresh_eval("qwen3.5:9b", 0.875)),
+        ..HostStatus::default()
+    });
+    fixture.write_plan(RotationMode::Rotate, false);
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "qwen3.5:9b"}]})),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&fixture.production)
+        .await;
+    fixture.production_serves(&["qwen4:35b-a3b"]).await;
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&fixture.production)
+        .await;
+    // After the swap the new model answers only the JSON task.
+    answer_eval(
+        &fixture.production,
+        15.0,
+        &[
+            "arithmetic_duration",
+            "unit_price",
+            "ordering",
+            "code_trace",
+            "code_json_array",
+            "trading_advisory",
+        ],
+    )
+    .await;
+    fixture.gate(true, true).await;
+    // Too little memory for a side-by-side canary: the swap checks in place.
+    let (outcome, status) = fixture
+        .executor(RotationMode::Rotate, 10.0)
+        .run_once()
+        .await;
+    assert_eq!(outcome, Outcome::Unhealthy, "{status:?}");
+    assert_eq!(status.state, "rolled_back");
+    assert!(status.detail.contains("eval"), "{}", status.detail);
+    assert_eq!(fixture.launches.lock().unwrap().len(), 0);
+    assert_eq!(status.failed_candidates[0].kind, "rolled_back");
+}
+
+#[tokio::test]
+async fn refuses_before_downloading_when_the_build_lacks_the_gguf_architecture() {
+    let fixture = Fixture::new().await;
+    let mut desired = fixture.desired();
+    desired.gguf_architecture = Some("qwen4exp".to_string());
+    desired.min_llama_cpp_build = Some(13141);
+    fixture.write_plan_with(RotationMode::Canary, false, desired);
+    fixture.production_serves(&["qwen3.5:9b"]).await;
+    let mut facts = host_facts();
+    facts.llama_cpp.build = Some(11670);
+    let (outcome, status) = fixture
+        .executor_with(RotationMode::Canary, 100.0, facts)
+        .run_once()
+        .await;
+    assert_eq!(outcome, Outcome::Refused);
+    assert_eq!(status.state, "refused_llama_cpp");
+    assert!(status.detail.contains("b11670"), "{}", status.detail);
+    assert!(status.detail.contains(">= b13141"), "{}", status.detail);
+    assert!(status.detail.contains("never builds"), "{}", status.detail);
+    assert!(
+        fixture
+            .hub
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "nothing downloaded"
+    );
+    assert!(fixture.launches.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_status_is_reported_to_gail() {
+    let fixture = Fixture::new().await;
+    fixture.write_plan(RotationMode::PlanOnly, false);
+    fixture.production_serves(&["qwen3.5:9b"]).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/model-rotation/status"))
+        .and(header("authorization", "Bearer test-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"stored": true})))
+        .expect(1)
+        .mount(&fixture.gail)
+        .await;
+    let (outcome, _) = fixture
+        .executor(RotationMode::Rotate, 100.0)
+        .run_once()
+        .await;
+    assert_eq!(outcome, Outcome::Done);
+    let requests = fixture.gail.received_requests().await.unwrap();
+    let body: HostStatus = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(body.host, "qc00");
+    assert_eq!(body.facts.unwrap().mem_total_gib, Some(125.7));
+}
+
+#[test]
+fn sanitize_bounds_reported_statuses() {
+    let mut status = HostStatus {
+        detail: "x".repeat(10_000),
+        served_models: vec!["m".to_string(); 100],
+        canary: Some(CanaryReport {
+            resident_gib: Some(f64::NAN),
+            ..CanaryReport::default()
+        }),
+        failed_candidates: vec![FailedCandidate::default(); 40],
+        ..HostStatus::default()
+    };
+    status.sanitize();
+    assert_eq!(status.detail.len(), 2000);
+    assert_eq!(status.served_models.len(), 16);
+    assert_eq!(status.canary.unwrap().resident_gib, None);
+    assert_eq!(status.failed_candidates.len(), MAX_FAILED_CANDIDATES);
 }
 
 #[test]

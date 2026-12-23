@@ -6,11 +6,27 @@
 //!
 //! * `plan_only` – report only.
 //! * `canary` – download + verify, check the llama.cpp build knows the
-//!   architecture, run a side-by-side canary `llama-server` and smoke-test it.
+//!   architecture, run a side-by-side canary `llama-server` and put it
+//!   through Gail's eval set ([`eval`]).
 //! * `rotate` – as canary, then, holding the shared service-hook lock and
 //!   with Gail's quiet/failover gate open, write a systemd drop-in for the
-//!   unit, `try-restart` it, health-check and smoke-test it, and roll back on
-//!   any failure.
+//!   unit, `try-restart` it, health-check and check it, and roll back on a
+//!   functional failure.
+//!
+//! Only functional failures fail a canary or roll a swap back: the model
+//! does not load, fails the chat/JSON check, scores below
+//! `policy.min_quality_score`, or scores more than
+//! `policy.max_quality_regression` below the incumbent on this host. Speed
+//! never does: a slow model is reported (`usable`) so Gail routes around
+//! it, and the newer model stays.
+//!
+//! Every run measures the host ([`facts`]), keeps the incumbent's eval
+//! baseline fresh (canary and rotate modes), writes the status file and, when
+//! `report_to_gail` is on, POSTs it to `/v1/model-rotation/status` so the
+//! planner uses live capacities.
+//!
+//! The executor never builds llama.cpp: a build that does not know the
+//! desired architecture is refused before the download.
 //!
 //! Exit codes follow the quiet-restart hooks: 0 done/nothing to do, 10 busy,
 //! 11 no failover, 12 refused, 13 unhealthy (rolled back / canary failed),
@@ -21,6 +37,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -32,8 +49,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    ModelRotationConfig, RotationExecutorConfig, RotationMode, STATUS_SCHEMA, bytes_to_gib, gguf,
-    now_rfc3339,
+    ModelRotationConfig, RotationExecutorConfig, RotationMode, STATUS_SCHEMA, StorageClass,
+    bytes_to_gib,
+    eval::{self, EvalSummary},
+    facts::{self, FactsRequest, HostFacts, ServedFacts, truncate},
+    gguf, now_rfc3339,
     planner::{DesiredModel, HostPlan, PlanAction, RotationPlan},
     write_atomic,
 };
@@ -66,18 +86,56 @@ impl Outcome {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct CanaryReport {
     /// Ran next to the production unit (false: in place, during a swap).
     pub side_by_side: bool,
+    /// Ran on the CPU only because production holds the VRAM: a
+    /// functional check, not a measurement of the planned placement.
+    pub cpu_only: bool,
+    /// Ran with mmap (resident figures show only the touched pages).
+    pub mmap: bool,
+    /// Functional pass: loaded, chat/JSON, eval floor and regression.
     pub passed: bool,
+    /// VmRSS, GiB.
     pub resident_gib: Option<f64>,
+    pub resident_anon_gib: Option<f64>,
+    pub resident_file_gib: Option<f64>,
+    pub vram_gib: Option<f64>,
+    /// Generation speed, tok/s.
     pub tokens_per_second: Option<f64>,
+    pub prompt_tokens_per_second: Option<f64>,
     pub json_ok: bool,
+    pub eval: Option<EvalSummary>,
+    /// Generation speed at or above `policy.unusable_below_tokens_per_second`
+    /// (or unknown). Routing only; never a failure.
+    pub usable: bool,
+    /// `load`, `json`, `eval_floor` or `eval_regression` when not passed.
+    pub failure: Option<String>,
     pub detail: String,
 }
 
-/// Written to `<status_dir>/<host>.json` after every run.
+/// A candidate that failed functionally on this host; the planner skips it
+/// at the same revision until `policy.retry_failed_after_seconds` passes.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FailedCandidate {
+    pub repo: String,
+    pub revision: Option<String>,
+    pub quant: String,
+    /// `canary_failed` or `rolled_back`.
+    pub kind: String,
+    pub detail: String,
+    pub at_unix: u64,
+}
+
+/// Failed candidates kept per host.
+pub const MAX_FAILED_CANDIDATES: usize = 16;
+
+/// Written to `<status_dir>/<host>.json` after every run (and POSTed to
+/// Gail when `report_to_gail` is on).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct HostStatus {
     pub schema: String,
     pub host: String,
@@ -90,12 +148,152 @@ pub struct HostStatus {
     pub detail: String,
     pub desired_alias: Option<String>,
     pub desired_repo: Option<String>,
+    pub desired_revision: Option<String>,
     pub desired_quant: Option<String>,
     pub served_models: Vec<String>,
     pub architecture: Option<String>,
     pub canary: Option<CanaryReport>,
+    /// What this host measured about itself on this run.
+    pub facts: Option<HostFacts>,
+    /// Gail's eval of the model the unit serves (the regression baseline).
+    pub incumbent_eval: Option<EvalSummary>,
+    pub failed_candidates: Vec<FailedCandidate>,
+    /// Routing usability of what the unit serves now, when measured.
+    pub usable: Option<bool>,
     pub updated_at: String,
     pub executor_version: String,
+}
+
+fn finite_gib(value: &mut Option<f64>) {
+    *value = value.filter(|value| value.is_finite() && (0.0..=65_536.0).contains(value));
+}
+
+fn sanitize_eval(eval: &mut EvalSummary) {
+    truncate(&mut eval.eval_set, 64);
+    truncate(&mut eval.alias, 200);
+    if !eval.score.is_finite() {
+        eval.score = 0.0;
+    }
+    eval.score = eval.score.clamp(0.0, 1.0);
+    finite_gib(&mut eval.generation_tps);
+    finite_gib(&mut eval.prompt_tps);
+    eval.tasks.truncate(32);
+    for task in &mut eval.tasks {
+        truncate(&mut task.id, 64);
+        truncate(&mut task.category, 64);
+        truncate(&mut task.detail, 240);
+        finite_gib(&mut task.generation_tps);
+        finite_gib(&mut task.prompt_tps);
+        if !task.weight.is_finite() {
+            task.weight = 0.0;
+        }
+        if !task.seconds.is_finite() {
+            task.seconds = 0.0;
+        }
+    }
+}
+
+impl HostStatus {
+    /// Bound sizes and drop non-finite numbers (reports arrive over HTTP).
+    pub fn sanitize(&mut self) {
+        for (value, max) in [
+            (&mut self.schema, 64),
+            (&mut self.host, 64),
+            (&mut self.state, 64),
+            (&mut self.detail, 2000),
+            (&mut self.updated_at, 64),
+            (&mut self.executor_version, 64),
+        ] {
+            truncate(value, max);
+        }
+        for value in [
+            &mut self.plan_id,
+            &mut self.desired_alias,
+            &mut self.desired_repo,
+            &mut self.desired_revision,
+            &mut self.desired_quant,
+            &mut self.architecture,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            truncate(value, 256);
+        }
+        self.served_models.truncate(16);
+        for model in &mut self.served_models {
+            truncate(model, 200);
+        }
+        if let Some(facts) = self.facts.as_mut() {
+            facts.sanitize();
+        }
+        if let Some(canary) = self.canary.as_mut() {
+            truncate(&mut canary.detail, 2000);
+            if let Some(failure) = canary.failure.as_mut() {
+                truncate(failure, 64);
+            }
+            for value in [
+                &mut canary.resident_gib,
+                &mut canary.resident_anon_gib,
+                &mut canary.resident_file_gib,
+                &mut canary.vram_gib,
+                &mut canary.tokens_per_second,
+                &mut canary.prompt_tokens_per_second,
+            ] {
+                finite_gib(value);
+            }
+            if let Some(eval) = canary.eval.as_mut() {
+                sanitize_eval(eval);
+            }
+        }
+        if let Some(eval) = self.incumbent_eval.as_mut() {
+            sanitize_eval(eval);
+        }
+        let excess = self
+            .failed_candidates
+            .len()
+            .saturating_sub(MAX_FAILED_CANDIDATES);
+        self.failed_candidates.drain(..excess);
+        for failure in &mut self.failed_candidates {
+            truncate(&mut failure.repo, 200);
+            truncate(&mut failure.quant, 32);
+            truncate(&mut failure.kind, 64);
+            truncate(&mut failure.detail, 500);
+            if let Some(revision) = failure.revision.as_mut() {
+                truncate(revision, 64);
+            }
+        }
+    }
+
+    /// Remember that `desired` failed here (replacing an older entry).
+    pub fn record_failure(&mut self, desired: &DesiredModel, kind: &str, detail: &str) {
+        self.failed_candidates.retain(|failure| {
+            !(failure.repo.eq_ignore_ascii_case(&desired.repo)
+                && failure.quant.eq_ignore_ascii_case(&desired.quant)
+                && failure.revision == desired.revision)
+        });
+        let mut detail = detail.to_string();
+        truncate(&mut detail, 500);
+        self.failed_candidates.push(FailedCandidate {
+            repo: desired.repo.clone(),
+            revision: desired.revision.clone(),
+            quant: desired.quant.clone(),
+            kind: kind.to_string(),
+            detail,
+            at_unix: now_unix(),
+        });
+        let excess = self
+            .failed_candidates
+            .len()
+            .saturating_sub(MAX_FAILED_CANDIDATES);
+        self.failed_candidates.drain(..excess);
+    }
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// Starts a canary `llama-server`. Tests substitute a fake.
@@ -337,13 +535,25 @@ fn mem_available_gib() -> Option<f64> {
         .map(|kb| kb / 1024.0 / 1024.0)
 }
 
-fn rss_gib(pid: u32) -> Option<f64> {
-    let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    text.lines()
-        .find(|line| line.starts_with("VmRSS:"))
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|kb| kb.parse::<f64>().ok())
-        .map(|kb| (kb / 1024.0 / 1024.0 * 10.0).round() / 10.0)
+/// `(VmRSS, RssAnon, RssFile)` of a process, GiB.
+fn resident(pid: u32) -> (Option<f64>, Option<f64>, Option<f64>) {
+    facts::parse_proc_status(&fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default())
+}
+
+/// VRAM a process holds, GiB (nvidia-smi; `None` without a GPU).
+fn process_vram_gib(nvidia_smi: &str, pid: u32) -> Option<f64> {
+    let output = Command::new(nvidia_smi)
+        .args([
+            "--query-compute-apps=pid,used_memory",
+            "--format=csv,noheader,nounits",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    facts::parse_nvidia_apps(&String::from_utf8_lossy(&output.stdout))
+        .get(&pid)
+        .copied()
 }
 
 fn sha256_file(path: &Path) -> io::Result<String> {
@@ -383,6 +593,8 @@ pub struct Executor {
     /// Production endpoint, default `http://127.0.0.1:<service_port>`.
     pub service_base: String,
     pub mem_available: Box<dyn Fn() -> Option<f64> + Send + Sync>,
+    /// Measures the host (blocking; tests substitute a fake).
+    pub collect_facts: Arc<dyn Fn(&FactsRequest) -> HostFacts + Send + Sync>,
     pub health_poll: Duration,
 }
 
@@ -409,6 +621,7 @@ impl Executor {
             token,
             service_base,
             mem_available: Box::new(mem_available_gib),
+            collect_facts: Arc::new(facts::collect),
             health_poll: Duration::from_secs(2),
             config: rotation,
         })
@@ -772,33 +985,220 @@ impl Executor {
             .map_err(|error| format!("gate body: {error}"))
     }
 
+    /// llama-server's Prometheus metrics (needs `--metrics`).
+    async fn metrics_text(&self, base: &str) -> Option<String> {
+        let response = self
+            .client
+            .get(format!("{base}/metrics"))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        response.text().await.ok()
+    }
+
+    /// Measure the host: memory, cgroup, disk, storage, GPUs, CPU, the
+    /// llama.cpp build and what the unit serves.
+    async fn gather_facts(
+        &self,
+        desired: Option<&DesiredModel>,
+        served: &[String],
+    ) -> Option<HostFacts> {
+        let exec = self.exec();
+        if !exec.collect_facts {
+            return None;
+        }
+        let mut architectures: Vec<String> = Vec::new();
+        if let Some(desired) = desired {
+            for arch in [&desired.gguf_architecture, &desired.architecture]
+                .into_iter()
+                .flatten()
+            {
+                if !architectures.contains(arch) {
+                    architectures.push(arch.clone());
+                }
+            }
+        }
+        let request = FactsRequest {
+            models_dir: exec.models_dir.clone(),
+            llama_server_bin: exec.llama_server_bin.clone(),
+            unit: exec.llama_service.trim_end_matches(".service").to_string(),
+            main_pid: self.service.main_pid(),
+            nvidia_smi: exec.nvidia_smi_bin.clone(),
+            architectures,
+        };
+        let collect = self.collect_facts.clone();
+        let mut facts = match tokio::task::spawn_blocking(move || collect(&request)).await {
+            Ok(facts) => facts,
+            Err(error) => {
+                tracing::warn!(%error, "model rotation: fact collection failed");
+                return None;
+            }
+        };
+        let current = facts.current.get_or_insert_with(ServedFacts::default);
+        current.models = served.to_vec();
+        if let Some(text) = self.metrics_text(&self.service_base).await {
+            let (generation, prompt, predicted, prompt_total) = facts::parse_llama_metrics(&text);
+            current.generation_tps = generation;
+            current.prompt_tps = prompt;
+            current.tokens_predicted_total = predicted;
+            current.prompt_tokens_total = prompt_total;
+        }
+        if current == &ServedFacts::default() {
+            facts.current = None;
+        }
+        facts.sanitize();
+        Some(facts)
+    }
+
+    /// Storage under the models directory: measured, else the plan's view.
+    fn storage_of(status: &HostStatus, entry: &HostPlan) -> StorageClass {
+        status
+            .facts
+            .as_ref()
+            .map(|facts| facts.storage.class)
+            .filter(|class| *class != StorageClass::Unknown)
+            .or_else(|| entry.capacity.as_ref().map(|capacity| capacity.storage))
+            .unwrap_or_default()
+    }
+
+    /// Check a running endpoint: the eval set (or, with `full_eval` off or
+    /// `quality_eval` disabled, the JSON smoke test), memory and speed.
+    async fn check_endpoint(
+        &self,
+        base: &str,
+        alias: &str,
+        pid: Option<u32>,
+        incumbent: Option<&EvalSummary>,
+        full_eval: bool,
+    ) -> CanaryReport {
+        let exec = self.exec();
+        let policy = &self.config.policy;
+        let mut report = CanaryReport::default();
+        let mut notes = Vec::new();
+        if full_eval && exec.quality_eval {
+            let summary = eval::run(&self.client, base, alias, exec.eval_max_tokens).await;
+            report.json_ok = summary.json_ok();
+            report.tokens_per_second = summary.generation_tps;
+            report.prompt_tokens_per_second = summary.prompt_tps;
+            notes.push(format!(
+                "eval {:.3} ({}/{} tasks{})",
+                summary.score,
+                summary.passed,
+                summary.total,
+                if summary.errors > 0 {
+                    format!(", {} unanswered", summary.errors)
+                } else {
+                    String::new()
+                }
+            ));
+            if !report.json_ok {
+                report.failure = Some("json".to_string());
+            } else if summary.score < policy.min_quality_score {
+                report.failure = Some("eval_floor".to_string());
+                notes.push(format!(
+                    "below the {:.2} floor",
+                    policy.min_quality_score
+                ));
+            } else if let Some(incumbent) = incumbent.filter(|incumbent| incumbent.comparable())
+                && summary.score + 1e-9 < incumbent.score - policy.max_quality_regression
+            {
+                report.failure = Some("eval_regression".to_string());
+                notes.push(format!(
+                    "more than {:.2} below the incumbent's {:.3} ({})",
+                    policy.max_quality_regression, incumbent.score, incumbent.alias
+                ));
+            }
+            report.eval = Some(summary);
+        } else {
+            let (json_ok, tokens_per_second, detail) = self.smoke(base, alias).await;
+            report.json_ok = json_ok;
+            report.tokens_per_second = tokens_per_second;
+            notes.push(detail);
+            if !json_ok {
+                report.failure = Some("json".to_string());
+            }
+        }
+        if let Some(pid) = pid {
+            let (rss, anon, file) = resident(pid);
+            report.resident_gib = rss;
+            report.resident_anon_gib = anon;
+            report.resident_file_gib = file;
+            report.vram_gib = process_vram_gib(&exec.nvidia_smi_bin, pid);
+        }
+        report.passed = report.failure.is_none();
+        report.usable = report
+            .tokens_per_second
+            .is_none_or(|tps| tps >= policy.unusable_below_tokens_per_second);
+        notes.push(format!(
+            "{} tok/s generation, {} tok/s prompt: {}",
+            report
+                .tokens_per_second
+                .map(|tps| format!("{tps:.1}"))
+                .unwrap_or_else(|| "?".to_string()),
+            report
+                .prompt_tokens_per_second
+                .map(|tps| format!("{tps:.1}"))
+                .unwrap_or_else(|| "?".to_string()),
+            if report.usable {
+                "usable".to_string()
+            } else {
+                format!(
+                    "below the {:.2} tok/s routing floor, routed around (speed never fails a canary)",
+                    policy.unusable_below_tokens_per_second
+                )
+            }
+        ));
+        report.detail = notes.join("; ");
+        report
+    }
+
     async fn canary(
         &self,
         model: &Path,
         desired: &DesiredModel,
-        side_by_side: bool,
+        incumbent: Option<&EvalSummary>,
+        storage: StorageClass,
+        cpu_only: bool,
     ) -> (CanaryReport, Option<CanaryProcess>) {
         let exec = self.exec();
-        let mut args = llama_args(
-            model,
-            &desired.alias,
-            &[
-                "--host".to_string(),
-                "127.0.0.1".to_string(),
-                "--port".to_string(),
-                exec.canary_port.to_string(),
-                "-c".to_string(),
-                exec.canary_ctx_size.to_string(),
-                "--parallel".to_string(),
-                "1".to_string(),
-                // Load every weight, so RSS is the true resident footprint.
-                "--no-mmap".to_string(),
-            ],
-            &desired.extra_args,
-        );
+        let mut base_args = vec![
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "--port".to_string(),
+            exec.canary_port.to_string(),
+            "-c".to_string(),
+            exec.canary_ctx_size.to_string(),
+            "--parallel".to_string(),
+            "1".to_string(),
+        ];
+        // Storage that pages well serves lazy tables and cold experts from
+        // disk, so the canary runs as production would (mmap). Otherwise
+        // every weight is loaded and RSS is the true footprint.
+        let mmap = storage.pages_well();
+        if !mmap {
+            base_args.push("--no-mmap".to_string());
+        }
+        let placement = if cpu_only {
+            vec!["-ngl".to_string(), "0".to_string()]
+        } else {
+            desired.extra_args.clone()
+        };
+        let mut args = llama_args(model, &desired.alias, &base_args, &placement);
         if let Some(threads) = exec.canary_threads {
             args.extend(["--threads".to_string(), threads.to_string()]);
         }
+        let failed = |detail: String, failure: Option<&str>| CanaryReport {
+            side_by_side: true,
+            cpu_only,
+            mmap,
+            failure: failure.map(str::to_string),
+            detail,
+            ..CanaryReport::default()
+        };
         let mut process =
             match self
                 .launcher
@@ -806,14 +1206,7 @@ impl Executor {
             {
                 Ok(process) => process,
                 Err(error) => {
-                    return (
-                        CanaryReport {
-                            side_by_side,
-                            detail: format!("canary launch failed: {error}"),
-                            ..CanaryReport::default()
-                        },
-                        None,
-                    );
+                    return (failed(format!("canary launch failed: {error}"), None), None);
                 }
             };
         let base = process.base_url.clone();
@@ -825,36 +1218,23 @@ impl Executor {
             )
             .await
         {
-            return (
-                CanaryReport {
-                    side_by_side,
-                    detail: format!("canary {error}"),
-                    ..CanaryReport::default()
-                },
-                None,
+            return (failed(format!("canary {error}"), Some("load")), None);
+        }
+        let mut report = self
+            .check_endpoint(&base, &desired.alias, process.pid, incumbent, true)
+            .await;
+        report.side_by_side = true;
+        report.cpu_only = cpu_only;
+        report.mmap = mmap;
+        if cpu_only {
+            // CPU speed says nothing about the planned GPU placement.
+            report.usable = true;
+            report.detail = format!(
+                "{}; CPU-only functional canary (production holds the VRAM)",
+                report.detail
             );
         }
-        let (json_ok, tokens_per_second, mut detail) = self.smoke(&base, &desired.alias).await;
-        let resident_gib = process.pid.and_then(rss_gib);
-        let fast_enough = tokens_per_second.is_some_and(|tps| tps >= exec.min_tokens_per_second);
-        if json_ok && !fast_enough {
-            detail = format!(
-                "{:.1} tok/s is below the {:.1} tok/s floor",
-                tokens_per_second.unwrap_or(0.0),
-                exec.min_tokens_per_second
-            );
-        }
-        (
-            CanaryReport {
-                side_by_side,
-                passed: json_ok && fast_enough,
-                resident_gib,
-                tokens_per_second,
-                json_ok,
-                detail,
-            },
-            Some(process),
-        )
+        (report, Some(process))
     }
 
     fn base_status(
@@ -871,14 +1251,21 @@ impl Executor {
             mode,
             desired_alias: desired.map(|desired| desired.alias.clone()),
             desired_repo: desired.map(|desired| desired.repo.clone()),
+            desired_revision: desired.and_then(|desired| desired.revision.clone()),
             desired_quant: desired.map(|desired| desired.quant.clone()),
             executor_version: env!("CARGO_PKG_VERSION").to_string(),
             ..HostStatus::default()
         }
     }
 
+    fn previous_status(&self) -> Option<HostStatus> {
+        let bytes = fs::read(self.status_path()).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
     pub fn write_status(&self, status: &mut HostStatus) {
         status.updated_at = now_rfc3339();
+        status.sanitize();
         match serde_json::to_vec_pretty(status) {
             Ok(bytes) => {
                 if let Err(error) = write_atomic(&self.status_path(), &bytes) {
@@ -886,6 +1273,35 @@ impl Executor {
                 }
             }
             Err(error) => tracing::warn!(%error, "model rotation: status encode failed"),
+        }
+    }
+
+    /// POST the status to Gail, so the planner sees this host's facts.
+    /// Failures are logged only.
+    async fn report(&self, status: &HostStatus) {
+        let exec = self.exec();
+        if !exec.report_to_gail {
+            return;
+        }
+        let Some(base) = exec
+            .gail_base_url
+            .as_deref()
+            .filter(|base| !base.trim().is_empty())
+        else {
+            return;
+        };
+        let url = format!("{}/v1/model-rotation/status", base.trim_end_matches('/'));
+        match self
+            .authed(self.client.post(&url).timeout(Duration::from_secs(15)))
+            .json(status)
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => {}
+            Ok(response) => {
+                tracing::warn!(status = %response.status(), "model rotation: Gail refused the status report");
+            }
+            Err(error) => tracing::warn!(%error, "model rotation: status report failed"),
         }
     }
 
@@ -900,7 +1316,31 @@ impl Executor {
             "model rotation executor finished"
         );
         self.write_status(&mut status);
+        self.report(&status).await;
         (outcome, status)
+    }
+
+    /// Refresh the incumbent's eval baseline when it is missing, stale or
+    /// for another model (canary and rotate modes only).
+    async fn refresh_incumbent_eval(&self, status: &mut HostStatus) {
+        let exec = self.exec();
+        let Some(alias) = status.served_models.first().cloned() else {
+            return;
+        };
+        let fresh = status.incumbent_eval.as_ref().is_some_and(|eval| {
+            eval.comparable()
+                && eval.alias.eq_ignore_ascii_case(&alias)
+                && now_unix().saturating_sub(eval.measured_at_unix)
+                    <= exec.incumbent_eval_max_age_seconds
+        });
+        if fresh || !exec.quality_eval {
+            return;
+        }
+        let summary = eval::run(&self.client, &self.service_base, &alias, exec.eval_max_tokens).await;
+        // A baseline with unanswered tasks would understate the incumbent.
+        if summary.comparable() {
+            status.incumbent_eval = Some(summary);
+        }
     }
 
     async fn run_inner(&self) -> (Outcome, HostStatus) {
@@ -921,13 +1361,54 @@ impl Executor {
         };
         let mode = plan.mode.min(self.exec().mode);
         let mut status = self.base_status(Some(&plan), Some(&entry), Some(mode));
+        if let Some(previous) = self.previous_status() {
+            status.failed_candidates = previous.failed_candidates;
+            status.incumbent_eval = previous.incumbent_eval;
+        }
         status.served_models = self
             .served_models(&self.service_base)
             .await
             .unwrap_or_default();
-        let desired = match (&entry.action, &entry.desired) {
-            (PlanAction::Rotate, Some(desired)) => desired.clone(),
-            _ => {
+        let rotating = matches!(entry.action, PlanAction::Rotate);
+        let planned = entry.desired.as_ref().filter(|_| rotating);
+        status.facts = self.gather_facts(planned, &status.served_models).await;
+        if mode != RotationMode::PlanOnly {
+            self.refresh_incumbent_eval(&mut status).await;
+        }
+        // The unit's measured speed: llama-server metrics, else the eval.
+        let served_speed = status
+            .facts
+            .as_ref()
+            .and_then(|facts| facts.current.as_ref())
+            .and_then(|current| current.generation_tps)
+            .or_else(|| {
+                status
+                    .incumbent_eval
+                    .as_ref()
+                    .filter(|eval| {
+                        status
+                            .served_models
+                            .iter()
+                            .any(|served| served.eq_ignore_ascii_case(&eval.alias))
+                    })
+                    .and_then(|eval| eval.generation_tps)
+            });
+        if let Some(tps) = served_speed {
+            status.usable = Some(tps >= self.config.policy.unusable_below_tokens_per_second);
+            if let Some(facts) = status.facts.as_mut() {
+                let current = facts.current.get_or_insert_with(ServedFacts::default);
+                if current.generation_tps.is_none() {
+                    current.generation_tps = Some(tps);
+                    current.prompt_tps = status
+                        .incumbent_eval
+                        .as_ref()
+                        .and_then(|eval| eval.prompt_tps);
+                }
+            }
+        }
+        let desired = match planned {
+            Some(desired) => desired.clone(),
+            None => {
                 status.state = "keep".to_string();
                 status.detail = entry.reason.clone();
                 return (Outcome::Done, status);
@@ -947,6 +1428,42 @@ impl Executor {
             status.detail = entry.reason.clone();
             return (Outcome::Done, status);
         }
+        let bin = self.exec().llama_server_bin.clone();
+        let pull_note = desired
+            .llama_cpp_pull
+            .map(|pull| format!(" (needs llama.cpp PR {pull})"))
+            .unwrap_or_default();
+        let build_note = || {
+            let have = status
+                .facts
+                .as_ref()
+                .and_then(|facts| facts.llama_cpp.build)
+                .map(|build| format!(" b{build}"))
+                .unwrap_or_default();
+            let need = desired
+                .min_llama_cpp_build
+                .map(|build| format!("; the plan needs llama.cpp >= b{build}"))
+                .unwrap_or_default();
+            format!(
+                "{have}{need}{pull_note}: install the prebuilt llama.cpp artefact for this host (docs/model-rotation.md); the executor never builds llama.cpp"
+            )
+        };
+        // Refuse before downloading a model the build cannot load.
+        if let Some(arch) = desired.gguf_architecture.as_deref() {
+            let known = status
+                .facts
+                .as_ref()
+                .and_then(|facts| facts.llama_cpp.architectures.get(arch).copied())
+                .or_else(|| gguf::llama_build_knows_architecture(Path::new(&bin), arch).ok());
+            if known == Some(false) {
+                status.state = "refused_llama_cpp".to_string();
+                status.detail = format!(
+                    "{bin} does not know architecture `{arch}`{}",
+                    build_note()
+                );
+                return (Outcome::Refused, status);
+            }
+        }
         let model = match self.ensure_files(&desired).await {
             Ok(model) => model,
             Err((outcome, detail)) => {
@@ -962,20 +1479,13 @@ impl Executor {
         match gguf::read_architecture(&model) {
             Ok(Some(architecture)) => {
                 status.architecture = Some(architecture.clone());
-                match gguf::llama_build_knows_architecture(
-                    Path::new(&self.exec().llama_server_bin),
-                    &architecture,
-                ) {
+                match gguf::llama_build_knows_architecture(Path::new(&bin), &architecture) {
                     Ok(true) => {}
                     Ok(false) => {
                         status.state = "refused_llama_cpp".to_string();
                         status.detail = format!(
-                            "{} does not know architecture `{architecture}`{}; upgrade llama.cpp",
-                            self.exec().llama_server_bin,
-                            desired
-                                .llama_cpp_pull
-                                .map(|pull| format!(" (needs llama.cpp PR {pull})"))
-                                .unwrap_or_default()
+                            "{bin} does not know architecture `{architecture}`{}",
+                            build_note()
                         );
                         return (Outcome::Refused, status);
                     }
@@ -992,27 +1502,45 @@ impl Executor {
                 return (Outcome::Refused, status);
             }
         }
-        let needed = desired.estimate.ram_gib + self.config.memory_headroom_gib;
+        let headroom = self.config.memory_headroom_gib;
+        // Production holds its VRAM: a side-by-side canary that needs more
+        // than is free runs on the CPU, as a functional check.
+        let free_vram = status
+            .facts
+            .as_ref()
+            .and_then(HostFacts::vram_free_gib);
+        let cpu_only = desired.estimate.vram_gib > 0.05
+            && free_vram.is_some_and(|free| free < desired.estimate.vram_gib);
+        let needed = if cpu_only {
+            desired.estimate.ram_gib + desired.estimate.vram_gib + headroom
+        } else {
+            desired.estimate.ram_gib + headroom
+        };
         let side_by_side = (self.mem_available)().is_some_and(|available| available >= needed);
+        let storage = Self::storage_of(&status, &entry);
+        let incumbent = status.incumbent_eval.clone();
         let mut canary_passed_side_by_side = false;
         if side_by_side {
-            let (report, process) = self.canary(&model, &desired, true).await;
+            let (report, process) = self
+                .canary(&model, &desired, incumbent.as_ref(), storage, cpu_only)
+                .await;
             drop(process);
             let passed = report.passed;
+            let functional = report.failure.is_some();
+            let detail = report.detail.clone();
             status.canary = Some(report);
             if !passed {
                 status.state = "canary_failed".to_string();
-                status.detail = status
-                    .canary
-                    .as_ref()
-                    .map(|report| report.detail.clone())
-                    .unwrap_or_default();
+                status.detail = detail.clone();
+                if functional {
+                    status.record_failure(&desired, "canary_failed", &detail);
+                }
                 return (Outcome::Unhealthy, status);
             }
             canary_passed_side_by_side = true;
             if mode == RotationMode::Canary {
                 status.state = "canary_passed".to_string();
-                status.detail = "canary passed; mode does not allow the swap".to_string();
+                status.detail = format!("canary passed ({detail}); mode does not allow the swap");
                 return (Outcome::Done, status);
             }
         } else if mode == RotationMode::Canary || entry.unique_tier {
@@ -1080,19 +1608,24 @@ impl Executor {
             }
         };
         let dropin = render_dropin(self.exec(), &plan.plan_id, &desired);
+        // A swap without a full (GPU-placed) side-by-side eval runs the eval
+        // in place.
+        let full_eval = !canary_passed_side_by_side
+            || status.canary.as_ref().is_some_and(|canary| canary.cpu_only);
         let swap = async {
             self.service
                 .write_dropin(Some(&dropin))
-                .map_err(|error| format!("write drop-in: {error}"))?;
+                .map_err(|error| (format!("write drop-in: {error}"), None))?;
             self.service
                 .reload_and_restart()
-                .map_err(|error| format!("restart: {error}"))?;
+                .map_err(|error| (format!("restart: {error}"), None))?;
             self.wait_healthy(
                 &self.service_base,
                 Duration::from_secs(self.exec().canary_start_timeout_seconds),
                 None,
             )
-            .await?;
+            .await
+            .map_err(|error| (error, Some("load".to_string())))?;
             let served = self
                 .served_models(&self.service_base)
                 .await
@@ -1101,38 +1634,56 @@ impl Executor {
                 .iter()
                 .any(|model| model.eq_ignore_ascii_case(&desired.alias))
             {
-                return Err(format!("unit serves {served:?}, not {}", desired.alias));
-            }
-            let (json_ok, tokens_per_second, detail) =
-                self.smoke(&self.service_base, &desired.alias).await;
-            let fast_enough =
-                tokens_per_second.is_some_and(|tps| tps >= self.exec().min_tokens_per_second);
-            if !(json_ok && fast_enough) {
-                return Err(format!(
-                    "post-swap smoke: {detail} ({tokens_per_second:?} tok/s)"
+                return Err((
+                    format!("unit serves {served:?}, not {}", desired.alias),
+                    Some("load".to_string()),
                 ));
             }
-            Ok::<_, String>((served, tokens_per_second))
+            let report = self
+                .check_endpoint(
+                    &self.service_base,
+                    &desired.alias,
+                    self.service.main_pid(),
+                    incumbent.as_ref(),
+                    full_eval,
+                )
+                .await;
+            if let Some(failure) = report.failure.clone() {
+                return Err((format!("post-swap check: {}", report.detail), Some(failure)));
+            }
+            Ok::<_, (String, Option<String>)>((served, report))
         };
         match swap.await {
-            Ok((served, tokens_per_second)) => {
-                let resident = self.service.main_pid().and_then(rss_gib);
-                if !canary_passed_side_by_side {
-                    status.canary = Some(CanaryReport {
+            Ok((served, report)) => {
+                status.usable = Some(report.usable);
+                let side_by_side_report = status.canary.take();
+                status.canary = Some(match side_by_side_report {
+                    // Keep the side-by-side figures; note the live speed.
+                    Some(mut canary) if !canary.cpu_only => {
+                        canary.usable = report.usable;
+                        canary
+                    }
+                    _ => CanaryReport {
                         side_by_side: false,
-                        passed: true,
-                        resident_gib: resident,
-                        tokens_per_second,
-                        json_ok: true,
-                        detail: "in-place canary passed".to_string(),
-                    });
-                }
+                        detail: format!("in-place check passed: {}", report.detail),
+                        ..report
+                    },
+                });
                 status.served_models = served;
                 status.state = "rotated".to_string();
-                status.detail = format!("now serving {} ({})", desired.alias, desired.quant);
+                status.detail = format!(
+                    "now serving {} ({}){}",
+                    desired.alias,
+                    desired.quant,
+                    if status.usable == Some(false) {
+                        "; slower than the routing floor, so Gail routes around it (not a rollback)"
+                    } else {
+                        ""
+                    }
+                );
                 (Outcome::Done, status)
             }
-            Err(error) => {
+            Err((error, failure)) => {
                 let rollback = self
                     .service
                     .write_dropin(previous.as_deref())
@@ -1155,6 +1706,10 @@ impl Executor {
                         "NOT healthy - needs attention"
                     }
                 );
+                if failure.is_some() {
+                    let detail = status.detail.clone();
+                    status.record_failure(&desired, "rolled_back", &detail);
+                }
                 (Outcome::Unhealthy, status)
             }
         }

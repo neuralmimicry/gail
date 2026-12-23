@@ -60,12 +60,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if cli.model_rotation_dry_run {
-        let catalog = model_rotation::catalog::fetch_catalog(&config.model_rotation).await?;
-        let plan = model_rotation::planner::plan(
-            &config.model_rotation,
-            Some(&catalog),
-            &Default::default(),
-        );
+        let rotation = &config.model_rotation;
+        // Reuse the cached catalog's tensor classes, and plan from the
+        // executor reports in `status_dir` when they are readable here.
+        let previous = std::fs::read(&rotation.catalog_cache_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok());
+        let catalog = model_rotation::catalog::fetch_catalog(rotation, previous.as_ref()).await?;
+        let statuses: Vec<model_rotation::executor::HostStatus> =
+            std::fs::read_dir(&rotation.status_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| std::fs::read(entry.path()).ok())
+                .filter_map(|raw| serde_json::from_slice(&raw).ok())
+                .collect();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let observations = model_rotation::planner::Observations::from_statuses(&statuses, now);
+        let plan = model_rotation::planner::plan(rotation, Some(&catalog), &observations);
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({

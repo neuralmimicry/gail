@@ -1,10 +1,25 @@
-//! Fit planning: one desired model per endpoint, from the catalog and the
-//! host's memory and disk budget.
+//! Planning: one desired model per endpoint, from the catalog, the host's
+//! capacities and what the executors have measured.
 //!
-//! The resident estimate is conservative (every byte of every shard plus a
-//! KV allowance) unless a measured figure exists for that repo + quant, from
-//! configuration or from a canary's status file. A model that does not fit is
-//! never planned: the endpoint keeps its incumbent and the plan says why.
+//! Policy (owner directive, 23 December 2026):
+//!
+//! * **Newer is a necessity.** Within a family the newest generation that
+//!   fits a host is the desired state (with `generation_fallback`, an older
+//!   generation that is still newer than the incumbent when the newest does
+//!   not fit). A slow host is never a reason to keep an old model: speed
+//!   only shapes routing ([`RoutingHint`]) and the `llama-server` arguments.
+//! * **Measured capacities.** Executor reports ([`HostFacts`]) replace the
+//!   configured capacities while they are fresh; every figure in the plan
+//!   says whether it was measured or configured.
+//! * **Tiered fit.** With tensor classes from the GGUF headers, the fit is
+//!   planned per memory tier ([`tiering`]); otherwise it falls back to a
+//!   measured footprint or the conservative whole-file estimate.
+//! * **Builds are an action item.** A host whose llama.cpp is too old for
+//!   the desired model gets an action item; the executor refuses cleanly.
+//! * **Vendors are compared.** With more than one family configured, each
+//!   endpoint's plan carries a comparison by intelligence (Gail's own eval,
+//!   else trusted public results) and performance. Switching families is
+//!   off by default (`policy.cross_family.switch`).
 
 use std::collections::BTreeMap;
 
@@ -12,10 +27,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Generation, ModelRotationConfig, PLAN_SCHEMA, RotationEndpointConfig, RotationMode,
-    bytes_to_gib,
-    catalog::{Catalog, CatalogModel, GgufFile, GgufQuant},
-    now_rfc3339, parse_generation,
+    Generation, ModelRotationConfig, PLAN_SCHEMA, RotationEndpointConfig, RotationFamilyConfig,
+    RotationMode, StorageClass, bytes_to_gib,
+    catalog::{Catalog, CatalogModel, FamilyCatalog, GgufFile, GgufQuant},
+    eval::EvalSummary,
+    executor::{FailedCandidate, HostStatus},
+    facts::HostFacts,
+    now_rfc3339, parse_parameter_counts,
+    tiering::{self, HostResources, Placement, SpeedBasis, SpeedEstimate, round1},
 };
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -32,6 +51,21 @@ pub enum EstimateBasis {
     Conservative,
     /// A canary or operator measured the resident set.
     Measured,
+    /// Per-tier model from the GGUF tensor classes.
+    TensorModel,
+}
+
+/// Where a capacity figure came from.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Basis {
+    /// A fresh executor report from the host.
+    Measured,
+    /// `model_rotation.endpoints[]` in Gail's configuration.
+    Config,
+    /// Not known; the safe assumption was used.
+    #[default]
+    Conservative,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -44,6 +78,26 @@ pub struct ResidentEstimate {
     pub ram_gib: f64,
     /// Planned VRAM use, GiB.
     pub vram_gib: f64,
+    /// Bytes left on (non-rotational) disk and paged in on demand, GiB.
+    #[serde(default)]
+    pub paged_from_disk_gib: f64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IntelligenceSource {
+    /// Gail's fixed eval set, run by executor canaries.
+    OwnEval,
+    /// Trusted (verified) public model-card results.
+    Public,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Intelligence {
+    /// 0..1.
+    pub score: f64,
+    pub source: IntelligenceSource,
+    pub samples: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -56,11 +110,40 @@ pub struct DesiredModel {
     pub quant: String,
     pub files: Vec<GgufFile>,
     pub total_bytes: u64,
+    /// Hub architecture tag (`qwen4_moe`).
     pub architecture: Option<String>,
     pub llama_cpp_pull: Option<u32>,
     pub estimate: ResidentEstimate,
-    /// Extra `llama-server` arguments (GPU placement).
+    /// Extra `llama-server` arguments (placement, micro-batch, op offload).
     pub extra_args: Vec<String>,
+    /// `general.architecture` of the GGUF (`qwen4exp`): the name the host's
+    /// llama.cpp must know. The executor checks it before downloading.
+    #[serde(default)]
+    pub gguf_architecture: Option<String>,
+    #[serde(default)]
+    pub min_llama_cpp_build: Option<u32>,
+    #[serde(default)]
+    pub params_b: Option<f64>,
+    #[serde(default)]
+    pub active_params_b: Option<f64>,
+    #[serde(default)]
+    pub placement: Option<Placement>,
+    #[serde(default)]
+    pub speed: Option<SpeedEstimate>,
+    #[serde(default)]
+    pub intelligence: Option<Intelligence>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BudgetBasis {
+    pub ram: Basis,
+    pub vram: Basis,
+    pub disk: Basis,
+    pub storage: Basis,
+    pub llama_cpp: Basis,
+    /// Age of the executor report used, if any.
+    pub facts_age_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -68,6 +151,82 @@ pub struct Budget {
     pub ram_gib: f64,
     pub vram_gib: f64,
     pub disk_free_gib: f64,
+    #[serde(default)]
+    pub basis: BudgetBasis,
+}
+
+/// The host as the planner saw it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Capacity {
+    pub ram_total_gib: Option<f64>,
+    pub ram_available_gib: f64,
+    /// RAM the incumbent frees when it stops (anonymous memory; its page
+    /// cache already counts as available).
+    pub current_resident_gib: f64,
+    pub cgroup_cap_gib: Option<f64>,
+    pub disk_free_gib: f64,
+    pub storage: StorageClass,
+    pub gpu: bool,
+    pub vram_total_gib: f64,
+    /// Free VRAM plus what the incumbent holds.
+    pub vram_available_gib: Option<f64>,
+    pub vram_reserve_gib: f64,
+    pub pcie_gbps: Option<f64>,
+    pub cpu_model: Option<String>,
+    pub cpu_threads: Option<u32>,
+    pub llama_cpp_build: Option<u32>,
+    pub known_architectures: BTreeMap<String, bool>,
+    pub served_generation_tps: Option<f64>,
+    pub served_prompt_tps: Option<f64>,
+    pub basis: BudgetBasis,
+}
+
+/// How Gail should route to this endpoint as it serves now. Speed affects
+/// routing only, never the desired model.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RoutingHint {
+    /// False only when the *measured* generation speed (with the tuned
+    /// arguments) is below `policy.unusable_below_tokens_per_second`.
+    pub usable: bool,
+    /// Relative share for family-alias routing, 0..1.
+    pub weight_hint: f64,
+    /// Long prompts may go here (prompt speed at or above
+    /// `policy.slow_prompt_tokens_per_second`, or unknown).
+    pub prefill_heavy_ok: bool,
+    pub generation_tps: Option<f64>,
+    pub prompt_tps: Option<f64>,
+    pub basis: SpeedBasis,
+    pub reason: String,
+}
+
+/// One row of the cross-family comparison.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CandidateScore {
+    /// `current`, `pick` (this endpoint's family) or `challenger`.
+    pub role: String,
+    pub family: String,
+    pub model_id: String,
+    pub alias: String,
+    pub quant: Option<String>,
+    pub fits: bool,
+    pub intelligence: Option<Intelligence>,
+    pub generation_tps: Option<f64>,
+    /// Generation speed against `policy.target_tokens_per_second`, 0..1.
+    pub performance: Option<f64>,
+    /// `(1 - w) * intelligence + w * performance`; unknown without an
+    /// intelligence score.
+    pub combined: Option<f64>,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ActionItem {
+    /// `llama_cpp_upgrade`, `llama_cpp_unknown` or `facts_missing`.
+    pub kind: String,
+    pub detail: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -86,6 +245,19 @@ pub struct HostPlan {
     pub budget: Budget,
     /// Short notes on what was considered and rejected.
     pub considered: Vec<String>,
+    #[serde(default)]
+    pub capacity: Option<Capacity>,
+    /// Work an operator must do before the plan can complete.
+    #[serde(default)]
+    pub action_items: Vec<ActionItem>,
+    /// Set when the desired model cannot run on the host yet
+    /// (`llama_cpp`); the executor refuses until it is resolved.
+    #[serde(default)]
+    pub blocked_by: Option<String>,
+    #[serde(default)]
+    pub routing: Option<RoutingHint>,
+    #[serde(default)]
+    pub comparison: Vec<CandidateScore>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -100,6 +272,8 @@ pub struct RotationPlan {
     /// Newest runnable release per family.
     pub latest: BTreeMap<String, String>,
     pub hosts: Vec<HostPlan>,
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 impl RotationPlan {
@@ -110,44 +284,412 @@ impl RotationPlan {
     }
 }
 
-pub fn budget_for(config: &ModelRotationConfig, endpoint: &RotationEndpointConfig) -> Budget {
-    let ram = endpoint.ram_budget_gib.unwrap_or(
-        endpoint.ram_available_gib + endpoint.current_resident_gib - config.memory_headroom_gib,
-    );
-    let vram = if endpoint.gpu {
-        endpoint
-            .vram_budget_gib
-            .unwrap_or((endpoint.vram_gib - 0.5).max(0.0))
+/// What the executors have measured, gathered from their status reports.
+#[derive(Clone, Debug, Default)]
+pub struct Observations {
+    pub now_unix: u64,
+    /// Latest host facts per host (lower-case).
+    pub facts: BTreeMap<String, HostFacts>,
+    /// Largest measured resident total (RAM + VRAM) per (repo, quant).
+    pub measured: BTreeMap<(String, String), f64>,
+    /// Measured (RAM, VRAM) per (host, repo, quant) on that host.
+    pub measured_on_host: BTreeMap<(String, String, String), (f64, f64)>,
+    /// Own-eval score sum and sample count per model alias (lower-case).
+    pub evals: BTreeMap<String, (f64, u32)>,
+    pub failures: BTreeMap<String, Vec<FailedCandidate>>,
+}
+
+fn key(repo: &str, quant: &str) -> (String, String) {
+    (repo.to_ascii_lowercase(), quant.to_ascii_uppercase())
+}
+
+impl Observations {
+    pub fn new(now_unix: u64) -> Self {
+        Self {
+            now_unix,
+            ..Self::default()
+        }
+    }
+
+    /// Record a measured resident total for (repo, quant): the largest wins.
+    pub fn add_measured(&mut self, repo: &str, quant: &str, resident_gib: f64) {
+        if resident_gib.is_finite() && resident_gib > 0.0 {
+            let slot = self.measured.entry(key(repo, quant)).or_insert(0.0);
+            *slot = slot.max(resident_gib);
+        }
+    }
+
+    pub fn add_eval(&mut self, eval: &EvalSummary) {
+        if eval.comparable() && !eval.alias.is_empty() {
+            let slot = self
+                .evals
+                .entry(eval.alias.to_ascii_lowercase())
+                .or_insert((0.0, 0));
+            slot.0 += eval.score;
+            slot.1 += 1;
+        }
+    }
+
+    /// Build from host status reports.
+    pub fn from_statuses<'a>(
+        statuses: impl IntoIterator<Item = &'a HostStatus>,
+        now_unix: u64,
+    ) -> Self {
+        let mut observations = Self::new(now_unix);
+        for status in statuses {
+            let host = status.host.to_ascii_lowercase();
+            if let Some(facts) = &status.facts {
+                observations.facts.insert(host.clone(), facts.clone());
+            }
+            if let Some(eval) = &status.incumbent_eval {
+                observations.add_eval(eval);
+            }
+            if !status.failed_candidates.is_empty() {
+                observations
+                    .failures
+                    .insert(host.clone(), status.failed_candidates.clone());
+            }
+            let (Some(repo), Some(quant)) = (&status.desired_repo, &status.desired_quant) else {
+                continue;
+            };
+            if let Some(canary) = &status.canary {
+                if let Some(eval) = &canary.eval {
+                    observations.add_eval(eval);
+                }
+                // A CPU-only canary (VRAM held by production) says nothing
+                // about the planned placement.
+                if canary.passed && !canary.cpu_only {
+                    let ram = canary.resident_gib.unwrap_or(0.0);
+                    let vram = canary.vram_gib.unwrap_or(0.0);
+                    // With --no-mmap the canary holds every weight: valid on
+                    // any host. With mmap it shows only what was touched, so
+                    // it stands for this host alone.
+                    if !canary.mmap {
+                        observations.add_measured(repo, quant, ram + vram);
+                    }
+                    if ram > 0.0 {
+                        observations.measured_on_host.insert(
+                            (
+                                host.clone(),
+                                repo.to_ascii_lowercase(),
+                                quant.to_ascii_uppercase(),
+                            ),
+                            (ram, vram),
+                        );
+                    }
+                }
+            }
+            // The production unit serving the desired model: its live
+            // footprint on this host.
+            let serving_desired = status.desired_alias.as_ref().is_some_and(|alias| {
+                status
+                    .served_models
+                    .iter()
+                    .any(|served| served.eq_ignore_ascii_case(alias))
+            });
+            if serving_desired
+                && let Some(current) = status
+                    .facts
+                    .as_ref()
+                    .and_then(|facts| facts.current.as_ref())
+                && let Some(ram) = current.rss_gib.filter(|ram| *ram > 0.0)
+            {
+                let vram = current.vram_gib.unwrap_or(0.0);
+                observations.measured_on_host.insert(
+                    (host, repo.to_ascii_lowercase(), quant.to_ascii_uppercase()),
+                    (ram, vram),
+                );
+            }
+        }
+        observations
+    }
+
+    fn fresh_facts(&self, host: &str, max_age: u64) -> Option<&HostFacts> {
+        self.facts
+            .get(&host.to_ascii_lowercase())
+            .filter(|facts| facts.age_seconds(self.now_unix) <= max_age)
+    }
+
+    fn eval_for(&self, alias: &str) -> Option<Intelligence> {
+        self.evals
+            .get(&alias.to_ascii_lowercase())
+            .filter(|(_, samples)| *samples > 0)
+            .map(|(sum, samples)| Intelligence {
+                score: (sum / *samples as f64 * 1000.0).round() / 1000.0,
+                source: IntelligenceSource::OwnEval,
+                samples: *samples,
+            })
+    }
+}
+
+/// Round down to half a GiB, so small fluctuations in measured free memory
+/// do not churn the plan.
+fn floor_half(value: f64) -> f64 {
+    ((value * 2.0).floor() / 2.0).max(0.0)
+}
+
+/// The host's capacities: fresh executor facts where available, the
+/// configuration otherwise, each labelled.
+pub fn capacity_for(
+    config: &ModelRotationConfig,
+    endpoint: &RotationEndpointConfig,
+    observations: &Observations,
+) -> Capacity {
+    let facts = observations.fresh_facts(&endpoint.host, config.policy.facts_max_age_seconds);
+    let mut basis = BudgetBasis {
+        facts_age_seconds: facts.map(|facts| facts.age_seconds(observations.now_unix)),
+        ..BudgetBasis::default()
+    };
+    let current = facts.and_then(|facts| facts.current.as_ref());
+    let (ram_available, current_resident) = match facts.and_then(|facts| facts.mem_available_gib)
+    {
+        Some(available) => {
+            basis.ram = Basis::Measured;
+            let released = current
+                .and_then(|current| current.rss_anon_gib.or(current.rss_gib))
+                .unwrap_or(endpoint.current_resident_gib);
+            (available, released)
+        }
+        None => {
+            basis.ram = Basis::Config;
+            (endpoint.ram_available_gib, endpoint.current_resident_gib)
+        }
+    };
+    let disk_free = match facts.and_then(|facts| facts.disk_free_gib) {
+        Some(free) => {
+            basis.disk = Basis::Measured;
+            free
+        }
+        None => {
+            basis.disk = Basis::Config;
+            endpoint.disk_free_gib
+        }
+    };
+    let measured_storage = facts
+        .map(|facts| facts.storage.class)
+        .filter(|class| *class != StorageClass::Unknown);
+    let storage = match measured_storage {
+        Some(class) => {
+            basis.storage = Basis::Measured;
+            class
+        }
+        None if endpoint.storage != StorageClass::Unknown => {
+            basis.storage = Basis::Config;
+            endpoint.storage
+        }
+        None => StorageClass::Unknown,
+    };
+    let gpu_facts = facts.filter(|facts| !facts.gpus.is_empty());
+    let gpu = endpoint.gpu || gpu_facts.is_some();
+    let (vram_total, vram_available) = match gpu_facts {
+        Some(facts) => {
+            basis.vram = Basis::Measured;
+            let held = current.and_then(|current| current.vram_gib).unwrap_or(0.0);
+            (
+                facts.vram_total_gib().unwrap_or(0.0),
+                facts.vram_free_gib().map(|free| free + held),
+            )
+        }
+        None => {
+            basis.vram = if gpu {
+                Basis::Config
+            } else {
+                Basis::Conservative
+            };
+            (endpoint.vram_gib, None)
+        }
+    };
+    let llama_build = match facts.and_then(|facts| facts.llama_cpp.build) {
+        Some(build) => {
+            basis.llama_cpp = Basis::Measured;
+            Some(build)
+        }
+        None => endpoint
+            .llama_cpp_build
+            .inspect(|_| basis.llama_cpp = Basis::Config),
+    };
+    Capacity {
+        ram_total_gib: facts
+            .and_then(|facts| facts.mem_total_gib)
+            .or((endpoint.ram_total_gib > 0.0).then_some(endpoint.ram_total_gib)),
+        ram_available_gib: ram_available,
+        current_resident_gib: current_resident,
+        cgroup_cap_gib: facts
+            .and_then(|facts| facts.cgroup.as_ref())
+            .and_then(|cgroup| cgroup.cap_gib()),
+        disk_free_gib: disk_free,
+        storage,
+        gpu,
+        vram_total_gib: vram_total,
+        vram_available_gib: vram_available,
+        vram_reserve_gib: endpoint.vram_reserve_gib.unwrap_or(0.5).max(0.0),
+        pcie_gbps: facts.and_then(HostFacts::pcie_gbps).or(endpoint.pcie_gbps),
+        cpu_model: facts.and_then(|facts| facts.cpu.model.clone()),
+        cpu_threads: facts.and_then(|facts| facts.cpu.logical_cpus),
+        llama_cpp_build: llama_build,
+        known_architectures: facts
+            .map(|facts| facts.llama_cpp.architectures.clone())
+            .unwrap_or_default(),
+        served_generation_tps: current.and_then(|current| current.generation_tps),
+        served_prompt_tps: current.and_then(|current| current.prompt_tps),
+        basis,
+    }
+}
+
+/// The budget a model must fit: measured or configured availability, capped
+/// by explicit budgets and by the unit's cgroup limit.
+pub fn budget_from(
+    config: &ModelRotationConfig,
+    endpoint: &RotationEndpointConfig,
+    capacity: &Capacity,
+) -> Budget {
+    let derived =
+        capacity.ram_available_gib + capacity.current_resident_gib - config.memory_headroom_gib;
+    let mut ram = match endpoint.ram_budget_gib {
+        // A configured budget is a cap; measured availability may tighten it.
+        Some(cap) if capacity.basis.ram == Basis::Measured => cap.min(derived),
+        Some(cap) => cap,
+        None => derived,
+    };
+    if let Some(cgroup) = capacity.cgroup_cap_gib {
+        ram = ram.min(cgroup - 0.25);
+    }
+    let vram = if capacity.gpu {
+        let available = capacity
+            .vram_available_gib
+            .unwrap_or(capacity.vram_total_gib)
+            - capacity.vram_reserve_gib;
+        match endpoint.vram_budget_gib {
+            Some(cap) => cap.min(available),
+            None => available,
+        }
     } else {
         0.0
     };
     Budget {
-        ram_gib: ram.max(0.0),
-        vram_gib: vram.max(0.0),
-        disk_free_gib: endpoint.disk_free_gib.max(0.0),
+        ram_gib: floor_half(ram),
+        vram_gib: floor_half(vram),
+        disk_free_gib: floor_half(capacity.disk_free_gib),
+        basis: capacity.basis.clone(),
     }
 }
 
-/// How a quant would sit on this endpoint, or why it cannot.
-fn fit_quant(
+/// Configured-capacity budget (no executor facts).
+pub fn budget_for(config: &ModelRotationConfig, endpoint: &RotationEndpointConfig) -> Budget {
+    let capacity = capacity_for(config, endpoint, &Observations::default());
+    budget_from(config, endpoint, &capacity)
+}
+
+fn arch_of(endpoint: &RotationEndpointConfig, capacity: &Capacity) -> String {
+    if !endpoint.arch.trim().is_empty() {
+        return endpoint.arch.clone();
+    }
+    let model = capacity
+        .cpu_model
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if model.contains("xeon") || model.contains("intel") || model.contains("amd") {
+        "x86_64".to_string()
+    } else {
+        "aarch64".to_string()
+    }
+}
+
+/// Bandwidths, throughputs and calibration for the speed model.
+pub fn resources_for(
     config: &ModelRotationConfig,
-    measured: &BTreeMap<(String, String), f64>,
+    endpoint: &RotationEndpointConfig,
+    capacity: &Capacity,
+    budget: &Budget,
+    observations: &Observations,
+) -> HostResources {
+    let arch = arch_of(endpoint, capacity);
+    let facts = observations.fresh_facts(&endpoint.host, config.policy.facts_max_age_seconds);
+    let gpu_name = facts
+        .and_then(|facts| facts.gpus.first())
+        .map(|gpu| gpu.name.clone())
+        .unwrap_or_default();
+    let mut resources = HostResources {
+        ram_budget_gib: budget.ram_gib,
+        vram_budget_gib: budget.vram_gib,
+        vram_reserve_gib: capacity.vram_reserve_gib,
+        gpu: capacity.gpu,
+        storage: capacity.storage,
+        kv_cache_gib: config.kv_cache_gib,
+        cpu_bandwidth_gbps: endpoint
+            .memory_bandwidth_gbps
+            .unwrap_or_else(|| tiering::cpu_bandwidth_for(&arch)),
+        vram_bandwidth_gbps: endpoint
+            .vram_bandwidth_gbps
+            .unwrap_or_else(|| tiering::vram_bandwidth_for(&gpu_name)),
+        pcie_gbps: capacity.pcie_gbps.unwrap_or(12.0),
+        cpu_gflops: endpoint
+            .cpu_gflops
+            .unwrap_or_else(|| tiering::cpu_gflops_for(&arch, capacity.cpu_threads)),
+        gpu_tflops: endpoint
+            .gpu_tflops
+            .unwrap_or_else(|| tiering::gpu_tflops_for(&gpu_name)),
+        fit_args: capacity
+            .llama_cpp_build
+            .is_some_and(|build| build >= config.llama_cpp.fit_min_build),
+        generation_calibration: 1.0,
+        prompt_calibration: 1.0,
+    };
+    // Calibrate against the incumbent's measured speed when it runs mostly
+    // from RAM (what the CPU-side estimates are least sure of).
+    if let Some(current) = facts.and_then(|facts| facts.current.as_ref()) {
+        let ram = current.rss_gib.unwrap_or(0.0);
+        let vram = current.vram_gib.unwrap_or(0.0);
+        if ram > 0.5 && vram < ram {
+            let params = endpoint
+                .current_model
+                .as_deref()
+                .and_then(|model| parse_parameter_counts(model).0);
+            let (generation, prompt) =
+                tiering::dense_speed(ram, vram, params, &resources, &config.tiering);
+            if let Some(measured) = current.generation_tps.filter(|_| generation > 0.0) {
+                resources.generation_calibration = (measured / generation).clamp(0.05, 3.0);
+            }
+            if let Some(measured) = current.prompt_tps.filter(|_| prompt > 0.0) {
+                resources.prompt_calibration = (measured / prompt).clamp(0.05, 3.0);
+            }
+        }
+    }
+    resources
+}
+
+/// How a quant would sit on this endpoint.
+struct QuantFit {
+    estimate: ResidentEstimate,
+    args: Vec<String>,
+    placement: Option<Placement>,
+    speed: SpeedEstimate,
+    notes: Vec<String>,
+}
+
+/// Everything the fit of one quant depends on.
+struct FitContext<'a> {
+    config: &'a ModelRotationConfig,
+    observations: &'a Observations,
+    host: &'a str,
+    budget: &'a Budget,
+    resources: &'a HostResources,
+}
+
+fn fit_quant(
+    context: &FitContext<'_>,
     model: &CatalogModel,
     repo: &str,
     quant: &GgufQuant,
-    budget: &Budget,
-    gpu: bool,
-) -> std::result::Result<(ResidentEstimate, Vec<String>), String> {
-    let key = (repo.to_ascii_lowercase(), quant.quant.to_ascii_uppercase());
-    let (basis, weights) = match measured
-        .get(&key)
-        .copied()
-        .or_else(|| config.measured_resident_gib(repo, &quant.quant))
-    {
-        Some(value) => (EstimateBasis::Measured, value),
-        None => (EstimateBasis::Conservative, bytes_to_gib(quant.total_bytes)),
-    };
-    let kv = config.kv_cache_gib;
+) -> std::result::Result<QuantFit, String> {
+    let FitContext {
+        config,
+        observations,
+        host,
+        budget,
+        resources,
+    } = context;
     let disk_need = bytes_to_gib(quant.total_bytes) + config.disk_margin_gib;
     if disk_need > budget.disk_free_gib {
         return Err(format!(
@@ -155,7 +697,103 @@ fn fit_quant(
             quant.quant, budget.disk_free_gib
         ));
     }
-    if !gpu || budget.vram_gib <= 1.0 {
+    let kv = config.kv_cache_gib;
+    let on_host = observations
+        .measured_on_host
+        .get(&(
+            host.to_ascii_lowercase(),
+            repo.to_ascii_lowercase(),
+            quant.quant.to_ascii_uppercase(),
+        ))
+        .copied();
+    if let Some(classes) = &quant.tensors {
+        if let Some((measured_ram, vram)) = on_host {
+            // Measured here: the fit decision is the measurement; the tier
+            // model still chooses the arguments and estimates speed.
+            let relaxed = HostResources {
+                ram_budget_gib: f64::MAX,
+                ..(*resources).clone()
+            };
+            let tier = tiering::fit(
+                classes,
+                quant.total_bytes,
+                model.params_b,
+                &relaxed,
+                &config.tiering,
+            )?;
+            // Storage that does not page well must eventually hold every
+            // byte the model touches, more than a short run shows.
+            let ram = if resources.storage.pages_well() {
+                measured_ram
+            } else {
+                measured_ram.max(tier.placement.ram_resident_gib)
+            };
+            if ram > budget.ram_gib || vram > budget.vram_gib + 0.5 {
+                return Err(format!(
+                    "{} measured {ram:.1} GiB RAM + {vram:.1} GiB VRAM here, budget {:.1} + {:.1} GiB",
+                    quant.quant, budget.ram_gib, budget.vram_gib
+                ));
+            }
+            return Ok(QuantFit {
+                estimate: ResidentEstimate {
+                    basis: EstimateBasis::Measured,
+                    weights_gib: round1(bytes_to_gib(classes.total_bytes())),
+                    kv_cache_gib: kv,
+                    ram_gib: round1(ram),
+                    vram_gib: round1(vram),
+                    paged_from_disk_gib: tier.placement.paged_from_disk_gib,
+                },
+                args: tier.args,
+                placement: Some(tier.placement),
+                speed: tier.speed,
+                notes: tier.notes,
+            });
+        }
+        let tier = tiering::fit(
+            classes,
+            quant.total_bytes,
+            model.params_b,
+            resources,
+            &config.tiering,
+        )
+        .map_err(|reason| format!("{} {reason}", quant.quant))?;
+        return Ok(QuantFit {
+            estimate: ResidentEstimate {
+                basis: EstimateBasis::TensorModel,
+                weights_gib: round1(bytes_to_gib(classes.total_bytes())),
+                kv_cache_gib: kv,
+                ram_gib: tier.placement.ram_resident_gib,
+                vram_gib: tier.placement.vram_gib,
+                paged_from_disk_gib: tier.placement.paged_from_disk_gib,
+            },
+            args: tier.args,
+            placement: Some(tier.placement),
+            speed: tier.speed,
+            notes: tier.notes,
+        });
+    }
+    // No tensor classes: a measured total, else the whole file.
+    let (basis, weights) = match observations
+        .measured
+        .get(&key(repo, &quant.quant))
+        .copied()
+        .or_else(|| config.measured_resident_gib(repo, &quant.quant))
+    {
+        Some(value) => (EstimateBasis::Measured, value),
+        None => (EstimateBasis::Conservative, bytes_to_gib(quant.total_bytes)),
+    };
+    let speed_of = |ram: f64, vram: f64| {
+        tiering::whole_file_speed(
+            weights,
+            model.params_b,
+            model.active_params_b,
+            ram,
+            vram,
+            resources,
+            &config.tiering,
+        )
+    };
+    if !resources.gpu || budget.vram_gib <= 1.0 {
         let need = weights + kv;
         if need > budget.ram_gib {
             return Err(format!(
@@ -163,21 +801,24 @@ fn fit_quant(
                 quant.quant, budget.ram_gib
             ));
         }
-        return Ok((
-            ResidentEstimate {
+        return Ok(QuantFit {
+            estimate: ResidentEstimate {
                 basis,
                 weights_gib: round1(weights),
                 kv_cache_gib: kv,
                 ram_gib: round1(need),
                 vram_gib: 0.0,
+                paged_from_disk_gib: 0.0,
             },
-            Vec::new(),
-        ));
+            args: Vec::new(),
+            placement: None,
+            speed: speed_of(weights, 0.0),
+            notes: Vec::new(),
+        });
     }
     // GPU host: attention, shared tensors and KV on the GPU; the experts of
-    // the first N layers on the CPU (`--n-cpu-moe N`). Without per-tensor
-    // sizes the estimate assumes weight is spread evenly over the layers;
-    // the canary measures the real placement.
+    // the first N layers on the CPU (`--n-cpu-moe N`). Without tensor
+    // classes the estimate assumes weight is spread evenly over the layers.
     let vram_for_weights = (budget.vram_gib - kv - 0.5).max(0.0);
     let total = weights + kv;
     if total > budget.ram_gib + budget.vram_gib {
@@ -212,30 +853,337 @@ fn fit_quant(
             "--cpu-moe".to_string(),
         ],
     };
-    Ok((
-        ResidentEstimate {
+    let vram = (weights - ram_need) + kv;
+    Ok(QuantFit {
+        estimate: ResidentEstimate {
             basis,
             weights_gib: round1(weights),
             kv_cache_gib: kv,
             ram_gib: round1(ram_need),
-            vram_gib: round1((weights - ram_need) + kv),
+            vram_gib: round1(vram),
+            paged_from_disk_gib: 0.0,
         },
         args,
-    ))
+        placement: None,
+        speed: speed_of(ram_need, vram),
+        notes: Vec::new(),
+    })
 }
 
-fn round1(value: f64) -> f64 {
-    (value * 10.0).round() / 10.0
+/// The newest-generation pick of one family for one endpoint.
+struct FamilyPick {
+    desired: Option<DesiredModel>,
+    considered: Vec<String>,
+    reason: String,
+    /// The endpoint already serves this family's newest runnable generation.
+    up_to_date: bool,
+}
+
+fn intelligence_of(
+    config: &ModelRotationConfig,
+    observations: &Observations,
+    model: &CatalogModel,
+) -> Option<Intelligence> {
+    observations.eval_for(&model.alias).or_else(|| {
+        model
+            .public_score(&config.policy)
+            .map(|score| Intelligence {
+                score,
+                source: IntelligenceSource::Public,
+                samples: 1,
+            })
+    })
+}
+
+fn pick_in_family(
+    context: &FitContext<'_>,
+    family: &RotationFamilyConfig,
+    family_catalog: &FamilyCatalog,
+    endpoint: &RotationEndpointConfig,
+    current_generation: Option<Generation>,
+) -> FamilyPick {
+    let config = context.config;
+    let observations = context.observations;
+    let mut pick = FamilyPick {
+        desired: None,
+        considered: Vec::new(),
+        reason: String::new(),
+        up_to_date: false,
+    };
+    let runnable: Vec<&CatalogModel> = family_catalog
+        .models
+        .iter()
+        .filter(|model| model.gguf.is_some() && model.generation.is_some())
+        .collect();
+    let Some(newest_generation) = runnable.first().and_then(|model| model.generation) else {
+        pick.reason = format!("catalog has no runnable {} release", family.name);
+        return pick;
+    };
+    if let (Some(current), Some(current_alias)) =
+        (current_generation, endpoint.current_model.as_deref())
+        && current >= newest_generation
+    {
+        pick.up_to_date = true;
+        pick.reason = format!(
+            "already on generation {current} ({current_alias}); newest runnable is {newest_generation}"
+        );
+        return pick;
+    }
+    let mut generations: Vec<Generation> = Vec::new();
+    for model in &runnable {
+        if let Some(generation) = model.generation
+            && !generations.contains(&generation)
+        {
+            generations.push(generation);
+        }
+    }
+    if !family.generation_fallback {
+        generations.truncate(1);
+    }
+    let current_params = endpoint
+        .current_model
+        .as_deref()
+        .and_then(|model| parse_parameter_counts(model).0);
+    let current_eval = endpoint
+        .current_model
+        .as_deref()
+        .and_then(|model| observations.eval_for(model));
+    let failures = observations
+        .failures
+        .get(&endpoint.host.to_ascii_lowercase())
+        .cloned()
+        .unwrap_or_default();
+    for generation in generations {
+        if current_generation.is_some_and(|current| current >= generation) {
+            break;
+        }
+        // Largest model of the generation first: a bigger model at a
+        // smaller quant beats a smaller model, within the quant list.
+        for model in runnable
+            .iter()
+            .filter(|model| model.generation == Some(generation))
+        {
+            let gguf = model.gguf.as_ref().expect("runnable has gguf");
+            let intelligence = intelligence_of(config, observations, model);
+            if config.policy.prevent_downsize
+                && let (Some(current), Some(candidate)) = (current_params, model.params_b)
+                && candidate < current
+            {
+                let proven = matches!(
+                    (&intelligence, &current_eval),
+                    (Some(new), Some(old))
+                        if new.source == IntelligenceSource::OwnEval && new.score >= old.score
+                );
+                if !proven {
+                    pick.considered.push(format!(
+                        "{}: {candidate}B is smaller than the incumbent's {current}B (no eval shows it at least as good)",
+                        model.id
+                    ));
+                    continue;
+                }
+            }
+            for preferred in &family.preferred_quants {
+                let Some(quant) = gguf
+                    .quants
+                    .iter()
+                    .find(|quant| quant.quant.eq_ignore_ascii_case(preferred))
+                else {
+                    continue;
+                };
+                if let Some(failure) = failures.iter().find(|failure| {
+                    failure.repo.eq_ignore_ascii_case(&gguf.repo)
+                        && failure.quant.eq_ignore_ascii_case(&quant.quant)
+                        && failure.revision == gguf.revision
+                        && observations.now_unix.saturating_sub(failure.at_unix)
+                            < config.policy.retry_failed_after_seconds
+                }) {
+                    pick.considered.push(format!(
+                        "{} {}: failed here at this revision ({}: {}); waiting for a new revision or the retry interval",
+                        model.id, quant.quant, failure.kind, failure.detail
+                    ));
+                    continue;
+                }
+                match fit_quant(context, model, &gguf.repo, quant) {
+                    Ok(fit) => {
+                        pick.reason = format!(
+                            "{} {} fits ({:.1} GiB RAM, {:.1} GiB VRAM{}, {:?} estimate); newer than {}",
+                            model.id,
+                            quant.quant,
+                            fit.estimate.ram_gib,
+                            fit.estimate.vram_gib,
+                            if fit.estimate.paged_from_disk_gib > 0.0 {
+                                format!(
+                                    ", {:.1} GiB paged from disk",
+                                    fit.estimate.paged_from_disk_gib
+                                )
+                            } else {
+                                String::new()
+                            },
+                            fit.estimate.basis,
+                            endpoint.current_model.as_deref().unwrap_or("nothing"),
+                        );
+                        pick.considered.extend(
+                            fit.notes
+                                .iter()
+                                .map(|note| format!("{} {}: {note}", model.id, quant.quant)),
+                        );
+                        let gguf_architecture = gguf.gguf_architecture.clone().or_else(|| {
+                            quant
+                                .tensors
+                                .as_ref()
+                                .and_then(|tensors| tensors.architecture.clone())
+                        });
+                        let min_build = config.llama_cpp.min_build_for(
+                            gguf_architecture
+                                .as_deref()
+                                .into_iter()
+                                .chain(model.architecture.as_deref()),
+                        );
+                        pick.desired = Some(DesiredModel {
+                            model_id: model.id.clone(),
+                            alias: model.alias.clone(),
+                            generation: model.generation,
+                            repo: gguf.repo.clone(),
+                            revision: gguf.revision.clone(),
+                            quant: quant.quant.clone(),
+                            files: quant.files.clone(),
+                            total_bytes: quant.total_bytes,
+                            architecture: model.architecture.clone(),
+                            llama_cpp_pull: gguf.llama_cpp_pull,
+                            estimate: fit.estimate,
+                            extra_args: fit.args,
+                            gguf_architecture,
+                            min_llama_cpp_build: min_build,
+                            params_b: model.params_b,
+                            active_params_b: model.active_params_b,
+                            placement: fit.placement,
+                            speed: Some(fit.speed),
+                            intelligence,
+                        });
+                        return pick;
+                    }
+                    Err(reason) => pick.considered.push(format!("{}: {reason}", model.id)),
+                }
+            }
+        }
+    }
+    pick.reason = if family.generation_fallback {
+        format!(
+            "no {} release newer than {} fits this host; keeping it",
+            family.name,
+            endpoint.current_model.as_deref().unwrap_or("the incumbent")
+        )
+    } else {
+        format!(
+            "no release of generation {newest_generation} fits this host; keeping {}",
+            endpoint.current_model.as_deref().unwrap_or("the incumbent")
+        )
+    };
+    pick
+}
+
+fn performance_of(config: &ModelRotationConfig, generation_tps: Option<f64>) -> Option<f64> {
+    generation_tps.map(|tps| (tps / config.policy.target_tokens_per_second).clamp(0.0, 1.0))
+}
+
+fn combined(
+    config: &ModelRotationConfig,
+    intelligence: Option<&Intelligence>,
+    performance: Option<f64>,
+) -> Option<f64> {
+    let weight = config.policy.performance_weight;
+    intelligence.map(|intelligence| {
+        let value = (1.0 - weight) * intelligence.score + weight * performance.unwrap_or(0.0);
+        (value * 1000.0).round() / 1000.0
+    })
+}
+
+fn score_desired(
+    config: &ModelRotationConfig,
+    role: &str,
+    family: &str,
+    desired: &DesiredModel,
+) -> CandidateScore {
+    let generation_tps = desired.speed.as_ref().map(|speed| speed.generation_tps);
+    let performance = performance_of(config, generation_tps);
+    CandidateScore {
+        role: role.to_string(),
+        family: family.to_string(),
+        model_id: desired.model_id.clone(),
+        alias: desired.alias.clone(),
+        quant: Some(desired.quant.clone()),
+        fits: true,
+        intelligence: desired.intelligence.clone(),
+        generation_tps,
+        performance,
+        combined: combined(config, desired.intelligence.as_ref(), performance),
+        note: String::new(),
+    }
+}
+
+/// Routing for the endpoint as it serves now.
+fn routing_hint(
+    config: &ModelRotationConfig,
+    capacity: &Capacity,
+    serving_desired: Option<&DesiredModel>,
+) -> RoutingHint {
+    let policy = &config.policy;
+    let (generation, prompt, basis) = match (capacity.served_generation_tps, serving_desired) {
+        (Some(generation), _) => (
+            Some(generation),
+            capacity.served_prompt_tps,
+            SpeedBasis::Measured,
+        ),
+        (None, Some(desired)) => (
+            desired.speed.as_ref().map(|speed| speed.generation_tps),
+            desired.speed.as_ref().map(|speed| speed.prompt_tps),
+            desired
+                .speed
+                .as_ref()
+                .map(|speed| speed.basis)
+                .unwrap_or_default(),
+        ),
+        (None, None) => (None, capacity.served_prompt_tps, SpeedBasis::Estimated),
+    };
+    // Only a measurement marks an endpoint unusable; estimates never do.
+    let usable = !(basis == SpeedBasis::Measured
+        && generation.is_some_and(|tps| tps < policy.unusable_below_tokens_per_second));
+    let prefill_heavy_ok = prompt.is_none_or(|tps| tps >= policy.slow_prompt_tokens_per_second);
+    let weight_hint = if usable {
+        generation
+            .map(|tps| (tps / policy.target_tokens_per_second).clamp(0.1, 1.0))
+            .unwrap_or(1.0)
+    } else {
+        0.0
+    };
+    let reason = match (usable, prefill_heavy_ok) {
+        (false, _) => format!(
+            "measured {:.2} tok/s is below the {:.2} tok/s routing floor: unusable for routing (not a rollback)",
+            generation.unwrap_or(0.0),
+            policy.unusable_below_tokens_per_second
+        ),
+        (true, false) => format!(
+            "prompts at {:.0} tok/s: keep prefill-heavy work elsewhere",
+            prompt.unwrap_or(0.0)
+        ),
+        (true, true) => "routable".to_string(),
+    };
+    RoutingHint {
+        usable,
+        weight_hint: (weight_hint * 100.0).round() / 100.0,
+        prefill_heavy_ok,
+        generation_tps: generation,
+        prompt_tps: prompt,
+        basis,
+        reason,
+    }
 }
 
 /// Plan every configured endpoint against the catalog.
-///
-/// `measured` maps (repo, quant) to a measured resident GiB, typically from
-/// canary status files; it overrides the conservative estimate.
 pub fn plan(
     config: &ModelRotationConfig,
     catalog: Option<&Catalog>,
-    measured: &BTreeMap<(String, String), f64>,
+    observations: &Observations,
 ) -> RotationPlan {
     let mut latest = BTreeMap::new();
     if let Some(catalog) = catalog {
@@ -248,7 +1196,7 @@ pub fn plan(
     let hosts = config
         .endpoints
         .iter()
-        .map(|endpoint| plan_endpoint(config, catalog, measured, endpoint))
+        .map(|endpoint| plan_endpoint(config, catalog, observations, endpoint))
         .collect::<Vec<_>>();
     let mut hasher = Sha256::new();
     for host in &hosts {
@@ -260,10 +1208,27 @@ pub fn plan(
             hasher.update(desired.quant.as_bytes());
             hasher.update(desired.extra_args.join(" ").as_bytes());
         }
+        hasher.update(host.blocked_by.as_deref().unwrap_or("").as_bytes());
         hasher.update([1]);
     }
     hasher.update(config.mode.as_str().as_bytes());
     let plan_id = hex::encode(&hasher.finalize()[..8]);
+    let mut notes = vec![
+        "policy: within a family the newest generation that fits is the desired state; speed shapes routing and arguments only; only functional failures (load, chat/JSON, eval regression) roll back".to_string(),
+    ];
+    if config.mode == RotationMode::PlanOnly
+        && hosts.iter().any(|host| host.action == PlanAction::Rotate)
+    {
+        notes.push(
+            "mode is plan_only: promote hosts to canary, then rotate, one at a time (docs/model-rotation.md, runbook)".to_string(),
+        );
+    }
+    if config.families.len() > 1 && !config.policy.cross_family.switch {
+        notes.push(
+            "cross-family comparison is reported; switching families is off (policy.cross_family.switch)"
+                .to_string(),
+        );
+    }
     RotationPlan {
         schema: PLAN_SCHEMA.to_string(),
         plan_id,
@@ -272,20 +1237,146 @@ pub fn plan(
         catalog_fetched_at: catalog.map(|catalog| catalog.fetched_at.clone()),
         latest,
         hosts,
+        notes,
     }
+}
+
+/// The prebuilt llama.cpp artefact name for a host.
+fn cpu_target(endpoint: &RotationEndpointConfig, capacity: &Capacity) -> String {
+    let model = capacity
+        .cpu_model
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let gpu = if capacity.gpu { "-cuda" } else { "" };
+    if model.contains("falkor") || model.contains("centriq") || endpoint.host.starts_with("qc") {
+        format!("centriq2400{gpu}")
+    } else if model.contains("neoverse") || endpoint.host.starts_with("n1sdp") {
+        format!("neoverse-n1{gpu}")
+    } else if model.contains("e5-2620 v4") || endpoint.host.starts_with("sm") {
+        format!("broadwell{gpu}")
+    } else if endpoint.arch.is_empty() {
+        format!("native{gpu}")
+    } else {
+        format!("{}{gpu}", endpoint.arch)
+    }
+}
+
+/// The cross-family comparison for one endpoint, and the challenger that
+/// beats this family's best by the margin (if any, and if it has Gail's own
+/// eval behind it).
+fn compare_families(
+    context: &FitContext<'_>,
+    catalog: &Catalog,
+    endpoint: &RotationEndpointConfig,
+    capacity: &Capacity,
+    own: &FamilyPick,
+) -> (Vec<CandidateScore>, Option<(DesiredModel, String, f64, f64)>) {
+    let config = context.config;
+    let observations = context.observations;
+    let compared: Vec<&RotationFamilyConfig> = config
+        .families
+        .iter()
+        .filter(|family| {
+            config.policy.cross_family.families.is_empty()
+                || config.policy.cross_family.families.contains(&family.name)
+                || family.name == endpoint.family
+        })
+        .collect();
+    if compared.len() < 2 {
+        return (Vec::new(), None);
+    }
+    let mut rows = Vec::new();
+    let current_alias = endpoint.current_model.clone().unwrap_or_default();
+    let current_intelligence = observations.eval_for(&current_alias);
+    let current_performance = performance_of(config, capacity.served_generation_tps);
+    rows.push(CandidateScore {
+        role: "current".to_string(),
+        family: endpoint.family.clone(),
+        model_id: current_alias.clone(),
+        alias: current_alias,
+        fits: true,
+        combined: combined(config, current_intelligence.as_ref(), current_performance),
+        intelligence: current_intelligence,
+        generation_tps: capacity.served_generation_tps,
+        performance: current_performance,
+        ..CandidateScore::default()
+    });
+    if let Some(desired) = &own.desired {
+        rows.push(score_desired(config, "pick", &endpoint.family, desired));
+    }
+    let mut challengers = Vec::new();
+    for family in compared
+        .iter()
+        .filter(|family| family.name != endpoint.family)
+    {
+        let Some(family_catalog) = catalog.family(&family.name) else {
+            rows.push(CandidateScore {
+                role: "challenger".to_string(),
+                family: family.name.clone(),
+                note: "no catalog for this family yet".to_string(),
+                ..CandidateScore::default()
+            });
+            continue;
+        };
+        let pick = pick_in_family(context, family, family_catalog, endpoint, None);
+        match pick.desired {
+            Some(desired) => {
+                let row = score_desired(config, "challenger", &family.name, &desired);
+                challengers.push((row.clone(), desired, family.name.clone()));
+                rows.push(row);
+            }
+            None => rows.push(CandidateScore {
+                role: "challenger".to_string(),
+                family: family.name.clone(),
+                note: pick.reason,
+                ..CandidateScore::default()
+            }),
+        }
+    }
+    rows.sort_by(|left, right| {
+        right
+            .combined
+            .unwrap_or(-1.0)
+            .total_cmp(&left.combined.unwrap_or(-1.0))
+    });
+    // The challenger must beat this family's pick, else the incumbent.
+    let baseline = rows
+        .iter()
+        .find(|row| row.role == "pick")
+        .or_else(|| rows.iter().find(|row| row.role == "current"))
+        .and_then(|row| row.combined);
+    let margin = config.policy.cross_family.min_score_margin;
+    let winner = challengers
+        .into_iter()
+        .filter(|(row, _, _)| {
+            row.intelligence
+                .as_ref()
+                .is_some_and(|intelligence| intelligence.source == IntelligenceSource::OwnEval)
+        })
+        .filter_map(|(row, desired, family)| {
+            let challenger = row.combined?;
+            let baseline = baseline?;
+            (challenger >= baseline + margin).then_some((desired, family, challenger, baseline))
+        })
+        .max_by(|left, right| left.2.total_cmp(&right.2));
+    (rows, winner)
 }
 
 fn plan_endpoint(
     config: &ModelRotationConfig,
     catalog: Option<&Catalog>,
-    measured: &BTreeMap<(String, String), f64>,
+    observations: &Observations,
     endpoint: &RotationEndpointConfig,
 ) -> HostPlan {
-    let budget = budget_for(config, endpoint);
+    let capacity = capacity_for(config, endpoint, observations);
+    let budget = budget_from(config, endpoint, &capacity);
+    let resources = resources_for(config, endpoint, &capacity, &budget, observations);
+    let family_config = config.family(&endpoint.family).cloned().unwrap_or_default();
     let current_generation = endpoint
         .current_model
         .as_deref()
-        .and_then(|model| parse_generation(&endpoint.family, model));
+        .and_then(|model| family_config.generation_of(model));
     let mut host = HostPlan {
         host: endpoint.host.clone(),
         profile: endpoint.profile.clone(),
@@ -300,332 +1391,133 @@ fn plan_endpoint(
         desired: None,
         budget: budget.clone(),
         considered: Vec::new(),
+        capacity: None,
+        action_items: Vec::new(),
+        blocked_by: None,
+        routing: None,
+        comparison: Vec::new(),
     };
-    let Some(family_catalog) = catalog.and_then(|catalog| catalog.family(&endpoint.family)) else {
+    if capacity.basis.facts_age_seconds.is_none() {
+        host.action_items.push(ActionItem {
+            kind: "facts_missing".to_string(),
+            detail: format!(
+                "no executor report fresher than {} s: planned from configured capacities (install the model-rotator timer on {})",
+                config.policy.facts_max_age_seconds, endpoint.host
+            ),
+        });
+    }
+    let Some(catalog) = catalog else {
         host.reason = "no catalog yet; keeping the incumbent".to_string();
+        host.routing = Some(routing_hint(config, &capacity, None));
+        host.capacity = Some(capacity);
         return host;
     };
-    let family_config = config.family(&endpoint.family).cloned().unwrap_or_default();
-    let runnable: Vec<&CatalogModel> = family_catalog
-        .models
-        .iter()
-        .filter(|model| model.gguf.is_some() && model.generation.is_some())
-        .collect();
-    let Some(newest_generation) = runnable.first().and_then(|model| model.generation) else {
-        host.reason = "catalog has no runnable release".to_string();
-        return host;
+    let context = FitContext {
+        config,
+        observations,
+        host: &endpoint.host,
+        budget: &budget,
+        resources: &resources,
     };
-    if let (Some(current), Some(current_alias)) =
-        (current_generation, endpoint.current_model.as_deref())
-        && current >= newest_generation
-    {
-        host.reason = format!(
-            "already on generation {current} ({current_alias}); newest runnable is {newest_generation}"
-        );
-        return host;
-    }
-    let mut generations: Vec<Generation> = Vec::new();
-    for model in &runnable {
-        if let Some(generation) = model.generation
-            && !generations.contains(&generation)
-        {
-            generations.push(generation);
+    let own = match catalog.family(&endpoint.family) {
+        Some(family_catalog) => pick_in_family(
+            &context,
+            &family_config,
+            family_catalog,
+            endpoint,
+            current_generation,
+        ),
+        None => FamilyPick {
+            desired: None,
+            considered: Vec::new(),
+            reason: "no catalog for this family yet; keeping the incumbent".to_string(),
+            up_to_date: false,
+        },
+    };
+    host.reason = own.reason.clone();
+    host.considered = own.considered.clone();
+    let mut chosen = own.desired.clone();
+    let mut chosen_family = endpoint.family.clone();
+    let (comparison, winner) = compare_families(&context, catalog, endpoint, &capacity, &own);
+    host.comparison = comparison;
+    if let Some((desired, family, challenger, baseline)) = winner {
+        let margin = config.policy.cross_family.min_score_margin;
+        if config.policy.cross_family.switch {
+            host.reason = format!(
+                "{} ({family}) scores {challenger:.3} vs {baseline:.3}, beating this family's best by at least {margin:.2} on Gail's eval; switching families",
+                desired.model_id
+            );
+            chosen = Some(desired);
+            chosen_family = family;
+        } else {
+            host.considered.push(format!(
+                "{} ({family}) would beat this family's best ({challenger:.3} vs {baseline:.3}); cross-family switching is off",
+                desired.model_id
+            ));
         }
     }
-    if !family_config.generation_fallback {
-        generations.truncate(1);
-    }
-    let measured_lower: BTreeMap<(String, String), f64> = measured
-        .iter()
-        .map(|((repo, quant), value)| {
-            (
-                (repo.to_ascii_lowercase(), quant.to_ascii_uppercase()),
-                *value,
-            )
-        })
-        .collect();
-    for generation in generations {
-        if current_generation.is_some_and(|current| current >= generation) {
-            break;
+    let serving_desired = chosen.as_ref().filter(|desired| {
+        endpoint
+            .current_model
+            .as_deref()
+            .is_some_and(|current| current.eq_ignore_ascii_case(&desired.alias))
+    });
+    host.routing = Some(routing_hint(config, &capacity, serving_desired));
+    if let Some(desired) = chosen {
+        host.action = PlanAction::Rotate;
+        host.family = chosen_family;
+        // llama.cpp build requirement: an action item, never a build.
+        let required = desired.min_llama_cpp_build;
+        let known = desired
+            .gguf_architecture
+            .as_deref()
+            .and_then(|arch| capacity.known_architectures.get(arch).copied());
+        let too_old = match known {
+            Some(known) => !known,
+            None => required
+                .zip(capacity.llama_cpp_build)
+                .is_some_and(|(required, build)| build < required),
+        };
+        if too_old {
+            host.blocked_by = Some("llama_cpp".to_string());
+            let have = capacity
+                .llama_cpp_build
+                .map(|build| format!("b{build}"))
+                .unwrap_or_else(|| "its build".to_string());
+            let need = required
+                .map(|build| format!("llama.cpp >= b{build}"))
+                .unwrap_or_else(|| "a newer llama.cpp".to_string());
+            let arch = desired
+                .gguf_architecture
+                .clone()
+                .or(desired.architecture.clone())
+                .unwrap_or_default();
+            host.action_items.push(ActionItem {
+                kind: "llama_cpp_upgrade".to_string(),
+                detail: format!(
+                    "needs {need} for `{arch}` (host has {have}{}): install the prebuilt {} artefact (docs/model-rotation.md, llama.cpp builds); the executor refuses until then",
+                    if known == Some(false) {
+                        ", which does not know the architecture"
+                    } else {
+                        ""
+                    },
+                    cpu_target(endpoint, &capacity),
+                ),
+            });
+            host.reason = format!("{}; blocked: {need} needed", host.reason);
+        } else if let (Some(required), None, None) = (required, capacity.llama_cpp_build, known) {
+            host.action_items.push(ActionItem {
+                kind: "llama_cpp_unknown".to_string(),
+                detail: format!(
+                    "needs llama.cpp >= b{required}; the host's build is not reported yet (the executor checks before downloading)"
+                ),
+            });
         }
-        // Largest model of the generation first: a bigger model at a
-        // smaller quant beats a smaller model, within the quant list.
-        for model in runnable
-            .iter()
-            .filter(|model| model.generation == Some(generation))
-        {
-            let gguf = model.gguf.as_ref().expect("runnable has gguf");
-            for preferred in &family_config.preferred_quants {
-                let Some(quant) = gguf
-                    .quants
-                    .iter()
-                    .find(|quant| quant.quant.eq_ignore_ascii_case(preferred))
-                else {
-                    continue;
-                };
-                match fit_quant(
-                    config,
-                    &measured_lower,
-                    model,
-                    &gguf.repo,
-                    quant,
-                    &budget,
-                    endpoint.gpu,
-                ) {
-                    Ok((estimate, extra_args)) => {
-                        host.action = PlanAction::Rotate;
-                        host.reason = format!(
-                            "{} {} fits ({:.1} GiB RAM, {:.1} GiB VRAM, {:?} estimate); newer than {}",
-                            model.id,
-                            quant.quant,
-                            estimate.ram_gib,
-                            estimate.vram_gib,
-                            estimate.basis,
-                            endpoint.current_model.as_deref().unwrap_or("nothing"),
-                        );
-                        host.desired = Some(DesiredModel {
-                            model_id: model.id.clone(),
-                            alias: model.alias.clone(),
-                            generation: model.generation,
-                            repo: gguf.repo.clone(),
-                            revision: gguf.revision.clone(),
-                            quant: quant.quant.clone(),
-                            files: quant.files.clone(),
-                            total_bytes: quant.total_bytes,
-                            architecture: model.architecture.clone(),
-                            llama_cpp_pull: gguf.llama_cpp_pull,
-                            estimate,
-                            extra_args,
-                        });
-                        return host;
-                    }
-                    Err(reason) => host.considered.push(format!("{}: {reason}", model.id)),
-                }
-            }
-        }
+        host.desired = Some(desired);
     }
-    host.reason = format!(
-        "no release of generation {newest_generation} fits this host; keeping {}",
-        endpoint.current_model.as_deref().unwrap_or("the incumbent")
-    );
+    host.capacity = Some(capacity);
     host
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use crate::model_rotation::catalog::{FamilyCatalog, GgufRepo};
-
-    const GIB: u64 = 1024 * 1024 * 1024;
-
-    fn quant(name: &str, gib: f64) -> GgufQuant {
-        let bytes = (gib * GIB as f64) as u64;
-        GgufQuant {
-            quant: name.to_string(),
-            files: vec![GgufFile {
-                name: format!("M-{name}.gguf"),
-                size: bytes,
-                sha256: Some("0".repeat(64)),
-            }],
-            total_bytes: bytes,
-        }
-    }
-
-    fn model(id: &str, generation: (u32, u32), quants: Vec<GgufQuant>) -> CatalogModel {
-        let (params_b, active_params_b) = crate::model_rotation::parse_parameter_counts(id);
-        CatalogModel {
-            id: id.to_string(),
-            family: "qwen".to_string(),
-            alias: crate::model_rotation::alias_for_model(id),
-            generation: Some(Generation::new(generation.0, generation.1)),
-            params_b,
-            active_params_b,
-            created_at: "2026-12-03T00:00:00Z".to_string(),
-            pipeline_tag: Some("text-generation".to_string()),
-            architecture: None,
-            num_layers: Some(40),
-            gguf: Some(GgufRepo {
-                repo: format!("ggml-org/{}-GGUF", id.rsplit('/').next().unwrap()),
-                revision: Some("rev".to_string()),
-                quants,
-                sidecars: Vec::new(),
-                llama_cpp_pull: None,
-            }),
-        }
-    }
-
-    pub(crate) fn qwen4_catalog() -> Catalog {
-        Catalog {
-            fetched_at: "2026-12-10T00:00:00Z".to_string(),
-            source: "mock".to_string(),
-            families: vec![FamilyCatalog {
-                family: "qwen".to_string(),
-                models: vec![
-                    model(
-                        "Qwen/Qwen4-35B-A3B",
-                        (4, 0),
-                        vec![
-                            quant("Q2_K", 25.9),
-                            quant("Q4_K_M", 30.6),
-                            quant("Q8_0", 45.6),
-                        ],
-                    ),
-                    model(
-                        "Qwen/Qwen3.8-27B",
-                        (3, 8),
-                        vec![quant("Q4_K_M", 16.0), quant("Q8_0", 29.0)],
-                    ),
-                ],
-                skipped: Vec::new(),
-            }],
-        }
-    }
-
-    fn endpoint(host: &str, ram_budget: f64, current: &str) -> RotationEndpointConfig {
-        RotationEndpointConfig {
-            host: host.to_string(),
-            family: "qwen".to_string(),
-            tier: "cpu".to_string(),
-            ram_budget_gib: Some(ram_budget),
-            disk_free_gib: 200.0,
-            current_model: Some(current.to_string()),
-            ..RotationEndpointConfig::default()
-        }
-    }
-
-    fn config_with(endpoints: Vec<RotationEndpointConfig>) -> ModelRotationConfig {
-        let mut config = ModelRotationConfig {
-            endpoints,
-            ..ModelRotationConfig::default()
-        };
-        config.normalize().unwrap();
-        config
-    }
-
-    #[test]
-    fn picks_best_fitting_quant_of_the_newest_generation() {
-        let config = config_with(vec![
-            endpoint("big", 60.0, "qwen3.5:4b"),
-            endpoint("mid", 33.0, "qwen3.5:9b"),
-            endpoint("small", 28.0, "qwen3.5:9b"),
-            endpoint("tiny", 19.0, "qwen3.5:9b"),
-        ]);
-        let plan = plan(&config, Some(&qwen4_catalog()), &BTreeMap::new());
-        let quant_of = |host: &str| {
-            plan.host(host)
-                .and_then(|entry| entry.desired.as_ref())
-                .map(|desired| desired.quant.clone())
-        };
-        assert_eq!(quant_of("big").as_deref(), Some("Q8_0"));
-        assert_eq!(quant_of("mid").as_deref(), Some("Q4_K_M"));
-        assert_eq!(quant_of("small").as_deref(), Some("Q2_K"));
-        let tiny = plan.host("tiny").unwrap();
-        assert_eq!(tiny.action, PlanAction::Keep);
-        assert!(
-            tiny.desired.is_none(),
-            "never plans a model that does not fit"
-        );
-        assert!(
-            tiny.reason.contains("keeping qwen3.5:9b"),
-            "{}",
-            tiny.reason
-        );
-        assert_eq!(
-            plan.host("big").unwrap().desired.as_ref().unwrap().model_id,
-            "Qwen/Qwen4-35B-A3B",
-            "Qwen4 beats Qwen3.8-27B"
-        );
-        assert_eq!(plan.latest.get("qwen").unwrap(), "Qwen/Qwen4-35B-A3B");
-    }
-
-    #[test]
-    fn measured_resident_replaces_the_conservative_estimate() {
-        let config = config_with(vec![endpoint("tiny", 19.0, "qwen3.5:9b")]);
-        let mut measured = BTreeMap::new();
-        measured.insert(
-            (
-                "ggml-org/Qwen4-35B-A3B-GGUF".to_string(),
-                "Q4_K_M".to_string(),
-            ),
-            16.5,
-        );
-        let plan = plan(&config, Some(&qwen4_catalog()), &measured);
-        let desired = plan.host("tiny").unwrap().desired.as_ref().unwrap();
-        assert_eq!(desired.quant, "Q4_K_M");
-        assert_eq!(desired.estimate.basis, EstimateBasis::Measured);
-    }
-
-    #[test]
-    fn keeps_endpoints_already_on_the_newest_generation_and_respects_disk() {
-        let mut full_disk = endpoint("full", 60.0, "qwen3.5:9b");
-        full_disk.disk_free_gib = 20.0;
-        let config = config_with(vec![endpoint("done", 60.0, "qwen4:35b-a3b"), full_disk]);
-        let plan = plan(&config, Some(&qwen4_catalog()), &BTreeMap::new());
-        assert_eq!(plan.host("done").unwrap().action, PlanAction::Keep);
-        let full = plan.host("full").unwrap();
-        assert_eq!(full.action, PlanAction::Keep);
-        assert!(full.considered.iter().any(|note| note.contains("disk")));
-    }
-
-    #[test]
-    fn generation_fallback_is_opt_in() {
-        let mut config = config_with(vec![endpoint("tiny", 19.0, "qwen3.5:9b")]);
-        let plan_strict = plan(&config, Some(&qwen4_catalog()), &BTreeMap::new());
-        assert_eq!(plan_strict.host("tiny").unwrap().action, PlanAction::Keep);
-        config.families[0].generation_fallback = true;
-        let plan_fallback = plan(&config, Some(&qwen4_catalog()), &BTreeMap::new());
-        let desired = plan_fallback
-            .host("tiny")
-            .unwrap()
-            .desired
-            .as_ref()
-            .unwrap();
-        assert_eq!(desired.model_id, "Qwen/Qwen3.8-27B");
-        assert_eq!(desired.quant, "Q4_K_M");
-    }
-
-    #[test]
-    fn gpu_hosts_split_experts_between_vram_and_ram() {
-        let mut gpu = endpoint("gpu", 14.0, "qwen3.8:27b");
-        gpu.gpu = true;
-        gpu.vram_gib = 16.0;
-        let config = config_with(vec![gpu]);
-        let plan = plan(&config, Some(&qwen4_catalog()), &BTreeMap::new());
-        let desired = plan.host("gpu").unwrap().desired.as_ref().unwrap();
-        // 14 GiB RAM + 15.5 GiB VRAM: Q2_K (25.9 + 2 KV) fits split, Q4_K_M does not.
-        assert_eq!(desired.quant, "Q2_K");
-        assert_eq!(
-            desired.extra_args[..2],
-            ["-ngl".to_string(), "999".to_string()]
-        );
-        assert_eq!(desired.extra_args[2], "--n-cpu-moe");
-        let cpu_layers: u32 = desired.extra_args[3].parse().unwrap();
-        assert!(cpu_layers > 0 && cpu_layers < 40, "{cpu_layers}");
-        assert!(desired.estimate.ram_gib <= 14.0);
-    }
-
-    #[test]
-    fn plan_id_is_stable_and_changes_with_the_desired_state() {
-        let config = config_with(vec![endpoint("big", 60.0, "qwen3.5:4b")]);
-        let first = plan(&config, Some(&qwen4_catalog()), &BTreeMap::new());
-        let second = plan(&config, Some(&qwen4_catalog()), &BTreeMap::new());
-        assert_eq!(first.plan_id, second.plan_id);
-        let mut newer = qwen4_catalog();
-        newer.families[0].models.insert(
-            0,
-            model("Qwen/Qwen5-14B-A2B", (5, 0), vec![quant("Q8_0", 15.0)]),
-        );
-        let third = plan(&config, Some(&newer), &BTreeMap::new());
-        assert_ne!(first.plan_id, third.plan_id);
-        assert_eq!(
-            third
-                .host("big")
-                .unwrap()
-                .desired
-                .as_ref()
-                .unwrap()
-                .model_id,
-            "Qwen/Qwen5-14B-A2B"
-        );
-    }
-}
+pub(crate) mod tests;

@@ -9,13 +9,15 @@ use std::{collections::BTreeMap, time::Duration};
 
 use once_cell::sync::Lazy;
 use regex::Regex;
-use reqwest::Client;
+use reqwest::{Client, header::RANGE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    Generation, ModelRotationConfig, RotationFamilyConfig, alias_for_model, now_rfc3339,
-    parse_generation, parse_parameter_counts,
+    Generation, ModelRotationConfig, RotationFamilyConfig, RotationPolicyConfig, TieringConfig,
+    alias_for_model,
+    gguf::{self, TensorClasses},
+    now_rfc3339, parse_parameter_counts,
 };
 use crate::errors::{GailError, Result};
 
@@ -32,6 +34,10 @@ pub struct GgufQuant {
     /// Model shards in load order (the first holds the metadata).
     pub files: Vec<GgufFile>,
     pub total_bytes: u64,
+    /// Tensor classes read from the shard headers (range requests), when
+    /// available: what the per-tier fit and speed model plan with.
+    #[serde(default)]
+    pub tensors: Option<TensorClasses>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -44,6 +50,21 @@ pub struct GgufRepo {
     pub sidecars: Vec<GgufFile>,
     /// llama.cpp pull request the model card names as required, if any.
     pub llama_cpp_pull: Option<u32>,
+    /// `general.architecture` of the GGUF files (`qwen4exp`), as the Hub
+    /// reports it: the name a llama.cpp build must know.
+    #[serde(default)]
+    pub gguf_architecture: Option<String>,
+}
+
+/// One public benchmark result from a model card's `model-index`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PublicEval {
+    pub benchmark: String,
+    pub metric: String,
+    pub value: f64,
+    /// The Hub marks the result as verified (not self-reported).
+    pub verified: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -60,6 +81,88 @@ pub struct CatalogModel {
     pub architecture: Option<String>,
     pub num_layers: Option<u32>,
     pub gguf: Option<GgufRepo>,
+    /// Public benchmark results from the original checkpoint's card.
+    #[serde(default)]
+    pub public_evals: Vec<PublicEval>,
+}
+
+impl CatalogModel {
+    /// Mean of the trusted public results (0..1), the fallback intelligence
+    /// signal before Gail's own eval has run on the model.
+    pub fn public_score(&self, policy: &RotationPolicyConfig) -> Option<f64> {
+        let values: Vec<f64> = self
+            .public_evals
+            .iter()
+            .filter(|eval| eval.verified || policy.trust_unverified_public_evals)
+            .filter(|eval| {
+                let name = format!("{} {}", eval.benchmark, eval.metric).to_ascii_lowercase();
+                policy
+                    .public_benchmarks
+                    .iter()
+                    .any(|wanted| name.contains(&wanted.to_ascii_lowercase()))
+            })
+            .map(|eval| {
+                if eval.value > 1.0 {
+                    eval.value / 100.0
+                } else {
+                    eval.value
+                }
+            })
+            .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+            .collect();
+        (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+    }
+}
+
+/// Public results from a Hub model detail (`model-index`, top level or in
+/// `cardData`).
+pub fn parse_public_evals(detail: &Value) -> Vec<PublicEval> {
+    let index = detail
+        .get("model-index")
+        .filter(|value| value.is_array())
+        .or_else(|| detail.pointer("/cardData/model-index"));
+    let mut evals = Vec::new();
+    for entry in index.and_then(Value::as_array).into_iter().flatten() {
+        for result in entry
+            .get("results")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let dataset = result
+                .pointer("/dataset/name")
+                .or_else(|| result.pointer("/dataset/type"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            for metric in result
+                .get("metrics")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let Some(value) = metric.get("value").and_then(|value| {
+                    value
+                        .as_f64()
+                        .or_else(|| value.as_str().and_then(|text| text.trim_end_matches('%').trim().parse().ok()))
+                }) else {
+                    continue;
+                };
+                evals.push(PublicEval {
+                    benchmark: dataset.to_string(),
+                    metric: metric
+                        .get("name")
+                        .or_else(|| metric.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    value,
+                    verified: metric.get("verified").and_then(Value::as_bool) == Some(true),
+                });
+            }
+        }
+    }
+    evals.truncate(64);
+    evals
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -147,7 +250,7 @@ pub fn rejection_reason(family: &RotationFamilyConfig, entry: &Value) -> Option<
             return Some(format!("excluded by `{pattern}`"));
         }
     }
-    if parse_generation(&family.name, tail).is_none() {
+    if family.generation_of(tail).is_none() {
         return Some("no generation in name".to_string());
     }
     None
@@ -217,6 +320,7 @@ pub fn group_gguf_files(siblings: &[Value]) -> (Vec<GgufQuant>, Vec<GgufFile>) {
                 quant,
                 files,
                 total_bytes,
+                tensors: None,
             }
         })
         .collect();
@@ -262,6 +366,10 @@ fn architecture_tag(tags: &[String], pipeline: Option<&str>) -> Option<String> {
         })
         .cloned()
 }
+
+/// First range read of a shard header; grows fourfold up to the cap.
+const HEADER_PREFIX_START: u64 = 256 * 1024;
+const HEADER_PREFIX_MAX: u64 = 64 * 1024 * 1024;
 
 /// Hub client. All requests are unauthenticated GETs with a timeout and a
 /// short pause between them.
@@ -331,6 +439,96 @@ impl HubClient {
         response.text().await.ok()
     }
 
+    /// The first `limit` bytes of `file` at `revision`. Never reads more than
+    /// `limit` bytes, even from a server that ignores the range.
+    async fn get_prefix(
+        &self,
+        repo: &str,
+        revision: &str,
+        file: &str,
+        limit: u64,
+    ) -> Result<Vec<u8>> {
+        if !self.pause.is_zero() {
+            tokio::time::sleep(self.pause).await;
+        }
+        let url = format!("{}/{repo}/resolve/{revision}/{file}", self.base);
+        let mut response = self
+            .client
+            .get(&url)
+            .header(RANGE, format!("bytes=0-{}", limit.saturating_sub(1)))
+            .send()
+            .await
+            .map_err(|error| GailError::upstream("huggingface", None, error.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(GailError::upstream(
+                "huggingface",
+                Some(status),
+                format!("GET {file} header returned {status}"),
+            ));
+        }
+        let limit_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut bytes = Vec::with_capacity(limit_bytes.min(1 << 20));
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| GailError::upstream("huggingface", Some(status), error.to_string()))?
+        {
+            let room = limit_bytes.saturating_sub(bytes.len());
+            bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            if bytes.len() >= limit_bytes {
+                break;
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Tensor classes of one quantisation, from the headers of its shards
+    /// (range requests on each shard's start). `None` when a header cannot
+    /// be read; the planner then falls back to the whole-file estimate.
+    pub async fn tensor_classes(
+        &self,
+        repo: &str,
+        revision: &str,
+        quant: &GgufQuant,
+        tiering: &TieringConfig,
+    ) -> Option<TensorClasses> {
+        let mut headers = Vec::with_capacity(quant.files.len());
+        for file in &quant.files {
+            let cap = file.size.clamp(1, HEADER_PREFIX_MAX);
+            let mut limit = HEADER_PREFIX_START;
+            loop {
+                let take = limit.min(cap);
+                let bytes = self
+                    .get_prefix(repo, revision, &file.name, take)
+                    .await
+                    .ok()?;
+                let header = gguf::parse_header(&bytes).ok()?;
+                if header.sufficient() {
+                    headers.push(header);
+                    break;
+                }
+                if take >= cap || (bytes.len() as u64) < take {
+                    return None;
+                }
+                limit = limit.saturating_mul(4);
+            }
+        }
+        let classes = gguf::classify(
+            &headers,
+            &tiering.expert_patterns,
+            &tiering.lazy_table_patterns,
+        );
+        (classes.total_bytes() > 0).then_some(classes)
+    }
+
+    async fn public_evals(&self, model_id: &str) -> Vec<PublicEval> {
+        self.get_json(&format!("/api/models/{model_id}"))
+            .await
+            .map(|detail| parse_public_evals(&detail))
+            .unwrap_or_default()
+    }
+
     /// Find and describe the GGUF conversion of `model_id` from the first
     /// trusted publisher that has one. The canonical `<Name>-GGUF` repo is
     /// preferred; renamed copies such as `-GGUF-old` are ignored.
@@ -390,12 +588,17 @@ impl HubClient {
                     .and_then(|captures| captures.get(1))
                     .and_then(|value| value.as_str().parse().ok())
             });
+            let gguf_architecture = detail
+                .pointer("/gguf/architecture")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             return Ok(Some(GgufRepo {
                 repo,
                 revision,
                 quants,
                 sidecars,
                 llama_cpp_pull,
+                gguf_architecture,
             }));
         }
         Ok(None)
@@ -415,12 +618,16 @@ impl HubClient {
     }
 
     /// Discover one family's candidates. Only the newest generation that has
-    /// a GGUF conversion (and the next one when generation fallback is on)
-    /// is resolved in full; older entries are kept as names only.
+    /// a GGUF conversion (and the next two when generation fallback is on)
+    /// is resolved in full; older entries are kept as names only. Tensor
+    /// classes are read once per GGUF revision: `previous` (the last
+    /// catalog) supplies them when the revision has not moved.
     pub async fn family_catalog(
         &self,
         family: &RotationFamilyConfig,
         limit: usize,
+        tiering: &TieringConfig,
+        previous: Option<&FamilyCatalog>,
     ) -> Result<FamilyCatalog> {
         let mut models = Vec::new();
         let mut skipped = Vec::new();
@@ -446,7 +653,7 @@ impl HubClient {
                 models.push(CatalogModel {
                     family: family.name.clone(),
                     alias: alias_for_model(&id),
-                    generation: parse_generation(&family.name, &id),
+                    generation: family.generation_of(&id),
                     params_b,
                     active_params_b,
                     created_at: entry
@@ -458,6 +665,7 @@ impl HubClient {
                     architecture: architecture_tag(&tags, pipeline),
                     num_layers: None,
                     gguf: None,
+                    public_evals: Vec::new(),
                     id,
                 });
             }
@@ -478,8 +686,29 @@ impl HubClient {
                 resolved_generations.push(generation);
             }
             model.gguf = self.gguf_repo(family, &model.id).await?;
-            if model.gguf.is_some() {
+            if let Some(gguf) = model.gguf.as_mut() {
                 model.num_layers = self.num_layers(&model.id).await;
+                model.public_evals = self.public_evals(&model.id).await;
+                let revision = gguf.revision.clone().unwrap_or_else(|| "main".to_string());
+                for quant in &mut gguf.quants {
+                    if !family
+                        .preferred_quants
+                        .iter()
+                        .any(|preferred| preferred.eq_ignore_ascii_case(&quant.quant))
+                    {
+                        continue;
+                    }
+                    quant.tensors = previous
+                        .and_then(|previous| {
+                            previous_tensors(previous, &gguf.repo, gguf.revision.as_deref(), quant)
+                        })
+                        .cloned();
+                    if quant.tensors.is_none() && tiering.fetch_tensor_headers {
+                        quant.tensors = self
+                            .tensor_classes(&gguf.repo, &revision, quant, tiering)
+                            .await;
+                    }
+                }
             }
         }
         // A generation with no GGUF anywhere does not count as "newest": drop
@@ -517,24 +746,51 @@ impl HubClient {
     }
 }
 
+/// Tensor classes the last catalog read for the same repo, revision and
+/// shard list.
+fn previous_tensors<'a>(
+    previous: &'a FamilyCatalog,
+    repo: &str,
+    revision: Option<&str>,
+    quant: &GgufQuant,
+) -> Option<&'a TensorClasses> {
+    previous
+        .models
+        .iter()
+        .filter_map(|model| model.gguf.as_ref())
+        .filter(|gguf| gguf.repo == repo && gguf.revision.as_deref() == revision)
+        .flat_map(|gguf| gguf.quants.iter())
+        .find(|old| old.quant == quant.quant && old.files == quant.files)
+        .and_then(|old| old.tensors.as_ref())
+}
+
 /// Fetch the catalog for every configured family.
-pub async fn fetch_catalog(config: &ModelRotationConfig) -> Result<Catalog> {
+pub async fn fetch_catalog(
+    config: &ModelRotationConfig,
+    previous: Option<&Catalog>,
+) -> Result<Catalog> {
     let hub = HubClient::new(
         &config.hf_api_base,
         Duration::from_secs(config.request_timeout_seconds),
     )?;
-    fetch_catalog_with(&hub, config).await
+    fetch_catalog_with(&hub, config, previous).await
 }
 
 pub(crate) async fn fetch_catalog_with(
     hub: &HubClient,
     config: &ModelRotationConfig,
+    previous: Option<&Catalog>,
 ) -> Result<Catalog> {
     let mut families = Vec::new();
     for family in &config.families {
         families.push(
-            hub.family_catalog(family, config.max_catalog_models)
-                .await?,
+            hub.family_catalog(
+                family,
+                config.max_catalog_models,
+                &config.tiering,
+                previous.and_then(|catalog| catalog.family(&family.name)),
+            )
+            .await?,
         );
     }
     Ok(Catalog {
@@ -733,6 +989,32 @@ pub(crate) mod tests {
             ))
             .mount(server)
             .await;
+        // Shard headers (range requests) for Q4_K_M only: the other quants
+        // fall back to the whole-file estimate.
+        for (index, header) in crate::model_rotation::gguf::qwen4_q4km_shard_headers()
+            .into_iter()
+            .enumerate()
+        {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-0000{}-of-00003.gguf",
+                    index + 1
+                )))
+                .respond_with(ResponseTemplate::new(206).set_body_bytes(header))
+                .mount(server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/api/models/Qwen/Qwen4-35B-A3B"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "Qwen/Qwen4-35B-A3B",
+                "model-index": [{"name": "Qwen4-35B-A3B", "results": [
+                    {"dataset": {"name": "MMLU-Pro"}, "metrics": [{"type": "acc", "value": 78.0, "verified": true}]},
+                    {"dataset": {"name": "GPQA Diamond"}, "metrics": [{"type": "acc", "value": 64.0, "verified": false}]},
+                ]}],
+            })))
+            .mount(server)
+            .await;
         Mock::given(method("GET"))
             .and(path("/Qwen/Qwen4-35B-A3B/resolve/main/config.json"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -761,7 +1043,7 @@ pub(crate) mod tests {
         let hub = HubClient::new(&server.uri(), Duration::from_secs(5))
             .unwrap()
             .without_pause();
-        let catalog = fetch_catalog_with(&hub, &config).await.unwrap();
+        let catalog = fetch_catalog_with(&hub, &config, None).await.unwrap();
         let family = catalog.family("qwen").unwrap();
         let newest = family.newest().unwrap();
         assert_eq!(newest.id, "Qwen/Qwen4-35B-A3B");
@@ -784,6 +1066,16 @@ pub(crate) mod tests {
         assert_eq!(quants, vec!["Q2_K", "Q4_K_M", "Q8_0"]);
         assert_eq!(gguf.quants[1].files.len(), 3);
         assert_eq!(gguf.sidecars.len(), 2);
+        // Tensor classes from the shard headers (Q4_K_M has mocks; Q2_K does
+        // not and falls back to the whole-file estimate).
+        let q4 = gguf.quants[1].tensors.as_ref().expect("Q4_K_M classified");
+        assert_eq!(q4.expert_layers, 40);
+        assert!(q4.lazy_bytes > 10 * GIB_U64);
+        assert!(gguf.quants[0].tensors.is_none());
+        // Only the verified public result counts by default.
+        assert_eq!(newest.public_evals.len(), 2);
+        let policy = crate::model_rotation::RotationPolicyConfig::default();
+        assert_eq!(newest.public_score(&policy), Some(0.78));
         // Qwen3.8-27B is listed (older generation) after Qwen4.
         assert!(
             family
@@ -800,6 +1092,60 @@ pub(crate) mod tests {
         ] {
             assert!(skipped.contains(&id), "{id} should be skipped: {skipped:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn tensor_classes_are_read_once_per_revision() {
+        let server = MockServer::start().await;
+        mock_hub(&server, false).await;
+        let config = test_config(&server.uri());
+        let hub = HubClient::new(&server.uri(), Duration::from_secs(5))
+            .unwrap()
+            .without_pause();
+        let first = fetch_catalog_with(&hub, &config, None).await.unwrap();
+        let header_reads = |requests: &[wiremock::Request]| {
+            requests
+                .iter()
+                .filter(|request| request.url.path().ends_with(".gguf"))
+                .count()
+        };
+        let after_first = header_reads(&server.received_requests().await.unwrap());
+        assert!(after_first > 3, "Q4_K_M shards plus failed first shards of the rest");
+        let second = fetch_catalog_with(&hub, &config, Some(&first)).await.unwrap();
+        let after_second = header_reads(&server.received_requests().await.unwrap());
+        assert_eq!(
+            after_second - after_first,
+            after_first - 3,
+            "same revision: the three Q4_K_M shards are re-used, only unclassified quants retried"
+        );
+        let tensors = |catalog: &Catalog| {
+            catalog.families[0].models[0].gguf.as_ref().unwrap().quants[1]
+                .tensors
+                .clone()
+        };
+        assert_eq!(tensors(&first), tensors(&second));
+    }
+
+    #[test]
+    fn public_evals_parse_from_model_index() {
+        let detail = json!({"cardData": {"model-index": [{"results": [
+            {"dataset": {"name": "LiveCodeBench"}, "metrics": [{"name": "pass@1", "value": "55.5%", "verified": true}]},
+            {"dataset": {"type": "hellaswag"}, "metrics": [{"type": "acc", "value": 0.9}]},
+        ]}]}});
+        let evals = parse_public_evals(&detail);
+        assert_eq!(evals.len(), 2);
+        assert_eq!(evals[0].value, 55.5);
+        assert!(evals[0].verified && !evals[1].verified);
+        let model = CatalogModel {
+            public_evals: evals,
+            ..CatalogModel::default()
+        };
+        let mut policy = crate::model_rotation::RotationPolicyConfig::default();
+        assert_eq!(model.public_score(&policy), Some(0.555));
+        policy.trust_unverified_public_evals = true;
+        policy.public_benchmarks.push("hellaswag".to_string());
+        let both = model.public_score(&policy).unwrap();
+        assert!((both - (0.555 + 0.9) / 2.0).abs() < 1e-9);
     }
 
     #[test]

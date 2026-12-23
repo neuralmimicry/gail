@@ -1,5 +1,6 @@
-//! Serve-side runtime: periodic discovery, endpoint probes, plan publishing,
-//! the quiet/failover gate, family-alias routing and metrics.
+//! Serve-side runtime: periodic discovery, endpoint probes, executor status
+//! reports, plan publishing, the quiet/failover gate, family-alias routing
+//! (steered by the plan's routing hints) and metrics.
 
 use std::{
     collections::BTreeMap,
@@ -17,11 +18,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{
-    Generation, ModelRotationConfig, RotationEndpointConfig,
+    Generation, ModelRotationConfig, RotationEndpointConfig, STATUS_SCHEMA,
     catalog::{self, Catalog, HubClient},
     executor::{GateDecision, HostStatus},
     now_rfc3339, parse_generation,
-    planner::{self, RotationPlan},
+    planner::{self, Observations, RotationPlan},
     write_atomic,
 };
 use crate::config::{GailConfig, ProviderProfile};
@@ -45,6 +46,9 @@ pub struct RuntimeState {
     pub publish_error: Option<String>,
     pub served: BTreeMap<String, ServedObservation>,
     pub statuses: BTreeMap<String, HostStatus>,
+    /// Statuses POSTed by executors (also persisted to `status_dir`).
+    #[serde(skip)]
+    pub reported: BTreeMap<String, HostStatus>,
 }
 
 pub struct ModelRotationRuntime {
@@ -151,7 +155,10 @@ impl ModelRotationRuntime {
     }
 
     pub(crate) async fn refresh_catalog(&self, hub: &HubClient) {
-        match catalog::fetch_catalog_with(hub, &self.config).await {
+        // The previous catalog lets unchanged revisions keep their tensor
+        // classes without re-reading GGUF headers.
+        let previous = self.state.read().ok().and_then(|state| state.catalog.clone());
+        match catalog::fetch_catalog_with(hub, &self.config, previous.as_ref()).await {
             Ok(fetched) => {
                 if let Ok(bytes) = serde_json::to_vec_pretty(&fetched)
                     && let Err(error) =
@@ -309,47 +316,97 @@ impl ModelRotationRuntime {
     }
 
     fn read_statuses(&self) {
-        let Ok(entries) = fs::read_dir(&self.config.status_dir) else {
-            return;
-        };
         let mut statuses = BTreeMap::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                continue;
-            }
-            if let Ok(raw) = fs::read(&path)
-                && let Ok(status) = serde_json::from_slice::<HostStatus>(&raw)
-            {
-                statuses.insert(status.host.clone(), status);
+        if let Ok(entries) = fs::read_dir(&self.config.status_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(raw) = fs::read(&path)
+                    && let Ok(mut status) = serde_json::from_slice::<HostStatus>(&raw)
+                {
+                    status.sanitize();
+                    statuses.insert(status.host.to_ascii_lowercase(), status);
+                }
             }
         }
         if let Ok(mut state) = self.state.write() {
+            // A report newer than the file (or one that could not be
+            // persisted) wins.
+            for (host, reported) in &state.reported {
+                let newer = statuses
+                    .get(host)
+                    .is_none_or(|file: &HostStatus| reported.updated_at > file.updated_at);
+                if newer {
+                    statuses.insert(host.clone(), reported.clone());
+                }
+            }
             state.statuses = statuses;
         }
     }
 
-    /// Measured resident GiB per (repo, quant), from passed canaries; the
-    /// largest report wins.
-    fn measured_from_statuses(
-        statuses: &BTreeMap<String, HostStatus>,
-    ) -> BTreeMap<(String, String), f64> {
-        let mut measured: BTreeMap<(String, String), f64> = BTreeMap::new();
-        for status in statuses.values() {
-            let (Some(repo), Some(quant), Some(canary)) =
-                (&status.desired_repo, &status.desired_quant, &status.canary)
-            else {
-                continue;
-            };
-            if !canary.passed {
-                continue;
-            }
-            if let Some(resident) = canary.resident_gib.filter(|value| *value > 0.0) {
-                let slot = measured.entry((repo.clone(), quant.clone())).or_insert(0.0);
-                *slot = slot.max(resident);
-            }
+    /// Accept an executor's status report (`POST /v1/model-rotation/status`).
+    /// A token whose client id is `model-rotator-<host>` may report only for
+    /// that host. Returns the stored host name.
+    pub fn accept_status(
+        &self,
+        client_id: Option<&str>,
+        mut status: HostStatus,
+    ) -> std::result::Result<String, String> {
+        if status.schema != STATUS_SCHEMA {
+            return Err(format!(
+                "schema `{}` is not `{STATUS_SCHEMA}`",
+                status.schema
+            ));
         }
-        measured
+        let Some(endpoint) = self
+            .config
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.host.eq_ignore_ascii_case(status.host.trim()))
+        else {
+            return Err(format!(
+                "host `{}` is not under model rotation",
+                status.host
+            ));
+        };
+        if let Some(bound) = client_id
+            .and_then(|client| client.strip_prefix("model-rotator-"))
+            .filter(|bound| !bound.is_empty())
+            && !bound.eq_ignore_ascii_case(&endpoint.host)
+        {
+            return Err(format!(
+                "token `{}` may only report for {bound}",
+                client_id.unwrap_or_default()
+            ));
+        }
+        status.host = endpoint.host.clone();
+        status.sanitize();
+        let now = unix_now();
+        if let Some(facts) = status.facts.as_mut()
+            && facts.measured_at_unix > now + 300
+        {
+            facts.measured_at_unix = now;
+        }
+        if status.updated_at.is_empty() {
+            status.updated_at = now_rfc3339();
+        }
+        let key = endpoint.host.to_ascii_lowercase();
+        match serde_json::to_vec_pretty(&status) {
+            Ok(bytes) => {
+                let path = Path::new(&self.config.status_dir).join(format!("{key}.json"));
+                if let Err(error) = write_atomic(&path, &bytes) {
+                    tracing::warn!(%error, path = %path.display(), "model rotation: reported status not persisted");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "model rotation: reported status not encoded"),
+        }
+        if let Ok(mut state) = self.state.write() {
+            state.reported.insert(key.clone(), status.clone());
+            state.statuses.insert(key, status);
+        }
+        Ok(endpoint.host.clone())
     }
 
     /// Recompute the plan; write it when its content changed.
@@ -362,8 +419,8 @@ impl ModelRotationRuntime {
                 state.plan_published_id.clone(),
             )
         };
-        let measured = Self::measured_from_statuses(&statuses);
-        let plan = planner::plan(&self.config, catalog.as_ref(), &measured);
+        let observations = Observations::from_statuses(statuses.values(), unix_now());
+        let plan = planner::plan(&self.config, catalog.as_ref(), &observations);
         let mut publish_error = None;
         let mut published_id = published.clone();
         if published.as_deref() != Some(plan.plan_id.as_str()) {
@@ -451,13 +508,43 @@ impl ModelRotationRuntime {
     }
 
     /// Resolve a family alias (`qwen-latest`) to the provider profile of a
-    /// healthy endpoint serving that family's newest live generation,
-    /// rotating between equals. Older generations serve when nothing newer is
-    /// healthy. Profiles with weight 0 (held out of the pool) are skipped.
+    /// healthy endpoint serving that family's newest live generation.
+    /// Older generations serve when nothing newer is healthy. Profiles with
+    /// weight 0 (held out of the pool) are skipped. See
+    /// [`Self::resolve_alias_for`].
     pub fn resolve_alias(&self, requested: &str) -> Option<(ProviderProfile, String)> {
+        self.resolve_alias_for(requested, None)
+    }
+
+    /// As [`Self::resolve_alias`], steered by the plan's routing hints:
+    /// endpoints measured below the routing floor are skipped while another
+    /// is usable, prefill-heavy prompts (`prompt_tokens` above
+    /// `policy.prefill_heavy_prompt_tokens`) prefer endpoints with fast
+    /// prompts, and equals share requests by their weight hints (weighted
+    /// round robin).
+    pub fn resolve_alias_for(
+        &self,
+        requested: &str,
+        prompt_tokens: Option<u64>,
+    ) -> Option<(ProviderProfile, String)> {
         let family = self.config.family_for_alias(requested)?;
         let state = self.state.read().ok()?;
-        let mut candidates: Vec<(Generation, ProviderProfile, String)> = Vec::new();
+        let routing_for = |host: &str| {
+            state
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.host(host))
+                .and_then(|entry| entry.routing.clone())
+        };
+        struct Candidate {
+            generation: Generation,
+            profile: ProviderProfile,
+            served: String,
+            usable: bool,
+            prefill_ok: bool,
+            weight: f64,
+        }
+        let mut candidates: Vec<Candidate> = Vec::new();
         for endpoint in self
             .config
             .endpoints
@@ -485,20 +572,55 @@ impl ModelRotationRuntime {
                 .find(|model| parse_generation(&family.name, model) == Some(generation))
                 .cloned()
                 .unwrap_or_default();
-            candidates.push((generation, profile.clone(), served));
+            let routing = routing_for(&endpoint.host);
+            candidates.push(Candidate {
+                generation,
+                profile: profile.clone(),
+                served,
+                usable: routing.as_ref().is_none_or(|routing| routing.usable),
+                prefill_ok: routing
+                    .as_ref()
+                    .is_none_or(|routing| routing.prefill_heavy_ok),
+                weight: routing
+                    .as_ref()
+                    .map(|routing| routing.weight_hint)
+                    .filter(|weight| weight.is_finite() && *weight > 0.0)
+                    .unwrap_or(1.0),
+            });
+        }
+        // Unusable endpoints serve only when nothing else can.
+        if candidates.iter().any(|candidate| candidate.usable) {
+            candidates.retain(|candidate| candidate.usable);
         }
         let best = candidates
             .iter()
-            .map(|(generation, _, _)| *generation)
+            .map(|candidate| candidate.generation)
             .max()?;
-        let mut newest: Vec<_> = candidates
-            .into_iter()
-            .filter(|(generation, _, _)| *generation == best)
+        candidates.retain(|candidate| candidate.generation == best);
+        let prefill_heavy = prompt_tokens
+            .is_some_and(|tokens| tokens > self.config.policy.prefill_heavy_prompt_tokens);
+        if prefill_heavy && candidates.iter().any(|candidate| candidate.prefill_ok) {
+            candidates.retain(|candidate| candidate.prefill_ok);
+        }
+        candidates.sort_by(|left, right| left.profile.name.cmp(&right.profile.name));
+        // Weighted round robin: each endpoint gets slots in proportion to
+        // its weight hint (at least one).
+        let slots: Vec<usize> = candidates
+            .iter()
+            .map(|candidate| ((candidate.weight * 10.0).round() as usize).clamp(1, 10))
             .collect();
-        newest.sort_by(|left, right| left.1.name.cmp(&right.1.name));
-        let index = self.cursor.fetch_add(1, Ordering::Relaxed) % newest.len();
-        let (_, profile, served) = newest.swap_remove(index);
-        Some((profile, served))
+        let total: usize = slots.iter().sum();
+        let mut slot = self.cursor.fetch_add(1, Ordering::Relaxed) % total.max(1);
+        let mut index = 0;
+        for (position, count) in slots.iter().enumerate() {
+            if slot < *count {
+                index = position;
+                break;
+            }
+            slot -= count;
+        }
+        let chosen = candidates.swap_remove(index);
+        Some((chosen.profile, chosen.served))
     }
 
     pub fn status_value(&self) -> Value {
@@ -605,6 +727,37 @@ impl ModelRotationRuntime {
                     "gail_model_rotation_endpoint_up_to_date{{host=\"{}\"}} {}\n",
                     escape_label(&host.host),
                     u8::from(up_to_date)
+                ));
+            }
+            out.push_str("# TYPE gail_model_rotation_endpoint_usable gauge\n");
+            out.push_str("# TYPE gail_model_rotation_endpoint_routing_weight gauge\n");
+            for host in &plan.hosts {
+                if let Some(routing) = &host.routing {
+                    out.push_str(&format!(
+                        "gail_model_rotation_endpoint_usable{{host=\"{}\"}} {}\n",
+                        escape_label(&host.host),
+                        u8::from(routing.usable)
+                    ));
+                    out.push_str(&format!(
+                        "gail_model_rotation_endpoint_routing_weight{{host=\"{}\"}} {}\n",
+                        escape_label(&host.host),
+                        routing.weight_hint
+                    ));
+                }
+            }
+            out.push_str("# TYPE gail_model_rotation_endpoint_blocked gauge\n");
+            out.push_str("# TYPE gail_model_rotation_endpoint_action_items gauge\n");
+            for host in &plan.hosts {
+                out.push_str(&format!(
+                    "gail_model_rotation_endpoint_blocked{{host=\"{}\",by=\"{}\"}} {}\n",
+                    escape_label(&host.host),
+                    escape_label(host.blocked_by.as_deref().unwrap_or("")),
+                    u8::from(host.blocked_by.is_some())
+                ));
+                out.push_str(&format!(
+                    "gail_model_rotation_endpoint_action_items{{host=\"{}\"}} {}\n",
+                    escape_label(&host.host),
+                    host.action_items.len()
                 ));
             }
         }
@@ -719,7 +872,11 @@ mod tests {
         assert_eq!(qc00.desired.as_ref().unwrap().alias, "qwen4:35b-a3b");
         assert_eq!(qc00.desired.as_ref().unwrap().quant, "Q4_K_M");
         assert_eq!(qc00.profile, None);
-        assert_eq!(first.host("qc02").unwrap().action, PlanAction::Keep);
+        // Qwen4 does not fit qc02's 19 GiB: the newest generation that does
+        // (still newer than its 9B) is planned.
+        let qc02 = first.host("qc02").unwrap();
+        assert_eq!(qc02.action, PlanAction::Rotate);
+        assert_eq!(qc02.desired.as_ref().unwrap().alias, "qwen3.8:27b");
         let on_disk: RotationPlan =
             serde_json::from_slice(&fs::read(dir.path().join("plan.json")).unwrap()).unwrap();
         assert_eq!(
@@ -738,12 +895,12 @@ mod tests {
         assert_ne!(second.plan_id, first.plan_id);
         assert_eq!(second.latest.get("qwen").unwrap(), "Qwen/Qwen5-14B-A2B");
         let qc02 = second.host("qc02").unwrap();
+        assert_eq!(qc02.action, PlanAction::Rotate);
         assert_eq!(
-            qc02.action,
-            PlanAction::Rotate,
+            qc02.desired.as_ref().unwrap().alias,
+            "qwen5:14b-a2b",
             "Qwen5 fits where Qwen4 did not"
         );
-        assert_eq!(qc02.desired.as_ref().unwrap().alias, "qwen5:14b-a2b");
         let on_disk: RotationPlan =
             serde_json::from_slice(&fs::read(dir.path().join("plan.json")).unwrap()).unwrap();
         assert_eq!(on_disk.plan_id, second.plan_id);
@@ -848,6 +1005,128 @@ mod tests {
         assert!(metrics.contains("gail_model_rotation_endpoint_up_to_date{host=\"qc00\"} 0"));
         assert!(
             metrics.contains("gail_model_rotation_endpoint_served_generation{host=\"qc00\"} 3.5")
+        );
+    }
+
+    fn reported(host: &str, generation_tps: f64, prompt_tps: f64, available: f64) -> HostStatus {
+        use crate::model_rotation::facts::{HostFacts, ServedFacts, StorageFacts};
+        HostStatus {
+            schema: STATUS_SCHEMA.to_string(),
+            host: host.to_string(),
+            state: "keep".to_string(),
+            updated_at: now_rfc3339(),
+            facts: Some(HostFacts {
+                measured_at_unix: unix_now(),
+                mem_total_gib: Some(125.7),
+                mem_available_gib: Some(available),
+                disk_free_gib: Some(300.0),
+                storage: StorageFacts {
+                    class: crate::model_rotation::StorageClass::Nvme,
+                    ..StorageFacts::default()
+                },
+                current: Some(ServedFacts {
+                    rss_gib: Some(6.0),
+                    generation_tps: Some(generation_tps),
+                    prompt_tps: Some(prompt_tps),
+                    ..ServedFacts::default()
+                }),
+                ..HostFacts::default()
+            }),
+            ..HostStatus::default()
+        }
+    }
+
+    #[test]
+    fn executor_reports_are_validated_persisted_and_planned_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime("http://127.0.0.1:9", dir.path());
+        runtime.set_catalog(crate::model_rotation::planner::tests::qwen4_catalog());
+        let before = runtime.replan_and_publish().unwrap();
+        assert_eq!(
+            before.host("qc02").unwrap().desired.as_ref().unwrap().alias,
+            "qwen3.8:27b"
+        );
+        // qc02 reports 100 GiB available: its configured 19 GiB budget is a
+        // cap, so a live report cannot raise it...
+        let host = runtime
+            .accept_status(Some("model-rotator-qc02"), reported("QC02", 6.0, 20.0, 100.0))
+            .unwrap();
+        assert_eq!(host, "qc02");
+        assert!(dir.path().join("status/qc02.json").exists(), "persisted");
+        let capped = runtime.replan_and_publish().unwrap();
+        let qc02 = capped.host("qc02").unwrap();
+        assert_eq!(qc02.budget.ram_gib, 19.0);
+        assert_eq!(qc02.budget.basis.ram, planner::Basis::Measured);
+        // ...but it does lower it when the host has less than configured.
+        runtime
+            .accept_status(None, reported("qc00", 6.0, 20.0, 10.0))
+            .unwrap();
+        let lowered = runtime.replan_and_publish().unwrap();
+        assert_eq!(lowered.host("qc00").unwrap().budget.ram_gib, 12.0);
+        // A file read keeps the report (same content on disk).
+        runtime.read_statuses();
+        assert!(runtime.state().statuses.contains_key("qc00"));
+        // Unknown hosts, foreign hosts for a bound token, other schemas.
+        assert!(
+            runtime
+                .accept_status(None, reported("qc09", 1.0, 1.0, 1.0))
+                .is_err()
+        );
+        assert!(
+            runtime
+                .accept_status(Some("model-rotator-qc00"), reported("qc02", 1.0, 1.0, 1.0))
+                .is_err()
+        );
+        let mut old = reported("qc02", 1.0, 1.0, 1.0);
+        old.schema = "gail.model-rotation.status/v0".to_string();
+        assert!(runtime.accept_status(None, old).is_err());
+    }
+
+    #[test]
+    fn alias_routing_follows_measured_speed() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime("http://127.0.0.1:9", dir.path());
+        runtime.set_catalog(crate::model_rotation::planner::tests::qwen4_catalog());
+        runtime
+            .accept_status(None, reported("qc00", 0.2, 100.0, 30.0))
+            .unwrap();
+        runtime
+            .accept_status(None, reported("qc02", 6.0, 20.0, 30.0))
+            .unwrap();
+        runtime
+            .accept_status(None, reported("n1sdp", 28.0, 180.0, 30.0))
+            .unwrap();
+        let plan = runtime.replan_and_publish().unwrap();
+        assert!(!plan.host("qc00").unwrap().routing.as_ref().unwrap().usable);
+        for host in ["qc00", "qc02", "n1sdp"] {
+            runtime.set_served(host, &["qwen4:35b-a3b"], true);
+        }
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for _ in 0..16 {
+            let (profile, _) = runtime.resolve_alias_for("qwen-latest", None).unwrap();
+            *counts.entry(profile.name).or_default() += 1;
+        }
+        assert_eq!(counts.get("LlamaCppQC00"), None, "below the floor");
+        assert_eq!(counts.get("LlamaCppN1SDP"), Some(&10));
+        assert_eq!(counts.get("LlamaCppQC02"), Some(&6));
+        // Long prompts go where prompts are fast.
+        for _ in 0..4 {
+            let (profile, _) = runtime
+                .resolve_alias_for("qwen-latest", Some(5_000))
+                .unwrap();
+            assert_eq!(profile.name, "LlamaCppN1SDP");
+        }
+        // An unusable endpoint still serves when it is all there is.
+        runtime.set_served("qc02", &["qwen4:35b-a3b"], false);
+        runtime.set_served("n1sdp", &["qwen4:35b-a3b"], false);
+        assert_eq!(
+            runtime.resolve_alias("qwen-latest").unwrap().0.name,
+            "LlamaCppQC00"
+        );
+        let metrics = runtime.prometheus();
+        assert!(metrics.contains("gail_model_rotation_endpoint_usable{host=\"qc00\"} 0"));
+        assert!(
+            metrics.contains("gail_model_rotation_endpoint_routing_weight{host=\"qc02\"} 0.6")
         );
     }
 }

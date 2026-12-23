@@ -267,6 +267,7 @@ pub fn build_router_with_alexa(service: GailService, alexa: Arc<AlexaRuntime>) -
         .route("/v1/model-rotation", get(model_rotation_status))
         .route("/v1/model-rotation/plan", get(model_rotation_plan))
         .route("/v1/model-rotation/gate", get(model_rotation_gate))
+        .route("/v1/model-rotation/status", post(model_rotation_report))
         .route("/v1/status/api-schema", get(adaptive_api_schema_status))
         .route("/v1/status/api-issues", get(api_issues_status))
         .route("/v1/elm/status", get(elm_status))
@@ -1203,6 +1204,30 @@ async fn model_rotation_plan(
     Ok(Json(serde_json::to_value(plan)?))
 }
 
+/// An executor's status report: host facts, canary, eval and failures. The
+/// planner uses fresh reports instead of the configured capacities. Needs
+/// the `model_rotation` scope; a `model-rotator-<host>` token may report only
+/// for its host.
+async fn model_rotation_report(
+    State(service): State<GailService>,
+    headers: HeaderMap,
+    Json(status): Json<crate::model_rotation::executor::HostStatus>,
+) -> Result<Json<Value>> {
+    let auth = service.authorize(&headers, "model_rotation")?;
+    let runtime = service
+        .model_rotation()
+        .ok_or_else(model_rotation_disabled)?;
+    let host = runtime
+        .accept_status(auth.client_id.as_deref(), status)
+        .map_err(GailError::bad_request)?;
+    let plan = runtime.replan_and_publish();
+    Ok(Json(json!({
+        "stored": true,
+        "host": host,
+        "plan_id": plan.map(|plan| plan.plan_id),
+    })))
+}
+
 /// May this host's endpoint restart now? Idle (no Gail request in flight or
 /// waiting on its profile) and covered by a healthy peer of its tier.
 async fn model_rotation_gate(
@@ -1959,7 +1984,15 @@ async fn dispatch_openai_chat_completion(
         request.access_token.as_deref(),
         request.base_url.as_deref(),
     );
-    let route = resolve_openai_route(service, &request.model, request.provider.as_deref())?;
+    let route = resolve_openai_route_sized(
+        service,
+        &request.model,
+        request.provider.as_deref(),
+        Some(estimated_prompt_tokens(
+            &request.messages,
+            request.instructions.as_deref(),
+        )),
+    )?;
     let public_model = match &route {
         OpenAIResolvedRoute::Orchestrated { public_model, .. }
         | OpenAIResolvedRoute::Explicit { public_model, .. } => public_model.clone(),
@@ -2427,6 +2460,27 @@ fn resolve_openai_route(
     requested_model: &str,
     explicit_provider: Option<&str>,
 ) -> Result<OpenAIResolvedRoute> {
+    resolve_openai_route_sized(service, requested_model, explicit_provider, None)
+}
+
+/// Rough prompt size in tokens (four characters a token), for routing
+/// prefill-heavy requests away from endpoints with slow prompts.
+fn estimated_prompt_tokens(messages: &[ChatMessage], instructions: Option<&str>) -> u64 {
+    let chars = serde_json::to_string(messages)
+        .map(|text| text.len())
+        .unwrap_or_default()
+        + instructions.map(str::len).unwrap_or_default();
+    (chars / 4) as u64
+}
+
+/// As [`resolve_openai_route`], with the prompt size steering family-alias
+/// routing.
+fn resolve_openai_route_sized(
+    service: &GailService,
+    requested_model: &str,
+    explicit_provider: Option<&str>,
+    prompt_tokens: Option<u64>,
+) -> Result<OpenAIResolvedRoute> {
     let model = requested_model.trim();
     if model.is_empty() {
         return Err(GailError::bad_request(
@@ -2448,7 +2502,7 @@ fn resolve_openai_route(
     if let Some(runtime) = service.model_rotation()
         && runtime.config().family_for_alias(&lowered).is_some()
     {
-        if let Some((profile, served)) = runtime.resolve_alias(&lowered) {
+        if let Some((profile, served)) = runtime.resolve_alias_for(&lowered, prompt_tokens) {
             tracing::debug!(
                 alias = %model,
                 profile = %profile.name,

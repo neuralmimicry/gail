@@ -10,17 +10,30 @@
 //! behind the shared service-hook lock plus Gail's quiet/failover gate,
 //! switches the host's `llama-cpp` unit to the new model with rollback.
 //!
+//! Policy: within a family the newest generation that fits a host is the
+//! desired state. Speed never holds an upgrade back; it only shapes routing
+//! ([`planner::RoutingHint`]) and the `llama-server` arguments. Executors
+//! report measured host facts ([`facts`]) so plans follow the hosts as they
+//! are, and the fit is modelled per memory tier from the GGUF tensor classes
+//! ([`tiering`]), so a mixture-of-experts model is placed and timed by what it
+//! touches per token, not by its file size. A fixed eval set ([`eval`]) gives
+//! every canary an intelligence score, which also feeds the (off by default)
+//! cross-family comparison.
+//!
 //! Everything is off by default (`model_rotation.enabled: false`) and the
 //! default mode is `plan_only`: merging this code changes nothing live.
 //! See `docs/model-rotation.md`.
 
 pub mod catalog;
+pub mod eval;
 pub mod executor;
-pub(crate) mod gguf;
+pub mod facts;
+pub mod gguf;
 pub mod planner;
 pub mod runtime;
+pub mod tiering;
 
-use std::{cmp::Ordering, fmt};
+use std::{cmp::Ordering, collections::BTreeMap, fmt};
 
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -123,19 +136,25 @@ impl fmt::Display for Generation {
 }
 
 /// Parse the generation that follows `family` in a model name. Accepts Hub
-/// ids (`Qwen/Qwen4-35B-A3B`), GGUF file names and Ollama-style aliases
-/// (`qwen3.5:9b`). Returns `None` when the family is not followed by a
-/// version number (`Qwen-AgentWorld-35B-A3B`).
+/// ids (`Qwen/Qwen4-35B-A3B`, `google/gemma-3-27b-it`,
+/// `meta-llama/Llama-3.3-70B-Instruct`, `deepseek-ai/DeepSeek-V3.2`), GGUF
+/// file names and Ollama-style aliases (`qwen3.5:9b`). One `-`/`_` and a `v`
+/// may sit between the family and the number. Returns `None` when the family
+/// is not followed by a version number (`Qwen-AgentWorld-35B-A3B`).
 pub fn parse_generation(family: &str, name: &str) -> Option<Generation> {
     let family = family.trim();
     if family.is_empty() {
         return None;
     }
     let pattern = format!(
-        r"(?i)(?:^|[/_\-:\s]){}(\d+)(?:\.(\d+))?",
+        r"(?i)(?:^|[/_\-:\s]){}[-_]?v?(\d+)(?:\.(\d+))?",
         regex::escape(family)
     );
     let regex = Regex::new(&pattern).ok()?;
+    generation_from_captures(&regex, name)
+}
+
+fn generation_from_captures(regex: &Regex, name: &str) -> Option<Generation> {
     let captures = regex.captures(name.trim())?;
     let major = captures.get(1)?.as_str().parse().ok()?;
     let minor = captures
@@ -211,10 +230,32 @@ pub struct RotationFamilyConfig {
     pub allowed_pipeline_tags: Vec<String>,
     /// Case-insensitive regexes; a matching model id is not a candidate.
     pub exclude_name_patterns: Vec<String>,
-    /// When the newest generation fits nowhere on a host, consider older
-    /// generations that are still newer than the incumbent. Off by default:
-    /// the operator sees "does not fit" rather than a surprise model.
+    /// When the newest generation fits nowhere on a host, take the newest
+    /// older generation that fits and is still newer than the incumbent. On
+    /// by default: a newer generation is a necessity, so the newest one that
+    /// fits is the desired state. Off: only the newest generation is
+    /// planned, and a host where it does not fit keeps its incumbent.
     pub generation_fallback: bool,
+    /// Optional case-insensitive regex for families whose names do not put
+    /// the version right after the family name (`mistral-(?:small|large)-(\d+)(?:\.(\d+))?`).
+    /// Group 1 is the major version, group 2 the optional minor.
+    pub generation_pattern: Option<String>,
+}
+
+impl RotationFamilyConfig {
+    /// The generation of `name` in this family.
+    pub fn generation_of(&self, name: &str) -> Option<Generation> {
+        match self
+            .generation_pattern
+            .as_deref()
+            .filter(|pattern| !pattern.trim().is_empty())
+        {
+            Some(pattern) => Regex::new(&format!("(?i){pattern}"))
+                .ok()
+                .and_then(|regex| generation_from_captures(&regex, name)),
+            None => parse_generation(&self.name, name),
+        }
+    }
 }
 
 impl Default for RotationFamilyConfig {
@@ -240,7 +281,8 @@ impl Default for RotationFamilyConfig {
             .into_iter()
             .map(str::to_string)
             .collect(),
-            generation_fallback: false,
+            generation_fallback: true,
+            generation_pattern: None,
         }
     }
 }
@@ -254,6 +296,247 @@ pub struct MeasuredResident {
     pub repo: String,
     pub quant: String,
     pub resident_gib: f64,
+}
+
+/// What kind of device holds a host's models directory. Only
+/// non-rotational storage may serve weights by paging (lazy tables, cold
+/// experts); on an HDD, or when unknown, everything a model touches must
+/// stay resident in RAM or page cache.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageClass {
+    Nvme,
+    Ssd,
+    Hdd,
+    /// NFS, CIFS and other network filesystems.
+    Network,
+    /// tmpfs/ramfs.
+    Ram,
+    #[default]
+    Unknown,
+}
+
+impl StorageClass {
+    /// Can weights page from this device at an acceptable cost?
+    pub fn pages_well(self) -> bool {
+        matches!(self, Self::Nvme | Self::Ssd | Self::Ram)
+    }
+
+    /// Typical sequential read speed, GB/s (estimates only).
+    pub fn read_gbps(self) -> f64 {
+        match self {
+            Self::Nvme => 2.0,
+            Self::Ssd => 0.45,
+            Self::Hdd => 0.12,
+            Self::Network => 0.1,
+            Self::Ram => 10.0,
+            Self::Unknown => 0.12,
+        }
+    }
+
+    /// Typical latency of one random 4 KiB read, seconds (estimates only).
+    pub fn random_read_seconds(self) -> f64 {
+        match self {
+            Self::Nvme => 0.000_08,
+            Self::Ssd => 0.000_2,
+            Self::Hdd | Self::Unknown => 0.008,
+            Self::Network => 0.002,
+            Self::Ram => 0.000_001,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nvme => "nvme",
+            Self::Ssd => "ssd",
+            Self::Hdd => "hdd",
+            Self::Network => "network",
+            Self::Ram => "ram",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// The rotation policy (owner directive, 23 December 2026): a newer
+/// generation of a model is a necessity, speed only steers routing, and only
+/// functional failures roll back.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RotationPolicyConfig {
+    /// Never plan a candidate with fewer total parameters than the incumbent
+    /// unless Gail's own eval scores it at least as well (keeps "newer"
+    /// from meaning "a newer 2B replaces a 9B").
+    pub prevent_downsize: bool,
+    /// Measured generation speed (with the tuned arguments) below which an
+    /// endpoint is marked unusable for routing. Never a rollback reason.
+    pub unusable_below_tokens_per_second: f64,
+    /// Prompt speed below which prefill-heavy requests avoid an endpoint.
+    pub slow_prompt_tokens_per_second: f64,
+    /// Requests with more prompt tokens than this are prefill-heavy
+    /// (estimated at four characters per token).
+    pub prefill_heavy_prompt_tokens: u64,
+    /// A canary (or post-swap check) fails when its eval score is more than
+    /// this far below the incumbent's on the same host.
+    pub max_quality_regression: f64,
+    /// A canary fails below this absolute eval score.
+    pub min_quality_score: f64,
+    /// Executor-reported host facts older than this fall back to the
+    /// configured capacities.
+    pub facts_max_age_seconds: u64,
+    /// Weight of performance (vs intelligence) in candidate ranking, 0..1.
+    pub performance_weight: f64,
+    /// Generation speed that earns full performance marks.
+    pub target_tokens_per_second: f64,
+    pub cross_family: CrossFamilyPolicy,
+    /// Public benchmark names (case-insensitive substrings) that count
+    /// towards a model's public score.
+    pub public_benchmarks: Vec<String>,
+    /// Count self-reported (unverified) model-card results. Off: only
+    /// results the Hub marks `verified` count.
+    pub trust_unverified_public_evals: bool,
+    /// A candidate that failed functionally on a host (would not load,
+    /// failed the chat/JSON check or the eval) is not planned there again
+    /// at the same revision until this long has passed.
+    pub retry_failed_after_seconds: u64,
+}
+
+impl Default for RotationPolicyConfig {
+    fn default() -> Self {
+        Self {
+            prevent_downsize: true,
+            unusable_below_tokens_per_second: 0.5,
+            slow_prompt_tokens_per_second: 50.0,
+            prefill_heavy_prompt_tokens: 3000,
+            max_quality_regression: 0.15,
+            min_quality_score: 0.5,
+            facts_max_age_seconds: 6 * 3600,
+            performance_weight: 0.25,
+            target_tokens_per_second: 10.0,
+            cross_family: CrossFamilyPolicy::default(),
+            public_benchmarks: ["mmlu-pro", "gpqa", "livecodebench", "ifeval", "bbh", "math"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            trust_unverified_public_evals: false,
+            retry_failed_after_seconds: 7 * 24 * 3600,
+        }
+    }
+}
+
+/// Comparing model vendors. The comparison is always computed when more than
+/// one family is configured; switching an endpoint to another family is off
+/// by default.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CrossFamilyPolicy {
+    /// Let the plan move an endpoint to another family's model.
+    pub switch: bool,
+    /// The challenger's combined score must beat the endpoint family's pick
+    /// by at least this much, on Gail's own (measured) eval.
+    pub min_score_margin: f64,
+    /// Families compared for every endpoint (empty: all configured).
+    pub families: Vec<String>,
+}
+
+impl Default for CrossFamilyPolicy {
+    fn default() -> Self {
+        Self {
+            switch: false,
+            min_score_margin: 0.05,
+            families: Vec::new(),
+        }
+    }
+}
+
+/// The per-tier fit and speed model (see [`tiering`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TieringConfig {
+    /// Read each candidate quant's GGUF headers (HTTP range requests on the
+    /// shard starts) to classify tensors. Off: whole-file estimate only.
+    pub fetch_tensor_headers: bool,
+    /// Tensor-name regexes for routed expert banks.
+    pub expert_patterns: Vec<String>,
+    /// Tensor-name regexes for lazily read tables (per-layer n-gram
+    /// embeddings, engrams): a few rows per token, read from disk.
+    pub lazy_table_patterns: Vec<String>,
+    /// On non-rotational storage, this share of the CPU-side expert bytes
+    /// may stay on disk and page in when routed to.
+    pub cold_expert_fraction: f64,
+    /// On non-rotational storage, this share of each lazy table is assumed
+    /// hot in page cache; the rest pages from disk.
+    pub lazy_hot_fraction: f64,
+    /// VRAM for compute buffers at the default micro-batch, GiB.
+    pub gpu_overhead_gib: f64,
+    /// RAM for compute buffers, the process and the tokenizer, GiB.
+    pub cpu_overhead_gib: f64,
+    /// Share of the bandwidth bound a mixture-of-experts model reaches.
+    pub moe_efficiency: f64,
+    /// Share of the bandwidth bound a dense model reaches.
+    pub dense_efficiency: f64,
+}
+
+impl Default for TieringConfig {
+    fn default() -> Self {
+        Self {
+            fetch_tensor_headers: true,
+            expert_patterns: vec![r"_exps\.".to_string()],
+            lazy_table_patterns: vec![
+                r"^per_layer_token_embd\.".to_string(),
+                r"engram".to_string(),
+            ],
+            cold_expert_fraction: 0.15,
+            lazy_hot_fraction: 0.1,
+            gpu_overhead_gib: 1.0,
+            cpu_overhead_gib: 0.5,
+            moe_efficiency: 0.6,
+            dense_efficiency: 0.8,
+        }
+    }
+}
+
+/// llama.cpp build requirements. The executor never builds llama.cpp: a
+/// host below a candidate's minimum build gets an action item in the plan
+/// and a clean refusal from the executor.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlamaCppPolicy {
+    /// Minimum build per architecture (GGUF `general.architecture`, or the
+    /// Hub architecture tag).
+    pub min_builds: BTreeMap<String, u32>,
+    /// Builds at or above this get `--fit on --fit-target <reserve>`
+    /// placement; older builds get explicit `-ngl` / `--n-cpu-moe`.
+    pub fit_min_build: u32,
+}
+
+impl Default for LlamaCppPolicy {
+    fn default() -> Self {
+        Self {
+            min_builds: [("qwen4exp", 13141), ("qwen4_moe", 13141)]
+                .into_iter()
+                .map(|(arch, build)| (arch.to_string(), build))
+                .collect(),
+            fit_min_build: 13141,
+        }
+    }
+}
+
+impl LlamaCppPolicy {
+    /// The minimum build any of `architectures` needs.
+    pub fn min_build_for<'a>(
+        &self,
+        architectures: impl IntoIterator<Item = &'a str>,
+    ) -> Option<u32> {
+        architectures
+            .into_iter()
+            .filter_map(|arch| {
+                self.min_builds
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(arch))
+                    .map(|(_, build)| *build)
+            })
+            .max()
+    }
 }
 
 /// One local LLM endpoint (one host's `llama-cpp` unit) under rotation.
@@ -283,9 +566,26 @@ pub struct RotationEndpointConfig {
     pub ram_budget_gib: Option<f64>,
     pub gpu: bool,
     pub vram_gib: f64,
-    /// Explicit VRAM budget. Default: `vram_gib` minus 0.5 GiB.
+    /// Explicit VRAM cap. Default: total VRAM minus `vram_reserve_gib`.
     pub vram_budget_gib: Option<f64>,
+    /// VRAM kept free for other GPU work (rendering), GiB. Default 0.5.
+    pub vram_reserve_gib: Option<f64>,
     pub disk_free_gib: f64,
+    /// Storage class of the models directory when no fresh executor report
+    /// says otherwise. Unknown is treated like an HDD.
+    pub storage: StorageClass,
+    /// llama.cpp build number when no fresh executor report says otherwise.
+    pub llama_cpp_build: Option<u32>,
+    /// Effective RAM bandwidth, GB/s (speed estimates only).
+    pub memory_bandwidth_gbps: Option<f64>,
+    /// Effective VRAM bandwidth, GB/s (speed estimates only).
+    pub vram_bandwidth_gbps: Option<f64>,
+    /// Host-GPU link bandwidth, GB/s (default: from the measured PCIe link).
+    pub pcie_gbps: Option<f64>,
+    /// Effective CPU matmul throughput, GFLOP/s (speed estimates only).
+    pub cpu_gflops: Option<f64>,
+    /// Effective GPU matmul throughput, TFLOP/s (speed estimates only).
+    pub gpu_tflops: Option<f64>,
     /// The alias the endpoint serves today (`qwen3.5:9b`).
     pub current_model: Option<String>,
     pub notes: Option<String>,
@@ -323,8 +623,25 @@ pub struct RotationExecutorConfig {
     pub canary_ctx_size: u32,
     pub canary_threads: Option<u32>,
     pub canary_start_timeout_seconds: u64,
+    /// Deprecated and ignored: speed never fails a canary or triggers a
+    /// rollback. See `model_rotation.policy.unusable_below_tokens_per_second`.
     pub min_tokens_per_second: f64,
     pub smoke_max_tokens: u32,
+    /// Run Gail's fixed eval set (JSON, reasoning, code, trading-advisory
+    /// format) on every canary and on the incumbent, for the intelligence
+    /// score and the quality-regression check. Off: JSON smoke test only.
+    pub quality_eval: bool,
+    pub eval_max_tokens: u32,
+    /// Re-measure the incumbent's eval score after this long.
+    pub incumbent_eval_max_age_seconds: u64,
+    /// Collect host facts (memory, cgroup, disk, storage class, GPU, CPU,
+    /// llama.cpp build, incumbent footprint and speed) on every run.
+    pub collect_facts: bool,
+    /// POST every status to Gail's `/v1/model-rotation/status` (needs a
+    /// token with the `model_rotation` scope). The status file is written
+    /// either way.
+    pub report_to_gail: bool,
+    pub nvidia_smi_bin: String,
     pub lock_path: String,
     pub download_timeout_seconds: u64,
     pub status_dir: Option<String>,
@@ -352,8 +669,14 @@ impl Default for RotationExecutorConfig {
             canary_ctx_size: 4096,
             canary_threads: None,
             canary_start_timeout_seconds: 1800,
-            min_tokens_per_second: 2.0,
+            min_tokens_per_second: 0.0,
             smoke_max_tokens: 64,
+            quality_eval: true,
+            eval_max_tokens: 192,
+            incumbent_eval_max_age_seconds: 7 * 24 * 3600,
+            collect_facts: true,
+            report_to_gail: true,
+            nvidia_smi_bin: "nvidia-smi".to_string(),
             lock_path: "/run/lock/swarmhpc-service-hook.lock".to_string(),
             download_timeout_seconds: 6 * 3600,
             status_dir: None,
@@ -383,6 +706,9 @@ pub struct ModelRotationConfig {
     pub kv_cache_gib: f64,
     pub disk_margin_gib: f64,
     pub measured_resident: Vec<MeasuredResident>,
+    pub policy: RotationPolicyConfig,
+    pub tiering: TieringConfig,
+    pub llama_cpp: LlamaCppPolicy,
     pub endpoints: Vec<RotationEndpointConfig>,
     pub executor: RotationExecutorConfig,
 }
@@ -405,6 +731,9 @@ impl Default for ModelRotationConfig {
             kv_cache_gib: 2.0,
             disk_margin_gib: 10.0,
             measured_resident: Vec::new(),
+            policy: RotationPolicyConfig::default(),
+            tiering: TieringConfig::default(),
+            llama_cpp: LlamaCppPolicy::default(),
             endpoints: Vec::new(),
             executor: RotationExecutorConfig::default(),
         }
@@ -432,12 +761,70 @@ impl ModelRotationConfig {
         self.memory_headroom_gib = self.memory_headroom_gib.clamp(0.0, 64.0);
         self.kv_cache_gib = self.kv_cache_gib.clamp(0.0, 64.0);
         self.disk_margin_gib = self.disk_margin_gib.clamp(0.0, 1024.0);
+        let policy = &mut self.policy;
+        policy.unusable_below_tokens_per_second =
+            finite_or(policy.unusable_below_tokens_per_second, 0.5).clamp(0.0, 1000.0);
+        policy.slow_prompt_tokens_per_second =
+            finite_or(policy.slow_prompt_tokens_per_second, 50.0).clamp(0.0, 1e6);
+        policy.max_quality_regression =
+            finite_or(policy.max_quality_regression, 0.15).clamp(0.0, 1.0);
+        policy.min_quality_score = finite_or(policy.min_quality_score, 0.5).clamp(0.0, 1.0);
+        policy.facts_max_age_seconds = policy.facts_max_age_seconds.clamp(60, 30 * 24 * 3600);
+        policy.retry_failed_after_seconds = policy
+            .retry_failed_after_seconds
+            .clamp(3600, 365 * 24 * 3600);
+        policy.performance_weight = finite_or(policy.performance_weight, 0.25).clamp(0.0, 1.0);
+        policy.target_tokens_per_second =
+            finite_or(policy.target_tokens_per_second, 10.0).clamp(0.1, 1e4);
+        policy.cross_family.min_score_margin =
+            finite_or(policy.cross_family.min_score_margin, 0.05).clamp(0.0, 1.0);
+        policy.cross_family.families = policy
+            .cross_family
+            .families
+            .iter()
+            .map(|family| family.trim().to_ascii_lowercase())
+            .filter(|family| !family.is_empty())
+            .collect();
+        let tiering = &mut self.tiering;
+        tiering.cold_expert_fraction = finite_or(tiering.cold_expert_fraction, 0.15).clamp(0.0, 0.9);
+        tiering.lazy_hot_fraction = finite_or(tiering.lazy_hot_fraction, 0.1).clamp(0.0, 1.0);
+        tiering.gpu_overhead_gib = finite_or(tiering.gpu_overhead_gib, 1.0).clamp(0.0, 16.0);
+        tiering.cpu_overhead_gib = finite_or(tiering.cpu_overhead_gib, 0.5).clamp(0.0, 16.0);
+        tiering.moe_efficiency = finite_or(tiering.moe_efficiency, 0.6).clamp(0.05, 1.0);
+        tiering.dense_efficiency = finite_or(tiering.dense_efficiency, 0.8).clamp(0.05, 1.0);
+        for pattern in tiering
+            .expert_patterns
+            .iter()
+            .chain(&tiering.lazy_table_patterns)
+        {
+            Regex::new(pattern).map_err(|_| {
+                GailError::invalid_config(format!(
+                    "invalid model_rotation.tiering tensor pattern `{pattern}`"
+                ))
+            })?;
+        }
         for family in &mut self.families {
             family.name = family.name.trim().to_ascii_lowercase();
             if family.name.is_empty() {
                 return Err(GailError::invalid_config(
                     "model_rotation.families[].name must not be empty",
                 ));
+            }
+            if let Some(pattern) = family
+                .generation_pattern
+                .as_deref()
+                .filter(|pattern| !pattern.trim().is_empty())
+            {
+                let regex = Regex::new(&format!("(?i){pattern}")).map_err(|_| {
+                    GailError::invalid_config(format!(
+                        "invalid model_rotation generation_pattern `{pattern}`"
+                    ))
+                })?;
+                if regex.captures_len() < 2 {
+                    return Err(GailError::invalid_config(format!(
+                        "model_rotation generation_pattern `{pattern}` needs a capture group for the major version"
+                    )));
+                }
             }
             for pattern in &family.exclude_name_patterns {
                 Regex::new(&format!("(?i){pattern}")).map_err(|_| {
@@ -479,8 +866,12 @@ impl ModelRotationConfig {
         executor.host_id = executor.host_id.trim().to_string();
         executor.canary_start_timeout_seconds =
             executor.canary_start_timeout_seconds.clamp(30, 6 * 3600);
-        executor.min_tokens_per_second = executor.min_tokens_per_second.max(0.0);
+        executor.min_tokens_per_second = finite_or(executor.min_tokens_per_second, 0.0).max(0.0);
         executor.smoke_max_tokens = executor.smoke_max_tokens.clamp(8, 1024);
+        executor.eval_max_tokens = executor.eval_max_tokens.clamp(16, 2048);
+        executor.incumbent_eval_max_age_seconds = executor
+            .incumbent_eval_max_age_seconds
+            .clamp(3600, 90 * 24 * 3600);
         if executor.canary_port == executor.service_port {
             return Err(GailError::invalid_config(
                 "model_rotation.executor.canary_port must differ from service_port",
@@ -512,6 +903,10 @@ impl ModelRotationConfig {
             .map(|item| item.resident_gib)
             .filter(|value| value.is_finite() && *value > 0.0)
     }
+}
+
+fn finite_or(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() { value } else { fallback }
 }
 
 pub(crate) const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
