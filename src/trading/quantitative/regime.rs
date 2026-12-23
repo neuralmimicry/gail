@@ -758,6 +758,10 @@ pub struct OverlayLimits {
     pub exit_order_max_usd: f64,
     /// Re-entry cap (`micro_trade_max_usd`).
     pub entry_order_max_usd: f64,
+    /// Free USDT that live re-entries can spend, when known. Re-entry targets
+    /// are then scaled pro rata to it (see [`RegimeOverlayState::reentry_scale`]);
+    /// `None` restores every sleeve in full, as before.
+    pub reentry_cash_usd: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1062,6 +1066,7 @@ impl RegimeOverlayState {
             .iter()
             .map(|holding| (asset_key(&holding.asset), holding))
             .collect::<BTreeMap<_, _>>();
+        let reentry_scale = self.reentry_scale(holdings, config, limits);
         let mut actions = Vec::new();
         for (key, entry) in &self.assets {
             if config.excludes(key) {
@@ -1133,7 +1138,8 @@ impl RegimeOverlayState {
                     let actual_quantity = holding.map(|holding| holding.quantity).unwrap_or(0.0);
                     let current_value =
                         self.effective_quantity(key, actual_quantity, config) * price;
-                    let remaining = reentry_remaining_usd(record, current_value);
+                    let remaining =
+                        scaled_reentry_remaining_usd(record, current_value, reentry_scale);
                     let Some(amount) = stage_order_usd(
                         remaining,
                         limits.entry_order_max_usd,
@@ -1161,9 +1167,10 @@ impl RegimeOverlayState {
                         remaining_usd: remaining,
                         stage,
                         reason: format!(
-                            "regime back on ({}): {}; re-entry stage {stage}, ${amount:.2} of ${remaining:.2} toward the pre-exit ${:.2}",
+                            "regime back on ({}): {}; re-entry stage {stage}, ${amount:.2} of ${remaining:.2} toward {:.0} % of the pre-exit ${:.2}",
                             config.rule_label(),
                             entry.evaluation.reason,
+                            100.0 * reentry_scale,
                             record.pre_exit_value_usd
                         ),
                     });
@@ -1179,6 +1186,68 @@ impl RegimeOverlayState {
                 .then_with(|| left.asset.cmp(&right.asset))
         });
         actions
+    }
+
+    /// The share of each recorded sleeve that live re-entries restore: 1.0
+    /// when the cash covers every open sleeve, else the free USDT plus what
+    /// the recorded coins are worth now, divided by their pre-exit values.
+    ///
+    /// Every open exit record counts, `off` ones too, so the coin that turns
+    /// back on first cannot spend the cash the others' sleeves need: no
+    /// single coin can take the whole book. Each coin's target is its
+    /// pre-exit value times this share, so the split stays pro rata as
+    /// stages fill (bought value moves from cash to the coin, the total is
+    /// unchanged). Paper mode, and an unknown cash balance, restore in full;
+    /// execution still caps each buy at the venue's free quote.
+    pub fn reentry_scale(
+        &self,
+        holdings: &[OverlayHolding],
+        config: &RegimeOverlayConfig,
+        limits: &OverlayLimits,
+    ) -> f64 {
+        let Some(cash) = limits.reentry_cash_usd.filter(|cash| cash.is_finite()) else {
+            return 1.0;
+        };
+        if !config.is_live() || !config.reentry_enabled() {
+            return 1.0;
+        }
+        let holdings_by_asset = holdings
+            .iter()
+            .map(|holding| (asset_key(&holding.asset), holding))
+            .collect::<BTreeMap<_, _>>();
+        let mut claims = 0.0;
+        let mut held = 0.0;
+        for (key, entry) in &self.assets {
+            if config.excludes(key) {
+                continue;
+            }
+            let Some(record) = entry
+                .exit
+                .as_ref()
+                .filter(|record| record.mode == config.mode.as_str())
+            else {
+                continue;
+            };
+            if !(record.pre_exit_value_usd.is_finite() && record.pre_exit_value_usd > 0.0) {
+                continue;
+            }
+            claims += record.pre_exit_value_usd;
+            let holding = holdings_by_asset.get(key).copied();
+            let price = holding
+                .map(|holding| holding.price)
+                .filter(|price| price.is_finite() && *price > 0.0)
+                .or_else(|| entry.evaluation.close.filter(|price| *price > 0.0));
+            if let (Some(holding), Some(price)) = (holding, price) {
+                let value = self.effective_quantity(key, holding.quantity, config) * price;
+                if value.is_finite() {
+                    held += value.max(0.0);
+                }
+            }
+        }
+        if claims <= 0.0 {
+            return 1.0;
+        }
+        ((cash.max(0.0) + held) / claims).clamp(0.0, 1.0)
     }
 
     /// [`Self::plan_actions`] without assets whose last order made no
@@ -1328,7 +1397,21 @@ impl RegimeOverlayState {
 /// Amount still to buy back: the gap to the recorded sleeve, and never more
 /// than the sleeve in total across re-entry orders.
 fn reentry_remaining_usd(record: &RegimeExitRecord, current_value_usd: f64) -> f64 {
-    let to_target = record.pre_exit_value_usd - current_value_usd.max(0.0);
+    scaled_reentry_remaining_usd(record, current_value_usd, 1.0)
+}
+
+/// [`reentry_remaining_usd`] toward `scale` times the recorded sleeve.
+fn scaled_reentry_remaining_usd(
+    record: &RegimeExitRecord,
+    current_value_usd: f64,
+    scale: f64,
+) -> f64 {
+    let scale = if scale.is_finite() {
+        scale.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let to_target = record.pre_exit_value_usd * scale - current_value_usd.max(0.0);
     let budget = record.pre_exit_value_usd - record.reentered_usd;
     to_target.min(budget).max(0.0)
 }
@@ -1698,6 +1781,7 @@ mod tests {
             min_order_usd: 1.0,
             exit_order_max_usd: 25.0,
             entry_order_max_usd: 25.0,
+            reentry_cash_usd: None,
         }
     }
 
@@ -2151,6 +2235,90 @@ mod tests {
         state.apply_evaluation("SOL", None, off_evaluation(), None, T0 + 2.0 * DAY_SECONDS);
         assert!(state.assets["SOL"].venue_minimum.is_none());
         assert_eq!(state.venue_minimum_rejections_total, 2);
+    }
+
+    /// 2026-12: $428 of open sleeves (ZEC $210) against $180 of USDT. The
+    /// first coin back on must not spend the cash the other sleeves need.
+    #[test]
+    fn live_reentry_is_sized_pro_rata_to_the_free_usdt_so_no_coin_takes_the_book() {
+        let config = enabled(RegimeOverlayMode::Live);
+        let coin = |asset: &str, value: f64| OverlayHolding {
+            asset: asset.into(),
+            exchange: "bitget".into(),
+            quantity: value / 80.0,
+            price: 80.0,
+        };
+        let cash = |usd: f64| OverlayLimits {
+            reentry_cash_usd: Some(usd),
+            ..limits()
+        };
+        let mut state = RegimeOverlayState::default();
+        for asset in ["ZEC", "SOL", "XRP"] {
+            state.apply_evaluation(asset, Some("bitget".into()), off_evaluation(), None, T0);
+        }
+        // Sleeves of $210 + $57 + $35 = $302, all sold; $151 of USDT is left.
+        state.sync_exit_records(
+            &[coin("ZEC", 210.0), coin("SOL", 57.0), coin("XRP", 35.0)],
+            &config,
+            &limits(),
+            T0,
+        );
+        assert!((state.reentry_scale(&[], &config, &cash(151.0)) - 0.5).abs() < 1e-12);
+        // Unknown cash, enough cash, or paper mode restore every sleeve in full.
+        assert_eq!(state.reentry_scale(&[], &config, &limits()), 1.0);
+        assert_eq!(state.reentry_scale(&[], &config, &cash(400.0)), 1.0);
+        let paper = enabled(RegimeOverlayMode::Paper);
+        assert_eq!(state.reentry_scale(&[], &paper, &cash(151.0)), 1.0);
+        // An excluded coin's sleeve claims no cash.
+        let mut excluding = config.clone();
+        excluding.excluded_assets = vec!["XRP".into()];
+        assert!((state.reentry_scale(&[], &excluding, &cash(151.0)) - 151.0 / 267.0).abs() < 1e-12);
+
+        // ZEC is back on first: it re-buys half its sleeve in capped stages,
+        // not the whole $151.
+        state.apply_evaluation("ZEC", None, on_evaluation(), None, T0 + DAY_SECONDS);
+        let mut usdt = 151.0;
+        let mut zec = 0.0;
+        let mut stages = Vec::new();
+        for _ in 0..10 {
+            let holdings = [coin("ZEC", zec)];
+            let actions = state.plan_actions(&holdings, &config, &cash(usdt));
+            let Some(action) = actions.first() else {
+                break;
+            };
+            assert_eq!(action.asset, "ZEC");
+            assert!(
+                action
+                    .reason
+                    .contains("toward 50 % of the pre-exit $210.00")
+            );
+            state.record_execution(
+                "ZEC",
+                OverlayActionKind::Reentry,
+                action.amount_usd,
+                80.0,
+                false,
+                T0 + DAY_SECONDS,
+            );
+            usdt -= action.amount_usd;
+            zec += action.amount_usd;
+            stages.push(action.amount_usd);
+        }
+        assert!((zec - 105.0).abs() < 1e-9, "{stages:?}");
+        assert_eq!(stages.len(), 5, "{stages:?}");
+
+        // SOL then gets half its sleeve from the cash kept for it.
+        state.apply_evaluation("SOL", None, on_evaluation(), None, T0 + 2.0 * DAY_SECONDS);
+        let actions = state.plan_actions(&[coin("ZEC", zec)], &config, &cash(usdt));
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].asset, "SOL");
+        assert!((actions[0].remaining_usd - 28.5).abs() < 1e-9);
+
+        // The retirement check is not cash-scaled: a sleeve restored only in
+        // part keeps its record for when cash is back.
+        let events = state.sync_exit_records(&[coin("ZEC", zec)], &config, &cash(usdt), T0);
+        assert!(events.is_empty(), "{events:?}");
+        assert!(state.assets["ZEC"].exit.is_some());
     }
 
     #[test]

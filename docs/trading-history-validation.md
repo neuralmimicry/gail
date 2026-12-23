@@ -137,8 +137,22 @@ to the interval's start.
 `decision_policy`: declared and effective limits, override presence, open
 position count, available slots, buy-capacity exhaustion, live permission,
 paper requirements and the shared profitability predicate used during actual
-execution. No credentials or individual holdings are included. Runtime
-overrides take precedence over deployment YAML. Operators should review and
+execution. No credentials or individual holdings are included.
+`live_execution_permission` is only the operator flag. With the auto gate on,
+Gail trades live while it stays false, so `live_execution_effective` reports
+the gate itself, computed as the execution path computes it:
+- `effective` covers signal orders and re-entries, and
+  `overlay_exits_effective` covers live overlay exits, which may skip the
+  profitability gate;
+- `paper_qualified`, `paper_revision_matches` and
+  `paper_qualification_expires_at` show the paper evidence for the running
+  decision fingerprint;
+- `auto_live_ready`, `operator_permission` and `profitability_qualified` are
+  the other inputs.
+
+The live-trial loss watchdog reads this gate to tell Gail's own lost-track
+fills from the owner's trades. Runtime overrides take precedence over
+deployment YAML. Operators should review and
 back up the complete overrides before selectively clearing a drifted field
 through the administrator-only configuration API.
 

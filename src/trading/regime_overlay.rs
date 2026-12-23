@@ -29,7 +29,9 @@ use tracing::info;
 
 use super::config::TradingConfig;
 use super::decision::{RegimeOverlayIntent, TradeDecision};
-use super::octobot::{MarketSnapshot, OctobotClient, OctobotPortfolio, VenueMinimumRejection};
+use super::octobot::{
+    CurrencyBalance, MarketSnapshot, OctobotClient, OctobotPortfolio, VenueMinimumRejection,
+};
 use super::quantitative::regime::{
     DAY_SECONDS, OverlayAction, OverlayActionKind, OverlayHolding, OverlayLimits, RegimeEvaluation,
     RegimeOverlayConfig, RegimeOverlayState, RegimeSignal, RegimeSwitch, evaluate_regime,
@@ -95,7 +97,33 @@ pub(super) fn overlay_holdings(portfolio: &OctobotPortfolio) -> Vec<OverlayHoldi
     holdings
 }
 
-/// Order limits from the effective (runtime-overridable) trade caps.
+/// Free USDT that the overlay's `{asset}/USDT` re-entries can spend: the free
+/// USDT on every venue, since execution routes a buy to a venue holding free
+/// quote (2026-12: Bitget's alone; Binance holds none). Only USDT counts, as
+/// every re-entry is quoted in it. `None` without a snapshot.
+pub(super) fn reentry_cash_usd(portfolio: &OctobotPortfolio) -> Option<f64> {
+    let free_usdt = |balances: &std::collections::HashMap<String, CurrencyBalance>| {
+        balances
+            .iter()
+            .filter(|(asset, _)| asset.trim().eq_ignore_ascii_case("USDT"))
+            .map(|(_, balance)| balance.free)
+            .filter(|free| free.is_finite() && *free > 0.0)
+            .sum::<f64>()
+    };
+    if portfolio.exchange_currencies.is_empty() {
+        return Some(free_usdt(&portfolio.currencies));
+    }
+    Some(
+        portfolio
+            .exchange_currencies
+            .values()
+            .map(free_usdt)
+            .sum::<f64>(),
+    )
+}
+
+/// Order limits from the effective (runtime-overridable) trade caps, with
+/// the re-entry cash from the latest portfolio snapshot.
 pub(super) fn overlay_limits(state: &TradingState, config: &TradingConfig) -> OverlayLimits {
     let overrides = state.config_overrides.as_ref();
     let min_order_usd = overrides
@@ -110,6 +138,7 @@ pub(super) fn overlay_limits(state: &TradingState, config: &TradingConfig) -> Ov
         min_order_usd,
         exit_order_max_usd: config.quantitative.regime_overlay.exit_order_max_usd,
         entry_order_max_usd,
+        reentry_cash_usd: state.current_portfolio.as_ref().and_then(reentry_cash_usd),
     }
 }
 
@@ -521,9 +550,13 @@ pub(super) async fn plan_decisions(
         return Vec::new();
     }
     let holdings = overlay_holdings(portfolio);
+    let reentry_cash = reentry_cash_usd(portfolio);
     let draft = {
         let mut current = state.0.lock().await;
-        let limits = overlay_limits(&current, config);
+        let limits = OverlayLimits {
+            reentry_cash_usd: reentry_cash,
+            ..overlay_limits(&current, config)
+        };
         let effective = effective_overlay(&current, config);
         let now = now_ts();
         // Record pre-exit sleeves for holdings that turned `off` since the
@@ -597,7 +630,10 @@ pub(super) async fn plan_decisions(
     }
     let (actions, intents) = {
         let current = state.0.lock().await;
-        let limits = overlay_limits(&current, config);
+        let limits = OverlayLimits {
+            reentry_cash_usd: reentry_cash,
+            ..overlay_limits(&current, config)
+        };
         let effective = effective_overlay(&current, config);
         let actions =
             current
@@ -1122,6 +1158,8 @@ pub fn status_json(state: &TradingState, config: &TradingConfig) -> Value {
         "config_errors": overlay.config_errors,
         "min_order_usd": limits.min_order_usd,
         "entry_order_max_usd": limits.entry_order_max_usd,
+        "reentry_cash_usd": limits.reentry_cash_usd,
+        "reentry_scale": state.regime_overlay.reentry_scale(&holdings, overlay, &limits),
         "last_refresh_at": state.regime_overlay.last_refresh_at,
         "last_refresh_error": state.regime_overlay.last_refresh_error,
         "switches_total": state.regime_overlay.switches_total,
@@ -2436,6 +2474,26 @@ mod tests {
             balance.free = 0.00001;
             balance.value_usd = Some(0.5);
         }
+        // With no free USDT nothing can be bought back: re-entry targets are
+        // sized pro rata to the cash.
+        assert!(
+            plan_decisions(&config, &state, &client, &emptied)
+                .await
+                .is_empty()
+        );
+        // The exit's proceeds back as free USDT fund the full sleeve.
+        let usdt = CurrencyBalance {
+            free: 100.0,
+            locked: 0.0,
+            total: 100.0,
+            value_usd: Some(100.0),
+        };
+        emptied.currencies.insert("USDT".into(), usdt.clone());
+        emptied
+            .exchange_currencies
+            .get_mut("binance")
+            .unwrap()
+            .insert("USDT".into(), usdt);
         let decisions = plan_decisions(&config, &state, &client, &emptied).await;
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].action, TradeAction::Buy);
@@ -2736,6 +2794,7 @@ mod tests {
                     min_order_usd: 1.0,
                     exit_order_max_usd: 60.0,
                     entry_order_max_usd: 25.0,
+                    reentry_cash_usd: None,
                 },
                 3.0,
             );

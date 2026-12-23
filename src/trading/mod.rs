@@ -396,7 +396,8 @@ async fn run_evaluation_loop(
         config.advisor_round_timeout_seconds,
         config.advisor_early_quorum,
         config.advisory_candidate_limit,
-    );
+    )
+    .with_min_buy_usd(config.micro_trade_min_usd);
     let decision_engine = DecisionEngine::new(config.fuzzy_weight);
     let data_path = PathBuf::from(&config.data_path);
     let market_data_lake = if config.market_datalake_enabled {
@@ -4349,6 +4350,84 @@ fn paper_decision_fingerprint(
     format!("{prefix}:decision:{digest}")
 }
 
+fn paper_qualification_policy(config: &TradingConfig) -> PaperQualificationPolicy {
+    PaperQualificationPolicy {
+        min_evaluations: config.paper_qualification_min_evaluations,
+        min_validated_intents: config.paper_qualification_min_validated_intents,
+        validity_seconds: config.paper_qualification_validity_seconds as f64,
+        intent_lease_seconds: config.execution_lease_seconds,
+    }
+}
+
+/// `(auto_live_ready, effective_live_execution)` for one order.
+///
+/// `live_execution_enabled` is an operator permission, not a bypass of
+/// qualification: a deployment with that flag set still stays in
+/// paper-observation mode until the current build has qualified. The auto
+/// gate goes live without the flag once paper qualification and the
+/// profitability gate both pass.
+fn live_execution_gate(
+    config: &TradingConfig,
+    paper_qualified: bool,
+    profitability_gate_passed: bool,
+    overlay_paper_only: bool,
+) -> (bool, bool) {
+    let auto_live_ready =
+        config.live_execution_auto_gate_enabled && paper_qualified && profitability_gate_passed;
+    let effective = !overlay_paper_only
+        && (config.live_execution_enabled || auto_live_ready)
+        && paper_qualified
+        && profitability_gate_passed;
+    (auto_live_ready, effective)
+}
+
+/// Whether an order would go live now, by the gate `execute_if_warranted`
+/// applies, for status readers such as the live-trial loss watchdog.
+///
+/// `decision_policy.live_execution_permission` only echoes the operator
+/// flag, which stays false while the auto gate trades live. `effective`
+/// covers signal orders and overlay re-entries (they need the profitability
+/// gate); `overlay_exits_effective` covers live overlay exits, which may skip
+/// it. Signal, risk, freshness, balance and lease gates still apply to each
+/// order, and a paused bridge places none.
+pub(crate) fn live_execution_status(
+    state: &TradingState,
+    config: &TradingConfig,
+    elm_model_fingerprint: Option<&str>,
+    now: f64,
+) -> serde_json::Value {
+    let revision =
+        paper_decision_fingerprint(crate::build_info::revision(), elm_model_fingerprint, config);
+    let policy = paper_qualification_policy(config);
+    let paper_qualified = state
+        .paper_qualification
+        .is_qualified(&revision, now, policy);
+    let profitability_qualified = backtest_profitability_qualified(config, state);
+    let overlay_config = &config.quantitative.regime_overlay;
+    let (auto_live_ready, effective) =
+        live_execution_gate(config, paper_qualified, profitability_qualified, false);
+    let (_, overlay_exits_effective) = live_execution_gate(
+        config,
+        paper_qualified,
+        profitability_qualified || overlay_config.exits_exempt_from_backtest_gate(),
+        !overlay_config.is_live(),
+    );
+    json!({
+        "effective": effective,
+        "overlay_exits_effective": overlay_exits_effective,
+        "auto_live_ready": auto_live_ready,
+        "operator_permission": config.live_execution_enabled,
+        "auto_gate_enabled": config.live_execution_auto_gate_enabled,
+        "paper_qualified": paper_qualified,
+        "paper_revision_matches": state.paper_qualification.build_revision == revision,
+        "paper_qualification_expires_at": state
+            .paper_qualification
+            .qualified_at
+            .map(|qualified_at| qualified_at + policy.validity_seconds.max(1.0)),
+        "profitability_qualified": profitability_qualified,
+    })
+}
+
 /// Shared execution/status predicate, so the diagnostic API reports the gate
 /// that actually controls execution instead of reconstructing a second policy.
 fn backtest_profitability_qualified(config: &TradingConfig, state: &TradingState) -> bool {
@@ -5005,12 +5084,7 @@ async fn execute_if_warranted(
             .await;
         return ExecutionOutcome::NotExecuted;
     };
-    let paper_policy = PaperQualificationPolicy {
-        min_evaluations: config.paper_qualification_min_evaluations,
-        min_validated_intents: config.paper_qualification_min_validated_intents,
-        validity_seconds: config.paper_qualification_validity_seconds as f64,
-        intent_lease_seconds: config.execution_lease_seconds,
-    };
+    let paper_policy = paper_qualification_policy(config);
     let build_revision =
         paper_decision_fingerprint(crate::build_info::revision(), elm_model_fingerprint, config);
     let paper_qualified = {
@@ -5035,17 +5109,15 @@ async fn execute_if_warranted(
     let profitability_gate_passed = profitability_qualified || overlay_exit_exempt;
     // Paper-mode overlay orders never go live, whatever the global setting.
     let overlay_paper_only = overlay_intent.is_some() && !overlay_config.is_live();
-    let auto_live_ready =
-        config.live_execution_auto_gate_enabled && paper_qualified && profitability_gate_passed;
-    // `live_execution_enabled` is an operator permission, not a bypass of
-    // qualification.  In particular, a deployment with that flag set must
-    // still remain in paper-observation mode until the current build has
-    // qualified.  This allows a clean paper window to accumulate instead of
-    // entering the live path and silently starving qualification evidence.
-    let effective_live_execution = !overlay_paper_only
-        && (config.live_execution_enabled || auto_live_ready)
-        && paper_qualified
-        && profitability_gate_passed;
+    // A flagged deployment stays in paper mode until this build qualifies, so
+    // a clean paper window accumulates instead of the live path silently
+    // starving qualification evidence (see `live_execution_gate`).
+    let (auto_live_ready, effective_live_execution) = live_execution_gate(
+        config,
+        paper_qualified,
+        profitability_gate_passed,
+        overlay_paper_only,
+    );
 
     if !effective_live_execution {
         if decision.override_applied {
