@@ -560,6 +560,14 @@ pub struct LlamaCppPolicy {
     /// Builds at or above this get `--fit on --fit-target <reserve>`
     /// placement; older builds get explicit `-ngl` / `--n-cpu-moe`.
     pub fit_min_build: u32,
+    /// Estimated cost of a CPU-only build, for the build scheduler.
+    pub build_cpu: BuildCost,
+    /// Estimated cost of a CUDA build (nvcc on the ggml-cuda kernel
+    /// instances needs several times the memory of a CPU-only build).
+    pub build_cuda: BuildCost,
+    /// Hosts that never build (`qc*`: heavy aarch64 builds crashed qc01 and
+    /// qc00). A trailing `*` matches a prefix.
+    pub never_build_on: Vec<String>,
 }
 
 impl Default for LlamaCppPolicy {
@@ -570,11 +578,75 @@ impl Default for LlamaCppPolicy {
                 .map(|(arch, build)| (arch.to_string(), build))
                 .collect(),
             fit_min_build: 13141,
+            build_cpu: BuildCost {
+                jobs: 4,
+                base_ram_gib: 1.0,
+                ram_per_job_gib: 1.0,
+            },
+            build_cuda: BuildCost {
+                jobs: 4,
+                base_ram_gib: 2.0,
+                ram_per_job_gib: 3.0,
+            },
+            never_build_on: vec!["qc*".to_string()],
         }
     }
 }
 
+/// What one llama.cpp build costs: peak RAM is `base_ram_gib +
+/// ram_per_job_gib × jobs`, one job per core.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BuildCost {
+    /// Parallel compile jobs (and cores) the estimate is for.
+    pub jobs: u32,
+    pub base_ram_gib: f64,
+    pub ram_per_job_gib: f64,
+}
+
+impl Default for BuildCost {
+    fn default() -> Self {
+        Self {
+            jobs: 4,
+            base_ram_gib: 1.0,
+            ram_per_job_gib: 1.0,
+        }
+    }
+}
+
+impl BuildCost {
+    pub fn peak_ram_gib(&self, jobs: u32) -> f64 {
+        self.base_ram_gib + self.ram_per_job_gib * f64::from(jobs.max(1))
+    }
+
+    /// The most jobs (up to `jobs`) that fit in `spare_gib`; 0 if not even
+    /// one does.
+    pub fn jobs_within(&self, spare_gib: f64, cores: Option<u32>) -> u32 {
+        if self.ram_per_job_gib <= 0.0 {
+            return self.jobs.min(cores.unwrap_or(self.jobs));
+        }
+        let fit = ((spare_gib - self.base_ram_gib) / self.ram_per_job_gib).floor();
+        if !fit.is_finite() || fit < 1.0 {
+            return 0;
+        }
+        (fit as u32)
+            .min(self.jobs)
+            .min(cores.unwrap_or(self.jobs).max(1))
+    }
+}
+
 impl LlamaCppPolicy {
+    /// Whether `host` may never build (`never_build_on`).
+    pub fn never_builds_on(&self, host: &str) -> bool {
+        self.never_build_on.iter().any(|pattern| {
+            let pattern = pattern.trim();
+            match pattern.strip_suffix('*') {
+                Some(prefix) => host.starts_with(prefix),
+                None => host == pattern,
+            }
+        })
+    }
+
     /// The minimum build any of `architectures` needs.
     pub fn min_build_for<'a>(
         &self,
@@ -831,6 +903,14 @@ impl ModelRotationConfig {
     pub fn normalize(&mut self) -> Result<()> {
         self.hf_api_base = self.hf_api_base.trim().trim_end_matches('/').to_string();
         self.vendor_discovery.normalize();
+        for cost in [
+            &mut self.llama_cpp.build_cpu,
+            &mut self.llama_cpp.build_cuda,
+        ] {
+            cost.jobs = cost.jobs.clamp(1, 256);
+            cost.base_ram_gib = cost.base_ram_gib.clamp(0.0, 1024.0);
+            cost.ram_per_job_gib = cost.ram_per_job_gib.clamp(0.0, 64.0);
+        }
         if self.enabled {
             let parsed = url::Url::parse(&self.hf_api_base).map_err(|_| {
                 GailError::invalid_config("model_rotation.hf_api_base must be a URL")

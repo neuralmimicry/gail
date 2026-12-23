@@ -356,7 +356,8 @@ maps architectures to minimum builds (`qwen4exp` and `qwen4_moe` are
   stays `rotate`, because the newer model is still the target. It also gets:
   - `blocked_by: llama_cpp`;
   - an action item: "needs llama.cpp >= b13141 for `qwen4exp` (host has
-    b11670): install the prebuilt centriq2400 artefact".
+    b11670): install the prebuilt centriq2400 artefact, built where it fits",
+    with a `build` request for the build scheduler (below).
 
   A reported build number decides, because an architecture name can predate
   the implementation a release needs. The estate's b11670 `libllama.so`
@@ -371,20 +372,56 @@ maps architectures to minimum builds (`qwen4exp` and `qwen4_moe` are
 
   After the download it checks the file's own architecture again.
 
+### Build requests (for the build scheduler)
+
+The rotator never builds. Each `llama_cpp_upgrade` item carries a `build`
+request, and the plan's `builds` merges them into one per target:
+
+| Field | Meaning |
+|---|---|
+| `target` | `centriq2400` (qc hosts), `neoverse-n1-cuda` (n1sdp), `broadwell-cuda` (sm00, sm01); from the host's CPU and GPU |
+| `arch`, `cuda` | `aarch64` or `x86_64`; whether the build needs CUDA |
+| `min_build`, `architecture` | the oldest build that serves the model (`13141`), and the GGUF architecture that needs it |
+| `est_cores`, `est_peak_ram_gib` | the estimate the scheduler places by: 4 jobs, about 5 GiB CPU-only, 14 GiB with CUDA |
+| `min_ram_gib`, `ram_per_job_gib` | peak RAM at one job, and per extra job, so a scheduler can cut `-j` to fit |
+| `hosts` | hosts waiting for the artefact |
+| `cross_compile` | for aarch64 targets: an x86_64 builder with the `aarch64-linux-gnu` toolchain and `-mcpu` tuning, plus the CUDA cross toolkit (sbsa) for `-cuda` |
+| `native_builders` | estate hosts of the same architecture with their spare RAM, cores, the jobs that fit and `fits_now` |
+| `never_on` | `llama_cpp.never_build_on` (`qc*`) |
+
+CUDA builds cost several times more than CPU-only builds, because nvcc
+compiles the ggml-cuda kernel instances. The estimates come from
+`llama_cpp.build_cpu` and `llama_cpp.build_cuda` (`jobs`, `base_ram_gib`,
+`ram_per_job_gib`). Peak RAM is `base + per_job x jobs`.
+
+A builder's spare RAM is its MemAvailable, minus the running server's
+file-backed resident set (its mmap'd weights; evicting them slows
+production), minus `memory_headroom_gib`. It is measured from the executor's
+facts, or configured when no facts are fresh (`basis`).
+
+**The scheduling rule** (owner, 23 December 2026). ARM64 builds can run on
+n1sdp, but n1sdp has only 32 GB and 4 cores and serves Qwen4.
+
+- Build on n1sdp only if the build fits beside its running server
+  (`native_builders[].fits_now`, with that many `jobs`).
+- Otherwise, schedule the build elsewhere by spare capacity, for example as
+  an x86_64-to-aarch64 cross-compile (`cross_compile`).
+- Never build on the Centriq qc hosts (`never_on`). Heavy aarch64 builds
+  crashed qc01 and qc00.
+- Never pin a target to one builder. `native_builders` lists candidates, not
+  a choice.
+- GitHub-hosted runners are not allowed.
+
 ### Proposed delivery (for swarmhpc)
 
-Heavy aarch64 builds on the Centriq qc hosts are not allowed; they have
-crashed qc01 and qc00. GitHub-hosted runners are not allowed either.
-Proposal:
+1. **Schedule** each request in the plan's `builds` by the rule above,
+   pinned to a llama.cpp tag at or above `min_build`. Typical outcomes:
 
-1. **Build** one artefact per CPU target, on an existing self-hosted runner,
-   pinned to a llama.cpp tag:
-
-   | Artefact | Hosts | Built on |
+   | Artefact | Hosts | Likely builder |
    |---|---|---|
-   | `centriq2400` | qc00–qc05 | Cross-compiled on an x86_64 runner (`aarch64-linux-gnu` toolchain, `-mcpu=falkor`) |
-   | `neoverse-n1-cuda` | n1sdp | Cross-compiled on x86_64, or built natively on n1sdp off-hours under a capped slice |
-   | `broadwell-cuda` | sm00, sm01 | The sm00 x64 runner, under a capped slice, with `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` |
+   | `centriq2400` | qc00–qc05 | n1sdp when it fits (CPU-only, about 5 GiB), else an x86_64 cross-compile (`-mcpu=falkor`) |
+   | `neoverse-n1-cuda` | n1sdp | An x86_64 cross-compile with the sbsa CUDA toolkit (about 14 GiB does not fit beside n1sdp's Qwen4) |
+   | `broadwell-cuda` | sm00, sm01 | Any x86_64 host with spare capacity, under a capped slice, with `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` |
 
 2. **Publish** each artefact (tarball plus `sha256`) to the qc01 NFS mirror
    at `/srv/gail-training/llama.cpp/<tag>/<target>/`.
@@ -585,8 +622,12 @@ model_rotation:
     lazy_hot_fraction: 0.1
     default_ctx_size: 16384     # KV sizing when nothing reports -c
     default_parallel: 4
+  llama_cpp:
     min_builds: {qwen4exp: 13141, qwen4_moe: 13141}
     fit_min_build: 13141
+    build_cpu: {jobs: 4, base_ram_gib: 1, ram_per_job_gib: 1}    # ~5 GiB at 4 jobs
+    build_cuda: {jobs: 4, base_ram_gib: 2, ram_per_job_gib: 3}   # ~14 GiB at 4 jobs
+    never_build_on: ["qc*"]
   endpoints:
     - host: qc00                # matches executor.host_id
       tier: cpu-overflow        # failover peers share a tier

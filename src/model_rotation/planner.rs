@@ -179,6 +179,11 @@ pub struct Capacity {
     pub pcie_gbps: Option<f64>,
     pub cpu_model: Option<String>,
     pub cpu_threads: Option<u32>,
+    /// CPU architecture (`aarch64`, `x86_64`).
+    pub arch: String,
+    /// The incumbent's file-backed resident set (its mmap'd weights in page
+    /// cache): counted in MemAvailable, but evicting it slows the server.
+    pub current_file_gib: f64,
     pub llama_cpp_build: Option<u32>,
     pub known_architectures: BTreeMap<String, bool>,
     pub served_generation_tps: Option<f64>,
@@ -264,9 +269,63 @@ impl From<&VendorFamily> for FamilyDownloads {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ActionItem {
-    /// `llama_cpp_upgrade`, `llama_cpp_unknown` or `facts_missing`.
+    /// `llama_cpp_upgrade`, `llama_cpp_unknown`, `facts_missing` or
+    /// `current_model_unknown`.
     pub kind: String,
     pub detail: String,
+    /// `llama_cpp_upgrade`: what the build scheduler needs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildRequest>,
+}
+
+/// A llama.cpp artefact a host needs, for the build scheduler (swarmhpc).
+/// The rotator never builds. The rule: build natively on an estate host only
+/// where the build fits beside the host's running server (`native_builders`,
+/// `fits_now`), otherwise schedule it elsewhere by spare capacity (an x86_64
+/// to aarch64 cross-compile for aarch64 targets); never on `never_on`; never
+/// pinned to one builder.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BuildRequest {
+    /// `centriq2400`, `neoverse-n1-cuda`, `broadwell-cuda`, ...
+    pub target: String,
+    /// CPU architecture the artefact runs on (`aarch64`, `x86_64`).
+    pub arch: String,
+    pub cuda: bool,
+    /// Minimum llama.cpp build (`13141` = b13141).
+    pub min_build: Option<u32>,
+    /// GGUF architecture that needs it (`qwen4exp`).
+    pub architecture: Option<String>,
+    /// Estimated cores (parallel compile jobs) and the peak RAM at that
+    /// many jobs.
+    pub est_cores: u32,
+    pub est_peak_ram_gib: f64,
+    /// Peak RAM at one job (the least any builder needs), and per extra job.
+    pub min_ram_gib: f64,
+    pub ram_per_job_gib: f64,
+    /// Hosts waiting for this artefact (the plan-level list merges them).
+    pub hosts: Vec<String>,
+    /// How to build it on a builder of another architecture, if possible.
+    pub cross_compile: Option<String>,
+    /// Estate hosts of the same architecture that may build it natively,
+    /// with whether it fits beside their running server now. Candidates, not
+    /// a pin: the scheduler picks by spare capacity.
+    pub native_builders: Vec<NativeBuilder>,
+    /// Hosts that must never build it.
+    pub never_on: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct NativeBuilder {
+    pub host: String,
+    /// MemAvailable minus the running server's page cache and the headroom.
+    pub spare_ram_gib: f64,
+    pub cores: Option<u32>,
+    /// Parallel jobs that fit in `spare_ram_gib` (0: does not fit now).
+    pub jobs: u32,
+    pub fits_now: bool,
+    pub basis: Basis,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -320,6 +379,10 @@ pub struct RotationPlan {
     pub vendors: Vec<VendorFamily>,
     #[serde(default)]
     pub vendors_fetched_at: Option<String>,
+    /// llama.cpp artefacts hosts are waiting for, one per target, for the
+    /// build scheduler.
+    #[serde(default)]
+    pub builds: Vec<BuildRequest>,
 }
 
 impl RotationPlan {
@@ -607,6 +670,14 @@ pub fn capacity_for(
         pcie_gbps: facts.and_then(HostFacts::pcie_gbps).or(endpoint.pcie_gbps),
         cpu_model: facts.and_then(|facts| facts.cpu.model.clone()),
         cpu_threads: facts.and_then(|facts| facts.cpu.logical_cpus),
+        arch: facts
+            .map(|facts| facts.cpu.arch.clone())
+            .filter(|arch| !arch.is_empty())
+            .unwrap_or_else(|| endpoint.arch.clone()),
+        current_file_gib: current
+            .and_then(|current| current.rss_file_gib)
+            .unwrap_or(0.0)
+            .max(0.0),
         llama_cpp_build: llama_build,
         known_architectures: facts
             .map(|facts| facts.llama_cpp.architectures.clone())
@@ -1386,11 +1457,12 @@ pub fn plan(
             }
         }
     }
-    let hosts = config
+    let mut hosts = config
         .endpoints
         .iter()
         .map(|endpoint| plan_endpoint(config, catalog, observations, endpoint))
         .collect::<Vec<_>>();
+    let builds = survey_builders(config, &mut hosts);
     let mut hasher = Sha256::new();
     for host in &hosts {
         hasher.update(host.host.as_bytes());
@@ -1462,10 +1534,140 @@ pub fn plan(
             .vendors
             .as_ref()
             .map(|report| report.fetched_at.clone()),
+        builds,
     }
 }
 
 /// The prebuilt llama.cpp artefact name for a host.
+/// The artefact `endpoint` needs, before the estate-wide builder survey
+/// (`survey_builders`) adds the native builders.
+fn build_request(
+    config: &ModelRotationConfig,
+    endpoint: &RotationEndpointConfig,
+    capacity: &Capacity,
+    min_build: Option<u32>,
+    architecture: Option<String>,
+) -> BuildRequest {
+    let target = cpu_target(endpoint, capacity);
+    let cuda = capacity.gpu;
+    let arch = if target.starts_with("centriq2400") || target.starts_with("neoverse-n1") {
+        "aarch64".to_string()
+    } else if target.starts_with("broadwell") {
+        "x86_64".to_string()
+    } else if capacity.arch.is_empty() {
+        "unknown".to_string()
+    } else {
+        capacity.arch.clone()
+    };
+    let cost = if cuda {
+        config.llama_cpp.build_cuda
+    } else {
+        config.llama_cpp.build_cpu
+    };
+    let tune = if target.starts_with("centriq2400") {
+        " -mcpu=falkor"
+    } else if target.starts_with("neoverse-n1") {
+        " -mcpu=neoverse-n1"
+    } else {
+        ""
+    };
+    BuildRequest {
+        cross_compile: (arch == "aarch64").then(|| {
+            format!(
+                "on an x86_64 builder: aarch64-linux-gnu toolchain{tune}{}",
+                if cuda {
+                    ", plus the CUDA cross-compilation toolkit for aarch64 (sbsa)"
+                } else {
+                    ""
+                }
+            )
+        }),
+        target,
+        arch,
+        cuda,
+        min_build,
+        architecture,
+        est_cores: cost.jobs,
+        est_peak_ram_gib: round1(cost.peak_ram_gib(cost.jobs)),
+        min_ram_gib: round1(cost.peak_ram_gib(1)),
+        ram_per_job_gib: round1(cost.ram_per_job_gib),
+        hosts: vec![endpoint.host.clone()],
+        native_builders: Vec::new(),
+        never_on: config.llama_cpp.never_build_on.clone(),
+    }
+}
+
+/// Fill each build request's native builders from every planned host, and
+/// merge the requests into one per target for the plan.
+fn survey_builders(config: &ModelRotationConfig, hosts: &mut [HostPlan]) -> Vec<BuildRequest> {
+    let headroom = config.memory_headroom_gib;
+    let candidates: Vec<(String, String, f64, Option<u32>, Basis)> = hosts
+        .iter()
+        .filter(|host| !config.llama_cpp.never_builds_on(&host.host))
+        .filter_map(|host| {
+            let capacity = host.capacity.as_ref()?;
+            // The running server keeps its page cache: a build that evicts
+            // the weights slows production, so it is not spare.
+            let spare =
+                (capacity.ram_available_gib - capacity.current_file_gib - headroom).max(0.0);
+            Some((
+                host.host.clone(),
+                capacity.arch.clone(),
+                round1(spare),
+                capacity.cpu_threads,
+                capacity.basis.ram,
+            ))
+        })
+        .collect();
+    let mut builds: Vec<BuildRequest> = Vec::new();
+    for host in hosts.iter_mut() {
+        for build in host
+            .action_items
+            .iter_mut()
+            .filter_map(|item| item.build.as_mut())
+        {
+            let cost = if build.cuda {
+                config.llama_cpp.build_cuda
+            } else {
+                config.llama_cpp.build_cpu
+            };
+            build.native_builders = candidates
+                .iter()
+                .filter(|(_, arch, ..)| *arch == build.arch)
+                .map(|(name, _, spare, cores, basis)| {
+                    let jobs = cost.jobs_within(*spare, *cores);
+                    NativeBuilder {
+                        host: name.clone(),
+                        spare_ram_gib: *spare,
+                        cores: *cores,
+                        jobs,
+                        fits_now: jobs > 0,
+                        basis: *basis,
+                    }
+                })
+                .collect();
+            match builds
+                .iter_mut()
+                .find(|merged| merged.target == build.target)
+            {
+                Some(merged) => {
+                    merged.min_build = merged.min_build.max(build.min_build);
+                    if merged.architecture.is_none() {
+                        merged.architecture = build.architecture.clone();
+                    }
+                    for waiting in &build.hosts {
+                        if !merged.hosts.contains(waiting) {
+                            merged.hosts.push(waiting.clone());
+                        }
+                    }
+                }
+                None => builds.push(build.clone()),
+            }
+        }
+    }
+    builds
+}
+
 fn cpu_target(endpoint: &RotationEndpointConfig, capacity: &Capacity) -> String {
     let model = capacity
         .cpu_model
@@ -1659,6 +1861,7 @@ fn plan_endpoint(
                 "no executor report fresher than {} s: planned from configured capacities (install the model-rotator timer on {})",
                 config.policy.facts_max_age_seconds, endpoint.host
             ),
+            build: None,
         });
     }
     let Some(catalog) = catalog else {
@@ -1685,6 +1888,7 @@ fn plan_endpoint(
                 "set model_rotation.endpoints[].current_model for {}, or let the executor report what the unit serves",
                 endpoint.host
             ),
+            build: None,
         });
         host.routing = Some(routing_hint(config, &capacity, None));
         host.capacity = Some(capacity);
@@ -1778,17 +1982,28 @@ fn plan_endpoint(
                 .clone()
                 .or(desired.architecture.clone())
                 .unwrap_or_default();
+            let build = build_request(
+                config,
+                endpoint,
+                &capacity,
+                required,
+                (!arch.is_empty()).then(|| arch.clone()),
+            );
             host.action_items.push(ActionItem {
                 kind: "llama_cpp_upgrade".to_string(),
                 detail: format!(
-                    "needs {need} for `{arch}` (host has {have}{}): install the prebuilt {} artefact (docs/model-rotation.md, llama.cpp builds); the executor refuses until then",
+                    "needs {need} for `{arch}` (host has {have}{}): install the prebuilt {} artefact, built where it fits (about {} GiB RAM at {} jobs; never on {}; docs/model-rotation.md, llama.cpp builds); the executor refuses until then",
                     if known == Some(false) {
                         ", which does not know the architecture"
                     } else {
                         ""
                     },
-                    cpu_target(endpoint, &capacity),
+                    build.target,
+                    build.est_peak_ram_gib,
+                    build.est_cores,
+                    config.llama_cpp.never_build_on.join(", "),
                 ),
+                build: Some(build),
             });
             host.reason = format!("{}; blocked: {need} needed", host.reason);
         } else if let (Some(required), None, None) = (required, capacity.llama_cpp_build, known) {
@@ -1797,6 +2012,7 @@ fn plan_endpoint(
                 detail: format!(
                     "needs llama.cpp >= b{required}; the host's build is not reported yet (the executor checks before downloading)"
                 ),
+                build: None,
             });
         }
         host.desired = Some(desired);

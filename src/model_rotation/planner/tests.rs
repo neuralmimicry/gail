@@ -3,7 +3,7 @@ use crate::model_rotation::{
     catalog::{FamilyCatalog, GgufRepo},
     eval::{EVAL_SET_ID, EvalSummary},
     executor::CanaryReport,
-    facts::{CgroupFacts, GpuFacts, LlamaCppFacts, ServedFacts, StorageFacts},
+    facts::{CgroupFacts, CpuFacts, GpuFacts, LlamaCppFacts, ServedFacts, StorageFacts},
     tiering::tests::{QWEN4_Q4KM_BYTES, qwen4_q4km},
 };
 
@@ -679,6 +679,136 @@ fn an_old_llama_cpp_is_an_action_item_not_a_keep() {
             .iter()
             .any(|item| item.kind == "llama_cpp_unknown")
     );
+}
+
+/// The rotator never builds: the action item tells the build scheduler
+/// which artefact, from which build, and what it costs; which estate hosts
+/// could build it beside their running server; and where never.
+#[test]
+fn a_llama_cpp_upgrade_tells_the_build_scheduler_what_and_where() {
+    let mut endpoints = Vec::new();
+    for host in ["qc02", "qc03"] {
+        let mut centriq = endpoint(host, 30.0, "qwen3.5:9b");
+        centriq.storage = StorageClass::Nvme;
+        endpoints.push(centriq);
+    }
+    endpoints.push(endpoint("n1sdp", 30.0, "qwen3.8:27b"));
+    endpoints.push(endpoint("sm00", 30.0, "qwen3.5:9b"));
+    let config = config_with(endpoints);
+    let old = |arch: &str, available: f64, page_cache: f64, cpus: u32| {
+        let mut host = facts(60, 63.0, available);
+        host.llama_cpp = LlamaCppFacts {
+            build: Some(11670),
+            ..LlamaCppFacts::default()
+        };
+        host.cpu = CpuFacts {
+            arch: arch.to_string(),
+            logical_cpus: Some(cpus),
+            ..CpuFacts::default()
+        };
+        host.current.as_mut().unwrap().rss_file_gib = Some(page_cache);
+        host
+    };
+    let mut observations = none();
+    observations
+        .facts
+        .insert("qc02".to_string(), old("aarch64", 60.0, 5.0, 24));
+    observations
+        .facts
+        .insert("qc03".to_string(), old("aarch64", 60.0, 5.0, 24));
+    // n1sdp: 12 GiB available, 4 of it the running server's page cache.
+    observations
+        .facts
+        .insert("n1sdp".to_string(), old("aarch64", 12.0, 4.0, 4));
+    observations
+        .facts
+        .insert("sm00".to_string(), old("x86_64", 40.0, 2.0, 32));
+    let plan = plan(&config, Some(&qwen4_tiered_catalog()), &observations);
+    let item = plan
+        .host("qc02")
+        .unwrap()
+        .action_items
+        .iter()
+        .find(|item| item.kind == "llama_cpp_upgrade")
+        .unwrap();
+    let build = item.build.as_ref().expect("a build request");
+    assert_eq!(build.target, "centriq2400");
+    assert_eq!(build.arch, "aarch64");
+    assert!(!build.cuda);
+    assert_eq!(build.min_build, Some(13141));
+    assert_eq!(build.architecture.as_deref(), Some("qwen4exp"));
+    assert_eq!(
+        (build.est_cores, build.est_peak_ram_gib, build.min_ram_gib),
+        (4, 5.0, 2.0)
+    );
+    assert!(
+        build
+            .cross_compile
+            .as_deref()
+            .unwrap()
+            .contains("-mcpu=falkor")
+    );
+    assert_eq!(build.never_on, vec!["qc*".to_string()]);
+    assert!(item.detail.contains("never on qc*"), "{}", item.detail);
+    // Only n1sdp may build it natively (never a qc host, never x86_64):
+    // 12 GiB available - 4 page cache - 4 headroom = 4 GiB spare, 3 jobs.
+    let builders: Vec<&str> = build
+        .native_builders
+        .iter()
+        .map(|builder| builder.host.as_str())
+        .collect();
+    assert_eq!(builders, vec!["n1sdp"]);
+    let n1sdp = &build.native_builders[0];
+    assert_eq!(
+        (n1sdp.spare_ram_gib, n1sdp.jobs, n1sdp.fits_now),
+        (4.0, 3, true)
+    );
+    assert_eq!(n1sdp.basis, Basis::Measured);
+    // One plan-level request per target, naming every host that waits.
+    let centriq: Vec<&BuildRequest> = plan
+        .builds
+        .iter()
+        .filter(|build| build.target == "centriq2400")
+        .collect();
+    assert_eq!(centriq.len(), 1);
+    assert_eq!(centriq[0].hosts, vec!["qc02", "qc03"]);
+
+    // A CUDA build costs several times more: it does not fit in n1sdp's
+    // 4 GiB, so it is cross-compiled (or built) elsewhere.
+    let gpu = |arch: &str| Capacity {
+        gpu: true,
+        arch: arch.to_string(),
+        ..Capacity::default()
+    };
+    let cuda = build_request(
+        &config,
+        &config.endpoints[2],
+        &gpu("aarch64"),
+        Some(13141),
+        None,
+    );
+    assert_eq!(cuda.target, "neoverse-n1-cuda");
+    assert!(cuda.cuda);
+    assert_eq!(
+        (cuda.est_cores, cuda.est_peak_ram_gib, cuda.min_ram_gib),
+        (4, 14.0, 5.0)
+    );
+    assert!(cuda.cross_compile.as_deref().unwrap().contains("CUDA"));
+    assert_eq!(config.llama_cpp.build_cuda.jobs_within(4.0, Some(4)), 0);
+    assert_eq!(config.llama_cpp.build_cuda.jobs_within(11.0, Some(4)), 3);
+    assert_eq!(config.llama_cpp.build_cpu.jobs_within(40.0, Some(2)), 2);
+    let sm00 = build_request(
+        &config,
+        &config.endpoints[3],
+        &gpu("x86_64"),
+        Some(13141),
+        None,
+    );
+    assert_eq!(sm00.target, "broadwell-cuda");
+    assert_eq!(sm00.arch, "x86_64");
+    assert!(sm00.cross_compile.is_none());
+    assert!(config.llama_cpp.never_builds_on("qc05"));
+    assert!(!config.llama_cpp.never_builds_on("n1sdp"));
 }
 
 fn two_vendor_catalog() -> Catalog {
