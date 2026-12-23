@@ -9,13 +9,15 @@ use std::{collections::BTreeMap, time::Duration};
 
 use once_cell::sync::Lazy;
 use regex::Regex;
-use reqwest::Client;
+use reqwest::{Client, header::RANGE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    Generation, ModelRotationConfig, RotationFamilyConfig, alias_for_model, now_rfc3339,
-    parse_generation, parse_parameter_counts,
+    Generation, ModelRotationConfig, RotationFamilyConfig, RotationPolicyConfig, TieringConfig,
+    alias_for_model,
+    gguf::{self, TensorClasses},
+    now_rfc3339, parse_parameter_counts,
 };
 use crate::errors::{GailError, Result};
 
@@ -32,6 +34,10 @@ pub struct GgufQuant {
     /// Model shards in load order (the first holds the metadata).
     pub files: Vec<GgufFile>,
     pub total_bytes: u64,
+    /// Tensor classes read from the shard headers (range requests), when
+    /// available: what the per-tier fit and speed model plan with.
+    #[serde(default)]
+    pub tensors: Option<TensorClasses>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -44,6 +50,21 @@ pub struct GgufRepo {
     pub sidecars: Vec<GgufFile>,
     /// llama.cpp pull request the model card names as required, if any.
     pub llama_cpp_pull: Option<u32>,
+    /// `general.architecture` of the GGUF files (`qwen4exp`), as the Hub
+    /// reports it: the name a llama.cpp build must know.
+    #[serde(default)]
+    pub gguf_architecture: Option<String>,
+}
+
+/// One public benchmark result from a model card's `model-index`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PublicEval {
+    pub benchmark: String,
+    pub metric: String,
+    pub value: f64,
+    /// The Hub marks the result as verified (not self-reported).
+    pub verified: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -60,6 +81,90 @@ pub struct CatalogModel {
     pub architecture: Option<String>,
     pub num_layers: Option<u32>,
     pub gguf: Option<GgufRepo>,
+    /// Public benchmark results from the original checkpoint's card.
+    #[serde(default)]
+    pub public_evals: Vec<PublicEval>,
+}
+
+impl CatalogModel {
+    /// Mean of the trusted public results (0..1), the fallback intelligence
+    /// signal before Gail's own eval has run on the model.
+    pub fn public_score(&self, policy: &RotationPolicyConfig) -> Option<f64> {
+        let values: Vec<f64> = self
+            .public_evals
+            .iter()
+            .filter(|eval| eval.verified || policy.trust_unverified_public_evals)
+            .filter(|eval| {
+                let name = format!("{} {}", eval.benchmark, eval.metric).to_ascii_lowercase();
+                policy
+                    .public_benchmarks
+                    .iter()
+                    .any(|wanted| name.contains(&wanted.to_ascii_lowercase()))
+            })
+            .map(|eval| {
+                if eval.value > 1.0 {
+                    eval.value / 100.0
+                } else {
+                    eval.value
+                }
+            })
+            .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+            .collect();
+        (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+    }
+}
+
+/// Public results from a Hub model detail (`model-index`, top level or in
+/// `cardData`).
+pub fn parse_public_evals(detail: &Value) -> Vec<PublicEval> {
+    let index = detail
+        .get("model-index")
+        .filter(|value| value.is_array())
+        .or_else(|| detail.pointer("/cardData/model-index"));
+    let mut evals = Vec::new();
+    for entry in index.and_then(Value::as_array).into_iter().flatten() {
+        for result in entry
+            .get("results")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let dataset = result
+                .pointer("/dataset/name")
+                .or_else(|| result.pointer("/dataset/type"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            for metric in result
+                .get("metrics")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let Some(value) = metric.get("value").and_then(|value| {
+                    value.as_f64().or_else(|| {
+                        value
+                            .as_str()
+                            .and_then(|text| text.trim_end_matches('%').trim().parse().ok())
+                    })
+                }) else {
+                    continue;
+                };
+                evals.push(PublicEval {
+                    benchmark: dataset.to_string(),
+                    metric: metric
+                        .get("name")
+                        .or_else(|| metric.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    value,
+                    verified: metric.get("verified").and_then(Value::as_bool) == Some(true),
+                });
+            }
+        }
+    }
+    evals.truncate(64);
+    evals
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -139,6 +244,27 @@ pub fn rejection_reason(family: &RotationFamilyConfig, entry: &Value) -> Option<
     {
         return Some("quantised derivative".to_string());
     }
+    // Each release under its own licence (a family's licence can change
+    // between versions); untagged fails closed.
+    if !family.eligible_licences.is_empty() {
+        let licence = tags
+            .iter()
+            .find_map(|tag| tag.strip_prefix("license:"))
+            .map(str::to_ascii_lowercase);
+        match licence {
+            Some(licence)
+                if family
+                    .eligible_licences
+                    .iter()
+                    .any(|eligible| eligible.eq_ignore_ascii_case(&licence)) => {}
+            Some(licence) => {
+                return Some(format!(
+                    "licence `{licence}` is not eligible for a challenger (the owner reviews it)"
+                ));
+            }
+            None => return Some("no licence tag (a challenger needs an eligible one)".to_string()),
+        }
+    }
     let tail = id.rsplit('/').next().unwrap_or(id);
     for pattern in &family.exclude_name_patterns {
         if let Ok(regex) = Regex::new(&format!("(?i){pattern}"))
@@ -147,7 +273,7 @@ pub fn rejection_reason(family: &RotationFamilyConfig, entry: &Value) -> Option<
             return Some(format!("excluded by `{pattern}`"));
         }
     }
-    if parse_generation(&family.name, tail).is_none() {
+    if family.generation_of(tail).is_none() {
         return Some("no generation in name".to_string());
     }
     None
@@ -217,6 +343,7 @@ pub fn group_gguf_files(siblings: &[Value]) -> (Vec<GgufQuant>, Vec<GgufFile>) {
                 quant,
                 files,
                 total_bytes,
+                tensors: None,
             }
         })
         .collect();
@@ -263,12 +390,42 @@ fn architecture_tag(tags: &[String], pipeline: Option<&str>) -> Option<String> {
         .cloned()
 }
 
+/// First range read of a shard header; grows fourfold up to the cap.
+const HEADER_PREFIX_START: u64 = 256 * 1024;
+const HEADER_PREFIX_MAX: u64 = 64 * 1024 * 1024;
+
 /// Hub client. All requests are unauthenticated GETs with a timeout and a
 /// short pause between them.
 pub struct HubClient {
     client: Client,
     base: String,
     pause: Duration,
+}
+
+/// Largest Hub, ollama.com or model-card response read (listings of 500
+/// models are about 1 MiB): a bigger one is an error, never buffered.
+pub(crate) const MAX_RESPONSE_BYTES: usize = 8 << 20;
+
+/// The body of `response`, refused once it passes `cap` bytes (checked
+/// against `Content-Length` first, then while streaming).
+pub(crate) async fn read_capped(
+    mut response: reqwest::Response,
+    cap: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > cap as u64)
+    {
+        return Err(format!("response larger than {cap} bytes"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        if bytes.len() + chunk.len() > cap {
+            return Err(format!("response larger than {cap} bytes"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 impl HubClient {
@@ -290,7 +447,7 @@ impl HubClient {
         self
     }
 
-    async fn get_json(&self, path_and_query: &str) -> Result<Value> {
+    pub(crate) async fn get_json(&self, path_and_query: &str) -> Result<Value> {
         if !self.pause.is_zero() {
             tokio::time::sleep(self.pause).await;
         }
@@ -309,9 +466,10 @@ impl HubClient {
                 format!("GET {path_and_query} returned {status}"),
             ));
         }
-        response
-            .json()
+        let bytes = read_capped(response, MAX_RESPONSE_BYTES)
             .await
+            .map_err(|error| GailError::upstream("huggingface", Some(status), error))?;
+        serde_json::from_slice(&bytes)
             .map_err(|error| GailError::upstream("huggingface", Some(status), error.to_string()))
     }
 
@@ -328,7 +486,98 @@ impl HubClient {
         if !response.status().is_success() {
             return None;
         }
-        response.text().await.ok()
+        let bytes = read_capped(response, MAX_RESPONSE_BYTES).await.ok()?;
+        String::from_utf8(bytes).ok()
+    }
+
+    /// The first `limit` bytes of `file` at `revision`. Never reads more than
+    /// `limit` bytes, even from a server that ignores the range.
+    async fn get_prefix(
+        &self,
+        repo: &str,
+        revision: &str,
+        file: &str,
+        limit: u64,
+    ) -> Result<Vec<u8>> {
+        if !self.pause.is_zero() {
+            tokio::time::sleep(self.pause).await;
+        }
+        let url = format!("{}/{repo}/resolve/{revision}/{file}", self.base);
+        let mut response = self
+            .client
+            .get(&url)
+            .header(RANGE, format!("bytes=0-{}", limit.saturating_sub(1)))
+            .send()
+            .await
+            .map_err(|error| GailError::upstream("huggingface", None, error.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(GailError::upstream(
+                "huggingface",
+                Some(status),
+                format!("GET {file} header returned {status}"),
+            ));
+        }
+        let limit_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut bytes = Vec::with_capacity(limit_bytes.min(1 << 20));
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| GailError::upstream("huggingface", Some(status), error.to_string()))?
+        {
+            let room = limit_bytes.saturating_sub(bytes.len());
+            bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            if bytes.len() >= limit_bytes {
+                break;
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Tensor classes of one quantisation, from the headers of its shards
+    /// (range requests on each shard's start). `None` when a header cannot
+    /// be read; the planner then falls back to the whole-file estimate.
+    pub async fn tensor_classes(
+        &self,
+        repo: &str,
+        revision: &str,
+        quant: &GgufQuant,
+        tiering: &TieringConfig,
+    ) -> Option<TensorClasses> {
+        let mut headers = Vec::with_capacity(quant.files.len());
+        for file in &quant.files {
+            let cap = file.size.clamp(1, HEADER_PREFIX_MAX);
+            let mut limit = HEADER_PREFIX_START;
+            loop {
+                let take = limit.min(cap);
+                let bytes = self
+                    .get_prefix(repo, revision, &file.name, take)
+                    .await
+                    .ok()?;
+                let header = gguf::parse_header(&bytes).ok()?;
+                if header.sufficient() {
+                    headers.push(header);
+                    break;
+                }
+                if take >= cap || (bytes.len() as u64) < take {
+                    return None;
+                }
+                limit = limit.saturating_mul(4);
+            }
+        }
+        let classes = gguf::classify(
+            &headers,
+            &tiering.expert_patterns,
+            &tiering.lazy_table_patterns,
+        );
+        (classes.total_bytes() > 0).then_some(classes)
+    }
+
+    async fn public_evals(&self, model_id: &str) -> Vec<PublicEval> {
+        self.get_json(&format!("/api/models/{model_id}"))
+            .await
+            .map(|detail| parse_public_evals(&detail))
+            .unwrap_or_default()
     }
 
     /// Find and describe the GGUF conversion of `model_id` from the first
@@ -372,7 +621,11 @@ impl HubClient {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let (quants, sidecars) = group_gguf_files(&siblings);
+            let (mut quants, sidecars) = group_gguf_files(&siblings);
+            if family.require_sha256 {
+                // Discovered families: only files the executor can verify.
+                quants.retain(|quant| quant.files.iter().all(|file| file.sha256.is_some()));
+            }
             if quants.is_empty() {
                 continue;
             }
@@ -390,12 +643,17 @@ impl HubClient {
                     .and_then(|captures| captures.get(1))
                     .and_then(|value| value.as_str().parse().ok())
             });
+            let gguf_architecture = detail
+                .pointer("/gguf/architecture")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             return Ok(Some(GgufRepo {
                 repo,
                 revision,
                 quants,
                 sidecars,
                 llama_cpp_pull,
+                gguf_architecture,
             }));
         }
         Ok(None)
@@ -415,12 +673,16 @@ impl HubClient {
     }
 
     /// Discover one family's candidates. Only the newest generation that has
-    /// a GGUF conversion (and the next one when generation fallback is on)
-    /// is resolved in full; older entries are kept as names only.
+    /// a GGUF conversion (and the next two when generation fallback is on)
+    /// is resolved in full; older entries are kept as names only. Tensor
+    /// classes are read once per GGUF revision: `previous` (the last
+    /// catalog) supplies them when the revision has not moved.
     pub async fn family_catalog(
         &self,
         family: &RotationFamilyConfig,
         limit: usize,
+        tiering: &TieringConfig,
+        previous: Option<&FamilyCatalog>,
     ) -> Result<FamilyCatalog> {
         let mut models = Vec::new();
         let mut skipped = Vec::new();
@@ -446,7 +708,7 @@ impl HubClient {
                 models.push(CatalogModel {
                     family: family.name.clone(),
                     alias: alias_for_model(&id),
-                    generation: parse_generation(&family.name, &id),
+                    generation: family.generation_of(&id),
                     params_b,
                     active_params_b,
                     created_at: entry
@@ -458,6 +720,7 @@ impl HubClient {
                     architecture: architecture_tag(&tags, pipeline),
                     num_layers: None,
                     gguf: None,
+                    public_evals: Vec::new(),
                     id,
                 });
             }
@@ -478,8 +741,29 @@ impl HubClient {
                 resolved_generations.push(generation);
             }
             model.gguf = self.gguf_repo(family, &model.id).await?;
-            if model.gguf.is_some() {
+            if let Some(gguf) = model.gguf.as_mut() {
                 model.num_layers = self.num_layers(&model.id).await;
+                model.public_evals = self.public_evals(&model.id).await;
+                let revision = gguf.revision.clone().unwrap_or_else(|| "main".to_string());
+                for quant in &mut gguf.quants {
+                    if !family
+                        .preferred_quants
+                        .iter()
+                        .any(|preferred| preferred.eq_ignore_ascii_case(&quant.quant))
+                    {
+                        continue;
+                    }
+                    quant.tensors = previous
+                        .and_then(|previous| {
+                            previous_tensors(previous, &gguf.repo, gguf.revision.as_deref(), quant)
+                        })
+                        .cloned();
+                    if quant.tensors.is_none() && tiering.fetch_tensor_headers {
+                        quant.tensors = self
+                            .tensor_classes(&gguf.repo, &revision, quant, tiering)
+                            .await;
+                    }
+                }
             }
         }
         // A generation with no GGUF anywhere does not count as "newest": drop
@@ -517,25 +801,75 @@ impl HubClient {
     }
 }
 
+/// Tensor classes the last catalog read for the same repo, revision and
+/// shard list, by the current classifier (older classes are re-read, so
+/// new facts such as the KV geometry reach cached revisions).
+fn previous_tensors<'a>(
+    previous: &'a FamilyCatalog,
+    repo: &str,
+    revision: Option<&str>,
+    quant: &GgufQuant,
+) -> Option<&'a TensorClasses> {
+    previous
+        .models
+        .iter()
+        .filter_map(|model| model.gguf.as_ref())
+        .filter(|gguf| gguf.repo == repo && gguf.revision.as_deref() == revision)
+        .flat_map(|gguf| gguf.quants.iter())
+        .find(|old| old.quant == quant.quant && old.files == quant.files)
+        .and_then(|old| old.tensors.as_ref())
+        .filter(|classes| classes.version == gguf::CLASSES_VERSION)
+}
+
 /// Fetch the catalog for every configured family.
-pub async fn fetch_catalog(config: &ModelRotationConfig) -> Result<Catalog> {
+pub async fn fetch_catalog(
+    config: &ModelRotationConfig,
+    previous: Option<&Catalog>,
+) -> Result<Catalog> {
     let hub = HubClient::new(
         &config.hf_api_base,
         Duration::from_secs(config.request_timeout_seconds),
     )?;
-    fetch_catalog_with(&hub, config).await
+    fetch_catalog_with(&hub, config, previous).await
 }
 
 pub(crate) async fn fetch_catalog_with(
     hub: &HubClient,
     config: &ModelRotationConfig,
+    previous: Option<&Catalog>,
 ) -> Result<Catalog> {
     let mut families = Vec::new();
     for family in &config.families {
-        families.push(
-            hub.family_catalog(family, config.max_catalog_models)
-                .await?,
-        );
+        let fetched = hub
+            .family_catalog(
+                family,
+                config.max_catalog_models,
+                &config.tiering,
+                previous.and_then(|catalog| catalog.family(&family.name)),
+            )
+            .await;
+        match fetched {
+            Ok(fetched) => families.push(fetched),
+            // A discovered challenger never costs the configured families
+            // their catalog: it keeps its last good entry, or is listed
+            // empty with the reason.
+            Err(error) if family.discovered => {
+                families.push(
+                    previous
+                        .and_then(|catalog| catalog.family(&family.name))
+                        .cloned()
+                        .unwrap_or_else(|| FamilyCatalog {
+                            family: family.name.clone(),
+                            models: Vec::new(),
+                            skipped: vec![SkippedModel {
+                                id: String::new(),
+                                reason: format!("challenger fetch failed: {error}"),
+                            }],
+                        }),
+                );
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(Catalog {
         fetched_at: now_rfc3339(),
@@ -733,6 +1067,32 @@ pub(crate) mod tests {
             ))
             .mount(server)
             .await;
+        // Shard headers (range requests) for Q4_K_M only: the other quants
+        // fall back to the whole-file estimate.
+        for (index, header) in crate::model_rotation::gguf::qwen4_q4km_shard_headers()
+            .into_iter()
+            .enumerate()
+        {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-0000{}-of-00003.gguf",
+                    index + 1
+                )))
+                .respond_with(ResponseTemplate::new(206).set_body_bytes(header))
+                .mount(server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/api/models/Qwen/Qwen4-35B-A3B"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "Qwen/Qwen4-35B-A3B",
+                "model-index": [{"name": "Qwen4-35B-A3B", "results": [
+                    {"dataset": {"name": "MMLU-Pro"}, "metrics": [{"type": "acc", "value": 78.0, "verified": true}]},
+                    {"dataset": {"name": "GPQA Diamond"}, "metrics": [{"type": "acc", "value": 64.0, "verified": false}]},
+                ]}],
+            })))
+            .mount(server)
+            .await;
         Mock::given(method("GET"))
             .and(path("/Qwen/Qwen4-35B-A3B/resolve/main/config.json"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -761,7 +1121,7 @@ pub(crate) mod tests {
         let hub = HubClient::new(&server.uri(), Duration::from_secs(5))
             .unwrap()
             .without_pause();
-        let catalog = fetch_catalog_with(&hub, &config).await.unwrap();
+        let catalog = fetch_catalog_with(&hub, &config, None).await.unwrap();
         let family = catalog.family("qwen").unwrap();
         let newest = family.newest().unwrap();
         assert_eq!(newest.id, "Qwen/Qwen4-35B-A3B");
@@ -784,6 +1144,16 @@ pub(crate) mod tests {
         assert_eq!(quants, vec!["Q2_K", "Q4_K_M", "Q8_0"]);
         assert_eq!(gguf.quants[1].files.len(), 3);
         assert_eq!(gguf.sidecars.len(), 2);
+        // Tensor classes from the shard headers (Q4_K_M has mocks; Q2_K does
+        // not and falls back to the whole-file estimate).
+        let q4 = gguf.quants[1].tensors.as_ref().expect("Q4_K_M classified");
+        assert_eq!(q4.expert_layers, 40);
+        assert!(q4.lazy_bytes > 10 * GIB_U64);
+        assert!(gguf.quants[0].tensors.is_none());
+        // Only the verified public result counts by default.
+        assert_eq!(newest.public_evals.len(), 2);
+        let policy = crate::model_rotation::RotationPolicyConfig::default();
+        assert_eq!(newest.public_score(&policy), Some(0.78));
         // Qwen3.8-27B is listed (older generation) after Qwen4.
         assert!(
             family
@@ -800,6 +1170,84 @@ pub(crate) mod tests {
         ] {
             assert!(skipped.contains(&id), "{id} should be skipped: {skipped:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn tensor_classes_are_read_once_per_revision() {
+        let server = MockServer::start().await;
+        mock_hub(&server, false).await;
+        let config = test_config(&server.uri());
+        let hub = HubClient::new(&server.uri(), Duration::from_secs(5))
+            .unwrap()
+            .without_pause();
+        let first = fetch_catalog_with(&hub, &config, None).await.unwrap();
+        let header_reads = |requests: &[wiremock::Request]| {
+            requests
+                .iter()
+                .filter(|request| request.url.path().ends_with(".gguf"))
+                .count()
+        };
+        let after_first = header_reads(&server.received_requests().await.unwrap());
+        assert!(
+            after_first > 3,
+            "Q4_K_M shards plus failed first shards of the rest"
+        );
+        let second = fetch_catalog_with(&hub, &config, Some(&first))
+            .await
+            .unwrap();
+        let after_second = header_reads(&server.received_requests().await.unwrap());
+        assert_eq!(
+            after_second - after_first,
+            after_first - 3,
+            "same revision: the three Q4_K_M shards are re-used, only unclassified quants retried"
+        );
+        let tensors = |catalog: &Catalog| {
+            catalog.families[0].models[0].gguf.as_ref().unwrap().quants[1]
+                .tensors
+                .clone()
+        };
+        assert_eq!(tensors(&first), tensors(&second));
+        // Classes from an older classifier (no KV geometry) are re-read.
+        let mut stale = first.clone();
+        for model in &mut stale.families[0].models {
+            for quant in model
+                .gguf
+                .iter_mut()
+                .flat_map(|gguf| gguf.quants.iter_mut())
+            {
+                if let Some(classes) = quant.tensors.as_mut() {
+                    classes.version = 1;
+                }
+            }
+        }
+        let third = fetch_catalog_with(&hub, &config, Some(&stale))
+            .await
+            .unwrap();
+        let after_third = header_reads(&server.received_requests().await.unwrap());
+        assert_eq!(after_third - after_second, after_first);
+        assert_eq!(tensors(&third), tensors(&first));
+    }
+
+    #[test]
+    fn public_evals_parse_from_model_index() {
+        let detail = json!({"cardData": {"model-index": [{"results": [
+            {"dataset": {"name": "LiveCodeBench"}, "metrics": [{"name": "pass@1", "value": "55.5%", "verified": true}]},
+            {"dataset": {"type": "hellaswag"}, "metrics": [{"type": "acc", "value": 0.9}]},
+        ]}]}});
+        let evals = parse_public_evals(&detail);
+        assert_eq!(evals.len(), 2);
+        assert_eq!(evals[0].value, 55.5);
+        assert!(evals[0].verified && !evals[1].verified);
+        let model = CatalogModel {
+            public_evals: evals,
+            ..CatalogModel::default()
+        };
+        let mut policy = crate::model_rotation::RotationPolicyConfig::default();
+        assert_eq!(model.public_score(&policy), Some(0.555));
+        policy.trust_unverified_public_evals = true;
+        policy.public_benchmarks.push("hellaswag".to_string());
+        let both = model.public_score(&policy).unwrap();
+        assert!((both - (0.555 + 0.9) / 2.0).abs() < 1e-9);
     }
 
     #[test]
@@ -820,5 +1268,183 @@ pub(crate) mod tests {
         assert_eq!(q4.total_bytes, 21);
         assert_eq!(q4.files[0].name, "Model-Q4_K_M-00001-of-00002.gguf");
         assert_eq!(sidecars.len(), 1);
+    }
+
+    /// Discovered challengers: only quants the executor can verify, and a
+    /// challenger's Hub failure never costs the configured families.
+    #[tokio::test]
+    async fn challengers_need_checksums_and_never_fail_the_catalog() {
+        let server = MockServer::start().await;
+        // Qwen3.8-27B's Q8_0 has no sha256 on the Hub.
+        Mock::given(method("GET"))
+            .and(path("/api/models/ggml-org/Qwen3.8-27B-GGUF"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "ggml-org/Qwen3.8-27B-GGUF",
+                "sha": "b3",
+                "siblings": [
+                    {"rfilename": "Qwen3.8-27B-Q4_K_M.gguf", "size": 16 * GIB_U64,
+                     "lfs": {"sha256": "ab".repeat(32), "size": 16 * GIB_U64}},
+                    {"rfilename": "Qwen3.8-27B-Q8_0.gguf", "size": 29 * GIB_U64},
+                ],
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mock_hub(&server, false).await;
+        let hub = HubClient::new(&server.uri(), Duration::from_secs(5))
+            .unwrap()
+            .without_pause();
+        let quants_of = |catalog: &Catalog| -> Vec<String> {
+            let model = catalog
+                .family("qwen")
+                .unwrap()
+                .models
+                .iter()
+                .find(|model| model.id == "Qwen/Qwen3.8-27B")
+                .unwrap()
+                .clone();
+            model
+                .gguf
+                .map(|gguf| gguf.quants.into_iter().map(|quant| quant.quant).collect())
+                .unwrap_or_default()
+        };
+        let mut config = test_config(&server.uri());
+        let catalog = fetch_catalog_with(&hub, &config, None).await.unwrap();
+        assert_eq!(quants_of(&catalog), vec!["Q4_K_M", "Q8_0"]);
+
+        config.families[0].require_sha256 = true;
+        // A discovered challenger whose Hub calls all fail (no mocks).
+        config.families.push(RotationFamilyConfig {
+            name: "gpt-oss".to_string(),
+            authors: vec!["openai".to_string()],
+            gguf_publishers: vec!["ggml-org".to_string()],
+            aliases: Vec::new(),
+            require_sha256: true,
+            discovered: true,
+            ..RotationFamilyConfig::default()
+        });
+        let catalog = fetch_catalog_with(&hub, &config, None).await.unwrap();
+        assert_eq!(
+            quants_of(&catalog),
+            vec!["Q4_K_M"],
+            "unverifiable Q8_0 dropped"
+        );
+        let challenger = catalog.family("gpt-oss").unwrap();
+        assert!(challenger.models.is_empty());
+        assert!(
+            challenger.skipped[0]
+                .reason
+                .starts_with("challenger fetch failed"),
+            "{:?}",
+            challenger.skipped
+        );
+        // The challenger keeps its last good entry when one exists.
+        let mut previous = catalog.clone();
+        previous
+            .families
+            .iter_mut()
+            .find(|family| family.family == "gpt-oss")
+            .unwrap()
+            .models
+            .push(CatalogModel {
+                id: "openai/gpt-oss-20b".to_string(),
+                family: "gpt-oss".to_string(),
+                ..CatalogModel::default()
+            });
+        let kept = fetch_catalog_with(&hub, &config, Some(&previous))
+            .await
+            .unwrap();
+        assert_eq!(kept.family("gpt-oss").unwrap().models.len(), 1);
+        // A configured family that fails still fails the fetch.
+        config.families[1].discovered = false;
+        assert!(fetch_catalog_with(&hub, &config, None).await.is_err());
+    }
+
+    /// Round 2: each release is checked under its own licence, not the
+    /// family's most downloaded one.
+    #[test]
+    fn challenger_releases_are_checked_under_their_own_licence() {
+        let family = RotationFamilyConfig {
+            name: "gpt-oss".to_string(),
+            authors: vec!["openai".to_string()],
+            discovered: true,
+            eligible_licences: vec!["apache-2.0".to_string(), "mit".to_string()],
+            ..RotationFamilyConfig::default()
+        };
+        let release = |id: &str, tags: &[&str]| json!({"id": id, "pipeline_tag": "text-generation", "tags": tags});
+        let licence_reason = |entry: &Value| {
+            rejection_reason(&family, entry).filter(|reason| reason.contains("licence"))
+        };
+        assert_eq!(
+            licence_reason(&release("openai/gpt-oss-20b", &["license:apache-2.0"])),
+            None
+        );
+        assert_eq!(
+            licence_reason(&release("openai/gpt-oss-2-20b", &["license:MIT"])),
+            None,
+            "case-insensitive"
+        );
+        let changed = licence_reason(&release("openai/gpt-oss-3-20b", &["license:other"]));
+        assert!(
+            changed.as_deref().unwrap().contains("`other`"),
+            "{changed:?}"
+        );
+        assert!(
+            licence_reason(&release("openai/gpt-oss-4-20b", &[]))
+                .unwrap()
+                .contains("no licence tag")
+        );
+        // A configured family (no list) keeps the owner's choice.
+        let configured = RotationFamilyConfig {
+            eligible_licences: Vec::new(),
+            ..family.clone()
+        };
+        assert!(
+            rejection_reason(
+                &configured,
+                &release("openai/gpt-oss-3-20b", &["license:other"])
+            )
+            .is_none_or(|reason| !reason.contains("licence"))
+        );
+    }
+
+    /// Round 2: every Hub and ollama.com body is size-limited, whether the
+    /// server announces its length or streams it.
+    #[tokio::test]
+    async fn oversized_responses_are_refused() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/models/huge"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(" ".repeat(MAX_RESPONSE_BYTES + 1)),
+            )
+            .mount(&server)
+            .await;
+        let hub = HubClient::new(&server.uri(), Duration::from_secs(5))
+            .unwrap()
+            .without_pause();
+        let error = hub.get_json("/api/models/huge").await.unwrap_err();
+        assert!(error.to_string().contains("larger than"), "{error}");
+        // Chunked, no Content-Length: the cap applies while streaming.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let mut reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            for _ in 0..5 {
+                reply.extend_from_slice(b"3e8\r\n");
+                reply.extend_from_slice(&[b'x'; 1000]);
+                reply.extend_from_slice(b"\r\n");
+            }
+            reply.extend_from_slice(b"0\r\n\r\n");
+            let _ = socket.write_all(&reply).await;
+        });
+        let response = reqwest::get(format!("http://{address}/")).await.unwrap();
+        assert_eq!(response.content_length(), None);
+        let error = read_capped(response, 3000).await.unwrap_err();
+        assert!(error.contains("larger than 3000"), "{error}");
     }
 }

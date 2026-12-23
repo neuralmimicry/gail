@@ -60,12 +60,66 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if cli.model_rotation_dry_run {
-        let catalog = model_rotation::catalog::fetch_catalog(&config.model_rotation).await?;
-        let plan = model_rotation::planner::plan(
-            &config.model_rotation,
-            Some(&catalog),
-            &Default::default(),
-        );
+        let rotation = &config.model_rotation;
+        // Reuse the cached catalog's tensor classes, and plan from the
+        // executor reports in `status_dir` when they are readable here.
+        let previous = std::fs::read(&rotation.catalog_cache_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok());
+        // Vendor ranking: the cache when it is less than a day old, else a
+        // fresh fetch (an operator-run dry run; nothing is published).
+        let vendors = if rotation.vendor_discovery.enabled {
+            let cached: Option<model_rotation::vendors::VendorReport> =
+                std::fs::read(&rotation.vendor_discovery.cache_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice(&raw).ok());
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            match cached.filter(|report| {
+                now_unix.saturating_sub(report.fetched_at_unix)
+                    < rotation.vendor_discovery.refresh_seconds
+            }) {
+                Some(mut report) => {
+                    report.renominate(rotation, now_unix);
+                    Some(report)
+                }
+                None => {
+                    let hub = model_rotation::catalog::HubClient::new(
+                        &rotation.hf_api_base,
+                        std::time::Duration::from_secs(rotation.request_timeout_seconds),
+                    )?;
+                    match model_rotation::vendors::fetch(rotation, &hub).await {
+                        Ok(report) => Some(report),
+                        Err(error) => {
+                            tracing::warn!(%error, "vendor discovery failed; planning without it");
+                            None
+                        }
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        let effective = rotation.with_challengers(vendors.as_ref());
+        let rotation = &effective;
+        let catalog = model_rotation::catalog::fetch_catalog(rotation, previous.as_ref()).await?;
+        let statuses: Vec<model_rotation::executor::HostStatus> =
+            std::fs::read_dir(&rotation.status_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| std::fs::read(entry.path()).ok())
+                .filter_map(|raw| serde_json::from_slice(&raw).ok())
+                .collect();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut observations = model_rotation::planner::Observations::from_statuses(&statuses, now);
+        observations.vendors = vendors;
+        let plan = model_rotation::planner::plan(rotation, Some(&catalog), &observations);
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
