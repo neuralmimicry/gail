@@ -544,7 +544,7 @@ pub fn aggregate(
             };
             tally
                 .ollama_models
-                .sort_by(|left, right| right.1.cmp(&left.1));
+                .sort_by_key(|model| std::cmp::Reverse(model.1));
             VendorFamily {
                 share: ((share(tally.hf_downloads, hf_total)
                     + share(tally.ollama_pulls, ollama_total))

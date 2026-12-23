@@ -51,11 +51,14 @@ impl ServiceControl for FakeService {
     }
 }
 
+/// The environment of each canary launch.
+type LaunchEnvs = Arc<Mutex<Vec<Vec<(String, String)>>>>;
+
 /// A "llama-server" that is really a mock HTTP server.
 struct FakeLauncher {
     base_url: String,
     launches: Arc<Mutex<Vec<Vec<String>>>>,
-    envs: Arc<Mutex<Vec<Vec<(String, String)>>>>,
+    envs: LaunchEnvs,
 }
 
 impl CanaryLauncher for FakeLauncher {
@@ -81,7 +84,7 @@ struct Fixture {
     gail: MockServer,
     service: FakeService,
     launches: Arc<Mutex<Vec<Vec<String>>>>,
-    envs: Arc<Mutex<Vec<Vec<(String, String)>>>>,
+    envs: LaunchEnvs,
     model_bytes: Vec<u8>,
 }
 
