@@ -35,8 +35,12 @@ const TRADING_PROMPT_SAFETY_MARGIN_TOKENS: usize = 512;
 const TRADING_CHARS_PER_TOKEN: usize = 3;
 const TRADING_CHUNK_OVERHEAD_CHARS: usize = 1_024;
 /// Holdings worth less than this are summarised as dust in the prompt, and a
-/// venue needs at least this much valued balance to count as funded.
+/// venue needs at least this much free stablecoin quote to count as funded.
 const PORTFOLIO_DUST_THRESHOLD_USD: f64 = 1.0;
+/// A coin holding funds a sell of its own markets on its venue only from this
+/// value up: below it the larger venues' order minimums (Binance $5) refuse
+/// the sale, so the holding is dust for ranking, however it is valued.
+const SELLABLE_HOLDING_MIN_USD: f64 = 5.0;
 const PORTFOLIO_PROMPT_HOLDINGS: usize = 8;
 const PORTFOLIO_PROMPT_UNVALUED_NAMES: usize = 12;
 /// Log a warning at every this-many consecutive rounds with no advisor
@@ -127,6 +131,9 @@ pub struct TradingAdvisor {
     round_timeout: Duration,
     early_quorum: usize,
     candidate_limit: usize,
+    /// Free stablecoin quote a venue needs to fund one buy (the smallest
+    /// trade size), for ranking candidates.
+    min_buy_usd: f64,
 }
 
 impl TradingAdvisor {
@@ -143,7 +150,17 @@ impl TradingAdvisor {
             round_timeout: Duration::from_secs_f64(round_timeout_seconds),
             early_quorum: early_quorum.max(1),
             candidate_limit: candidate_limit.max(1),
+            min_buy_usd: PORTFOLIO_DUST_THRESHOLD_USD,
         }
+    }
+
+    /// Venues need at least `usd` of free stablecoin quote (never less than
+    /// the dust threshold) to count as funded for buys.
+    pub fn with_min_buy_usd(mut self, usd: f64) -> Self {
+        if usd.is_finite() {
+            self.min_buy_usd = usd.max(PORTFOLIO_DUST_THRESHOLD_USD);
+        }
+        self
     }
 
     #[allow(clippy::too_many_arguments)] // Keep the advisory's domain fields visible at the call site.
@@ -255,7 +272,7 @@ impl TradingAdvisor {
         let ranked_snapshots = rank_advisory_candidates_with_history(
             market_snapshots,
             historical_features,
-            &funded_exchanges(portfolio),
+            &funded_venues(portfolio, self.min_buy_usd),
             self.candidate_limit,
         );
         let prompt =
@@ -477,7 +494,12 @@ async fn collect_advice_wave(
 /// are retained with stable lexical tie-breaking.
 #[cfg(test)]
 fn rank_advisory_candidates(snapshots: &[MarketSnapshot], limit: usize) -> Vec<MarketSnapshot> {
-    rank_advisory_candidates_with_history(snapshots, &HashMap::new(), &HashSet::new(), limit)
+    rank_advisory_candidates_with_history(
+        snapshots,
+        &HashMap::new(),
+        &FundedVenues::default(),
+        limit,
+    )
 }
 
 /// Whether a row carries real 24h statistics rather than missing ones.
@@ -497,20 +519,69 @@ fn balance_value_usd(asset: &str, balance: &CurrencyBalance) -> Option<f64> {
         .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
-/// Lower-cased venues whose valued balances reach the dust threshold.
-fn funded_exchanges(portfolio: &OctobotPortfolio) -> HashSet<String> {
-    portfolio
-        .exchange_currencies
-        .iter()
-        .filter(|(_, balances)| {
-            balances
-                .iter()
-                .filter_map(|(asset, balance)| balance_value_usd(asset, balance))
-                .sum::<f64>()
-                >= PORTFOLIO_DUST_THRESHOLD_USD
-        })
-        .map(|(exchange, _)| exchange.trim().to_ascii_lowercase())
-        .collect()
+/// Where a candidate row can be acted on: a venue with free quote can buy any
+/// of its markets, and a coin held on a venue can be sold there.
+#[derive(Debug, Default, PartialEq)]
+struct FundedVenues {
+    /// Lower-cased venues with free stablecoin quote for at least one buy.
+    quote: HashSet<String>,
+    /// (lower-cased venue, upper-cased base asset) with a sellable free holding.
+    holdings: HashSet<(String, String)>,
+}
+
+impl FundedVenues {
+    fn covers(&self, snapshot: &MarketSnapshot) -> bool {
+        let venue = snapshot.exchange.trim().to_ascii_lowercase();
+        if self.quote.contains(&venue) {
+            return true;
+        }
+        let base = snapshot
+            .symbol
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_uppercase();
+        self.holdings.contains(&(venue, base))
+    }
+}
+
+/// Funding by venue for candidate ranking.
+///
+/// Only free stablecoin quote funds buys: a venue holding coins but no quote
+/// (2026-12: Binance with $2.70 of BNB and 0 USDT) cannot buy anything, so
+/// its coin value must not count. A coin's free holding worth at least
+/// `SELLABLE_HOLDING_MIN_USD` (and the minimum buy) funds selling that coin
+/// on its venue, so a fully invested venue keeps its sell candidates first.
+fn funded_venues(portfolio: &OctobotPortfolio, min_buy_usd: f64) -> FundedVenues {
+    let min_quote = min_buy_usd.max(PORTFOLIO_DUST_THRESHOLD_USD);
+    let min_holding = min_quote.max(SELLABLE_HOLDING_MIN_USD);
+    let mut funded = FundedVenues::default();
+    for (exchange, balances) in &portfolio.exchange_currencies {
+        let venue = exchange.trim().to_ascii_lowercase();
+        let mut free_quote = 0.0;
+        for (asset, balance) in balances {
+            if !balance.free.is_finite() || balance.free <= 0.0 {
+                continue;
+            }
+            if super::is_stablecoin(asset) {
+                free_quote += balance.free;
+                continue;
+            }
+            let free_value = balance_value_usd(asset, balance)
+                .filter(|_| balance.total > 0.0)
+                .map(|value| value * (balance.free / balance.total).min(1.0));
+            if free_value.is_some_and(|value| value >= min_holding) {
+                funded
+                    .holdings
+                    .insert((venue.clone(), asset.trim().to_ascii_uppercase()));
+            }
+        }
+        if free_quote >= min_quote {
+            funded.quote.insert(venue);
+        }
+    }
+    funded
 }
 
 /// Rows are ordered by evidence first and score second. A funded venue with
@@ -520,11 +591,11 @@ fn funded_exchanges(portfolio: &OctobotPortfolio) -> HashSet<String> {
 fn rank_advisory_candidates_with_history(
     snapshots: &[MarketSnapshot],
     historical_features: &HashMap<String, MarketHistoricalFeatures>,
-    funded_exchanges: &HashSet<String>,
+    funded: &FundedVenues,
     limit: usize,
 ) -> Vec<MarketSnapshot> {
     let evidence_tier = |snapshot: &MarketSnapshot| {
-        let funded = funded_exchanges.contains(&snapshot.exchange.trim().to_ascii_lowercase());
+        let funded = funded.covers(snapshot);
         match (has_real_24h_stats(snapshot), funded) {
             (true, true) => 0,
             (true, false) => 1,
@@ -2191,8 +2262,12 @@ mod tests {
             ]),
             ..OctobotPortfolio::default()
         };
-        let funded = funded_exchanges(&portfolio);
-        assert_eq!(funded, HashSet::from(["binance".to_string()]));
+        let funded = funded_venues(&portfolio, 1.0);
+        assert_eq!(funded.quote, HashSet::from(["binance".to_string()]));
+        assert!(
+            funded.holdings.is_empty(),
+            "$3 of HELLO is below the sellable minimum"
+        );
         let ranked = rank_advisory_candidates_with_history(&snapshots, &HashMap::new(), &funded, 8);
         let order = ranked
             .iter()
@@ -2210,6 +2285,72 @@ mod tests {
         let bounded =
             rank_advisory_candidates_with_history(&snapshots, &HashMap::new(), &funded, 2);
         assert_eq!(bounded.len(), 2, "the candidate limit is unchanged");
+    }
+
+    /// 2026-12: Binance held $2.70 of BNB and 0 USDT, Bitget $180 USDT. The
+    /// coin dust made Binance "funded" and 87 % of decisions targeted it.
+    #[test]
+    fn coin_dust_never_funds_a_venue_and_free_quote_or_a_sellable_holding_does() {
+        let portfolio = OctobotPortfolio {
+            exchange_currencies: HashMap::from([
+                (
+                    "binance".to_string(),
+                    HashMap::from([
+                        ("BNB".to_string(), balance(0.0031, Some(2.70))),
+                        ("USDT".to_string(), balance(0.0, None)),
+                    ]),
+                ),
+                (
+                    "Bitget".to_string(),
+                    HashMap::from([
+                        ("USDT".to_string(), balance(180.55, None)),
+                        ("SOL".to_string(), balance(0.0079, Some(1.0))),
+                    ]),
+                ),
+                (
+                    "kucoin".to_string(),
+                    HashMap::from([
+                        // Fully invested: no quote, but a holding worth selling.
+                        ("ETH".to_string(), balance(0.02, Some(60.0))),
+                        // Locked in an open order: not free to sell.
+                        (
+                            "XRP".to_string(),
+                            CurrencyBalance {
+                                free: 0.0,
+                                locked: 10.0,
+                                total: 10.0,
+                                value_usd: Some(20.0),
+                            },
+                        ),
+                        ("USDT".to_string(), balance(0.4, None)),
+                    ]),
+                ),
+            ]),
+            ..OctobotPortfolio::default()
+        };
+        let funded = funded_venues(&portfolio, 1.0);
+        assert_eq!(funded.quote, HashSet::from(["bitget".to_string()]));
+        assert_eq!(
+            funded.holdings,
+            HashSet::from([("kucoin".to_string(), "ETH".to_string())])
+        );
+        assert!(funded.covers(&market("Bitget", "PEPE/USDT", None, None)));
+        assert!(!funded.covers(&market("binance", "BNB/USDT", None, None)));
+        assert!(!funded.covers(&market("binance", "BTC/USDT", None, None)));
+        assert!(funded.covers(&market("kucoin", "ETH/USDT", None, None)));
+        assert!(!funded.covers(&market("kucoin", "XRP/USDT", None, None)));
+        assert!(!funded.covers(&market("kucoin", "BTC/USDT", None, None)));
+
+        // A larger minimum buy raises the quote a venue needs.
+        let strict = funded_venues(&portfolio, 200.0);
+        assert!(strict.quote.is_empty());
+
+        let snapshots = vec![
+            market("binance", "BTC/USDT", Some(5.0), Some(9.0e9)),
+            market("bitget", "SUI/USDT", Some(1.0), Some(1.0e6)),
+        ];
+        let ranked = rank_advisory_candidates_with_history(&snapshots, &HashMap::new(), &funded, 8);
+        assert_eq!(ranked[0].exchange, "bitget", "the funded venue ranks first");
     }
 
     #[test]

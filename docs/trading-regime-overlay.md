@@ -185,6 +185,18 @@ Buy-and-hold ended at **$223.48**. The rule made 18 switches in that period.
    pre-exit sleeve. Each order is capped by `micro_trade_max_usd` and by the
    free USDT, and all re-entry orders together never exceed the sleeve. The
    record is retired once the gap is below the minimum order.
+   - In live mode the targets are sized pro rata to the cash. When the free
+     USDT plus what the recorded coins are worth now is less than all open
+     sleeves together, each coin re-buys that share of its sleeve
+     (`reentry_scale` in the status). Every open exit record claims its
+     share, `off` ones too, so the coin that turns back on first cannot
+     spend the cash the other sleeves need. On 23 Dec 2026, $428 of sleeves
+     (ZEC $210) stood against $180 of USDT: ZEC alone would have taken the
+     whole book.
+   - The share stays the same as stages fill, because bought value moves
+     from cash to the coin. The record is retired on the full sleeve, so a
+     sleeve restored only in part waits for cash.
+   - Paper mode, and a missing portfolio snapshot, restore in full.
 5. **Execution.** Overlay orders go through `execute_if_warranted`, where all
    of these checks still apply:
    - advisory and snapshot freshness;
@@ -492,6 +504,8 @@ quantitative settings keep their defaults when they are omitted.
   - `paper_intents_total`;
   - `pending_exit_usd`;
   - `pending_reentry_usd`;
+  - `reentry_cash_usd` (the free USDT re-entries can spend) and
+    `reentry_scale` (the share of each sleeve live re-entries restore);
   - `pending_orders`;
   - `venue_minimum_rejections_total`;
   - `venue_minimum_held_orders` and `venue_minimum_held_usd`: orders held

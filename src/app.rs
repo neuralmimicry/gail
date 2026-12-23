@@ -1434,11 +1434,24 @@ pub(crate) async fn trading_status(
     match service.trading_bridge() {
         None => trading_unavailable(),
         Some(bridge) => {
+            // Taken before the state lock, as the execution path does.
+            let elm_fingerprint = service.trading_elm_fingerprint();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs_f64())
+                .unwrap_or(0.0);
             let state = bridge.state.0.lock().await;
             let snapshot = state.status_snapshot(bridge.is_enabled());
             let mut response = json!(snapshot);
             response["decision_policy"] =
                 crate::trading::decision::DecisionEngine::policy_status(&state, &bridge.config);
+            response["decision_policy"]["live_execution_effective"] =
+                crate::trading::live_execution_status(
+                    &state,
+                    &bridge.config,
+                    elm_fingerprint.as_deref(),
+                    now,
+                );
             response["regime_overlay"] =
                 crate::trading::regime_overlay::status_json(&state, &bridge.config);
             response["bgb_fee_float"] =

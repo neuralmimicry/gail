@@ -80,6 +80,110 @@ mod tests {
         );
     }
 
+    /// The status gate must report the auto gate going live without the
+    /// operator flag, as `execute_if_warranted` does: the live-trial watchdog
+    /// reads it to tell Gail's own fills from the owner's.
+    #[test]
+    fn live_execution_status_reports_the_auto_gate_not_only_the_operator_flag() {
+        use crate::trading::qualification::PaperQualificationPolicy;
+        use crate::trading::quantitative::regime::RegimeOverlayMode;
+        use crate::trading::state::TradingState;
+
+        let mut config = default_config();
+        config.live_execution_enabled = false;
+        config.live_execution_auto_gate_enabled = true;
+        config.backtesting_enabled = false;
+        config.quantitative.regime_overlay.mode = RegimeOverlayMode::Live;
+        let mut state = TradingState::new(10, 10);
+        let now = 1_000_000.0;
+
+        let unqualified = super::super::live_execution_status(&state, &config, None, now);
+        assert_eq!(unqualified["effective"], false);
+        assert_eq!(unqualified["overlay_exits_effective"], false);
+        assert_eq!(unqualified["paper_qualified"], false);
+
+        let revision =
+            super::super::paper_decision_fingerprint(crate::build_info::revision(), None, &config);
+        let policy = PaperQualificationPolicy {
+            min_evaluations: config.paper_qualification_min_evaluations,
+            min_validated_intents: config.paper_qualification_min_validated_intents,
+            validity_seconds: config.paper_qualification_validity_seconds as f64,
+            intent_lease_seconds: config.execution_lease_seconds,
+        };
+        for index in 0..config.paper_qualification_min_validated_intents {
+            state.paper_qualification.observe_intent(
+                &revision,
+                &format!("fixture:{index}"),
+                (index + 1) * (config.paper_qualification_min_evaluations + 1),
+                now,
+                policy,
+            );
+        }
+        let live = super::super::live_execution_status(&state, &config, None, now);
+        assert_eq!(live["effective"], true);
+        assert_eq!(live["overlay_exits_effective"], true);
+        assert_eq!(live["operator_permission"], false);
+        assert_eq!(live["paper_revision_matches"], true);
+        assert_eq!(
+            live["paper_qualification_expires_at"],
+            now + config.paper_qualification_validity_seconds as f64
+        );
+
+        // Another model fingerprint is another decision policy: not qualified.
+        let other_model =
+            super::super::live_execution_status(&state, &config, Some("model-digest"), now);
+        assert_eq!(other_model["effective"], false);
+        assert_eq!(other_model["paper_revision_matches"], false);
+
+        // Expired evidence is not renewed by time alone.
+        let expired = super::super::live_execution_status(
+            &state,
+            &config,
+            None,
+            now + config.paper_qualification_validity_seconds as f64 + 1.0,
+        );
+        assert_eq!(expired["effective"], false);
+
+        // A failing profitability gate stops signal orders and re-entries but
+        // not live overlay exits, which may skip it.
+        config.backtesting_enabled = true;
+        let revision =
+            super::super::paper_decision_fingerprint(crate::build_info::revision(), None, &config);
+        let mut gated = TradingState::new(10, 10);
+        for index in 0..config.paper_qualification_min_validated_intents {
+            gated.paper_qualification.observe_intent(
+                &revision,
+                &format!("fixture:{index}"),
+                (index + 1) * (config.paper_qualification_min_evaluations + 1),
+                now,
+                policy,
+            );
+        }
+        let exits_only = super::super::live_execution_status(&gated, &config, None, now);
+        assert_eq!(exits_only["effective"], false);
+        assert_eq!(exits_only["overlay_exits_effective"], true);
+
+        // With neither the flag nor the auto gate nothing goes live.
+        config.backtesting_enabled = false;
+        config.live_execution_auto_gate_enabled = false;
+        let revision =
+            super::super::paper_decision_fingerprint(crate::build_info::revision(), None, &config);
+        let mut manual = TradingState::new(10, 10);
+        for index in 0..config.paper_qualification_min_validated_intents {
+            manual.paper_qualification.observe_intent(
+                &revision,
+                &format!("fixture:{index}"),
+                (index + 1) * (config.paper_qualification_min_evaluations + 1),
+                now,
+                policy,
+            );
+        }
+        let off = super::super::live_execution_status(&manual, &config, None, now);
+        assert_eq!(off["paper_qualified"], true);
+        assert_eq!(off["effective"], false);
+        assert_eq!(off["overlay_exits_effective"], false);
+    }
+
     #[test]
     fn quant_elm_can_only_reduce_edge_and_invalid_output_keeps_the_baseline() {
         let baseline = 12.0;
