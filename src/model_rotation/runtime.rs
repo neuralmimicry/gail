@@ -23,6 +23,7 @@ use super::{
     executor::{GateDecision, HostStatus, LeaseDecision},
     now_rfc3339, parse_generation,
     planner::{self, Observations, RotationPlan},
+    vendors::{self, VendorReport},
     write_atomic,
 };
 use crate::config::{GailConfig, ProviderProfile};
@@ -51,6 +52,11 @@ pub struct RuntimeState {
     pub reported: BTreeMap<String, HostStatus>,
     /// Rotation leases by host (persisted to `lease_path`).
     pub leases: BTreeMap<String, RotationLease>,
+    /// Vendor discovery: the last good report, and the last error.
+    #[serde(skip)]
+    pub vendors: Option<VendorReport>,
+    pub vendors_error: Option<String>,
+    pub vendors_polled_at_unix: Option<u64>,
 }
 
 /// One host mid-canary, mid-swap or mid-incumbent-eval.
@@ -163,8 +169,101 @@ impl ModelRotationRuntime {
         })
     }
 
+    /// This configuration plus the challenger families discovery
+    /// nominated: what the catalog fetches and the planner compares.
+    pub fn effective_config(&self) -> ModelRotationConfig {
+        let vendors = self
+            .state
+            .read()
+            .ok()
+            .and_then(|state| state.vendors.clone());
+        self.config.with_challengers(vendors.as_ref())
+    }
+
+    fn load_vendor_cache(&self) {
+        let Ok(raw) = fs::read(&self.config.vendor_discovery.cache_path) else {
+            return;
+        };
+        if let Ok(cached) = serde_json::from_slice::<VendorReport>(&raw)
+            && let Ok(mut state) = self.state.write()
+            && state.vendors.is_none()
+        {
+            state.vendors_polled_at_unix = Some(cached.fetched_at_unix);
+            state.vendors = Some(cached);
+        }
+    }
+
+    /// Fetch the vendor ranking when a day (`refresh_seconds`) has passed
+    /// since the last attempt. A failure keeps the last good report.
+    pub(crate) async fn refresh_vendors_if_due(&self, hub: &HubClient) {
+        let discovery = &self.config.vendor_discovery;
+        if !discovery.enabled {
+            return;
+        }
+        let due = self
+            .state
+            .read()
+            .map(|state| {
+                state
+                    .vendors_polled_at_unix
+                    .is_none_or(|last| unix_now().saturating_sub(last) >= discovery.refresh_seconds)
+            })
+            .unwrap_or(false);
+        if !due {
+            return;
+        }
+        match vendors::fetch(&self.config, hub).await {
+            Ok(report) => {
+                if let Ok(bytes) = serde_json::to_vec_pretty(&report)
+                    && let Err(error) = write_atomic(Path::new(&discovery.cache_path), &bytes)
+                {
+                    tracing::debug!(%error, "model rotation: vendor cache not written");
+                }
+                tracing::info!(
+                    families = report.families.len(),
+                    nominated = ?report.families.iter().filter(|family| family.nominated).map(|family| family.family.as_str()).collect::<Vec<_>>(),
+                    "model rotation: vendor ranking refreshed"
+                );
+                if let Ok(mut state) = self.state.write() {
+                    state.vendors = Some(report);
+                    state.vendors_error = None;
+                    state.vendors_polled_at_unix = Some(unix_now());
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "model rotation: vendor ranking refresh failed; keeping the last good list");
+                if let Ok(mut state) = self.state.write() {
+                    state.vendors_error = Some(error.to_string());
+                    state.vendors_polled_at_unix = Some(unix_now());
+                }
+            }
+        }
+    }
+
     /// Start the background loop (serve role).
     pub fn spawn(self: &Arc<Self>) {
+        // Before the catalog task starts, so its first fetch already covers
+        // the cached challengers.
+        self.load_vendor_cache();
+        let vendors = self.clone();
+        tokio::spawn(async move {
+            // Its own task: at most daily, never on the request path, and a
+            // slow third-party site never delays the probes or the plan.
+            let mut ticker = tokio::time::interval(Duration::from_secs(3600));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                match HubClient::new(
+                    &vendors.config.hf_api_base,
+                    Duration::from_secs(vendors.config.request_timeout_seconds),
+                ) {
+                    Ok(hub) => vendors.refresh_vendors_if_due(&hub).await,
+                    Err(error) => {
+                        tracing::warn!(%error, "model rotation: no Hub client for vendor discovery")
+                    }
+                }
+            }
+        });
         let runtime = self.clone();
         tokio::spawn(async move {
             runtime.load_catalog_cache();
@@ -212,7 +311,8 @@ impl ModelRotationRuntime {
             .read()
             .ok()
             .and_then(|state| state.catalog.clone());
-        match catalog::fetch_catalog_with(hub, &self.config, previous.as_ref()).await {
+        let config = self.effective_config();
+        match catalog::fetch_catalog_with(hub, &config, previous.as_ref()).await {
             Ok(fetched) => {
                 if let Ok(bytes) = serde_json::to_vec_pretty(&fetched)
                     && let Err(error) =
@@ -459,16 +559,19 @@ impl ModelRotationRuntime {
     /// Recompute the plan; write it when its content changed.
     pub fn replan_and_publish(&self) -> Option<RotationPlan> {
         self.ensure_statuses_loaded();
-        let (catalog, statuses, published) = {
+        let (catalog, statuses, published, vendors) = {
             let state = self.state.read().ok()?;
             (
                 state.catalog.clone(),
                 state.statuses.clone(),
                 state.plan_published_id.clone(),
+                state.vendors.clone(),
             )
         };
-        let observations = Observations::from_statuses(statuses.values(), unix_now());
-        let plan = planner::plan(&self.config, catalog.as_ref(), &observations);
+        let mut observations = Observations::from_statuses(statuses.values(), unix_now());
+        let config = self.config.with_challengers(vendors.as_ref());
+        observations.vendors = vendors.filter(|_| self.config.vendor_discovery.enabled);
+        let plan = planner::plan(&config, catalog.as_ref(), &observations);
         let mut publish_error = None;
         let mut published_id = published.clone();
         if published.as_deref() != Some(plan.plan_id.as_str()) {
@@ -860,6 +963,13 @@ impl ModelRotationRuntime {
             "publish_error": state.publish_error,
             "served": state.served,
             "statuses": state.statuses,
+            "leases": state.leases,
+            "vendors": state.vendors.as_ref().map(|report| json!({
+                "fetched_at": report.fetched_at,
+                "sources": report.sources,
+                "families": report.families.iter().take(self.config.vendor_discovery.show_top).collect::<Vec<_>>(),
+            })),
+            "vendors_error": state.vendors_error,
         })
     }
 
@@ -1148,6 +1258,149 @@ mod tests {
         let restarted = super::tests::runtime(&down.uri(), dir.path());
         restarted.load_catalog_cache();
         assert!(restarted.state().catalog.is_some());
+    }
+
+    /// Vendor discovery end to end: ranked by family downloads, the top
+    /// eligible families join the catalog as challengers, at most one fetch
+    /// a day, a failed fetch keeps the last good list, and the plan's
+    /// comparison rows carry the family totals.
+    #[tokio::test]
+    async fn vendor_discovery_nominates_challengers_and_keeps_the_last_good_list() {
+        use crate::model_rotation::vendors::tests::{hub_listing_released, ollama, ollama_html};
+        use wiremock::{
+            Mock, ResponseTemplate,
+            matchers::{method, path, query_param},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let hub = MockServer::start().await;
+        mock_hub(&hub, false).await;
+        let released =
+            crate::model_rotation::format_unix_rfc3339(unix_now().saturating_sub(30 * 86_400));
+        Mock::given(method("GET"))
+            .and(path("/api/models"))
+            .and(query_param("pipeline_tag", "text-generation"))
+            .and(query_param("sort", "downloads"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(hub_listing_released(&released)))
+            .mount(&hub)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/models"))
+            .and(query_param("filter", "gguf"))
+            .and(query_param("sort", "downloads"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&hub)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/library"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(ollama_html(&ollama())))
+            .mount(&hub)
+            .await;
+        let cache = dir.path().join("vendors.json");
+        let base = hub.uri();
+        let configure = |rotation: &mut ModelRotationConfig| {
+            rotation.vendor_discovery.cache_path = cache.display().to_string();
+            rotation.vendor_discovery.ollama_base = base.clone();
+        };
+        let runtime = runtime_with(&hub.uri(), dir.path(), configure);
+        let client = HubClient::new(&hub.uri(), Duration::from_secs(5))
+            .unwrap()
+            .without_pause();
+        runtime.refresh_vendors_if_due(&client).await;
+        let state = runtime.state();
+        assert_eq!(state.vendors_error, None);
+        let report = state.vendors.expect("ranked");
+        let nominated: Vec<&str> = report
+            .families
+            .iter()
+            .filter(|family| family.nominated)
+            .map(|family| family.family.as_str())
+            .collect();
+        assert_eq!(nominated.len(), 2, "{nominated:?}");
+        assert!(nominated.contains(&"gpt-oss") && nominated.contains(&"mistral"));
+        assert_eq!(report.family("qwen").unwrap().rank, 1);
+        assert!(cache.exists(), "cached for restarts");
+        let effective = runtime.effective_config();
+        let gpt_oss = effective
+            .family("gpt-oss")
+            .expect("challenger in the catalog config");
+        assert!(gpt_oss.discovered && gpt_oss.require_sha256);
+        assert!(
+            effective.family("gemma").is_none(),
+            "flagged licence, never nominated"
+        );
+
+        // Within a day: no second fetch.
+        let library_fetches = || async {
+            hub.received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.url.path() == "/library")
+                .count()
+        };
+        runtime.refresh_vendors_if_due(&client).await;
+        assert_eq!(library_fetches().await, 1);
+
+        // A day later the sites are down: the last good list stays.
+        runtime.state.write().unwrap().vendors_polled_at_unix = Some(0);
+        let down = MockServer::start().await;
+        let down_client = HubClient::new(&down.uri(), Duration::from_secs(5))
+            .unwrap()
+            .without_pause();
+        runtime.refresh_vendors_if_due(&down_client).await;
+        let state = runtime.state();
+        assert!(state.vendors_error.is_some());
+        assert_eq!(state.vendors.as_ref(), Some(&report));
+
+        // The catalog fetches the challengers (their Hub calls fail here:
+        // listed empty, the configured family unaffected), and the plan
+        // shows the family totals.
+        runtime.refresh_catalog(&client).await;
+        let state = runtime.state();
+        assert_eq!(state.catalog_error, None);
+        let catalog = state.catalog.unwrap();
+        assert!(catalog.family("qwen").unwrap().newest().is_some());
+        assert!(catalog.family("gpt-oss").unwrap().models.is_empty());
+        let plan = runtime.replan_and_publish().unwrap();
+        assert!(!plan.vendors.is_empty());
+        assert_eq!(
+            plan.vendors_fetched_at.as_deref(),
+            Some(report.fetched_at.as_str())
+        );
+        let qc00 = plan.host("qc00").unwrap();
+        assert_eq!(qc00.action, PlanAction::Rotate);
+        assert_eq!(
+            qc00.family, "qwen",
+            "challengers never switch the family by downloads"
+        );
+        let current = qc00
+            .comparison
+            .iter()
+            .find(|row| row.role == "current")
+            .unwrap();
+        assert_eq!(current.family_downloads.as_ref().unwrap().rank, 1);
+        let challenger = qc00
+            .comparison
+            .iter()
+            .find(|row| row.family == "gpt-oss")
+            .unwrap();
+        assert!(challenger.family_downloads.as_ref().unwrap().eligible);
+        assert!(
+            challenger
+                .family_downloads
+                .as_ref()
+                .unwrap()
+                .hf_downloads_30d
+                > 0
+        );
+        assert!(plan.notes.iter().any(|note| note.contains("gemma (gemma)")));
+
+        // A restarted Gail starts from the cache and does not refetch.
+        let restarted = runtime_with(&hub.uri(), dir.path(), configure);
+        restarted.load_vendor_cache();
+        assert_eq!(restarted.state().vendors.as_ref(), Some(&report));
+        restarted.refresh_vendors_if_due(&client).await;
+        assert_eq!(library_fetches().await, 1);
     }
 
     #[test]

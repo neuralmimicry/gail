@@ -295,6 +295,8 @@ impl Fixture {
                 comparison: Vec::new(),
             }],
             notes: Vec::new(),
+            vendors: Vec::new(),
+            vendors_fetched_at: None,
         };
         fs::write(
             self.root.join("plan.json"),

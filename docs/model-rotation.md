@@ -46,9 +46,11 @@ performant choice. In practice:
 - **Bigger beats newer-but-smaller.** `policy.prevent_downsize` (on) keeps a
   newer model with fewer total parameters from replacing a bigger incumbent,
   unless Gail's own eval scores it at least as well.
-- **Vendors are compared; switching is opt-in.** With more than one family
-  configured, each endpoint's plan ranks the incumbent, its own family's pick
-  and every other family's pick by intelligence and performance.
+- **Vendors are compared; switching is opt-in.** Challenger families are
+  discovered from ollama.com and the Hub, ranked by downloads summed over each
+  family's versions (see [Challenger discovery](#challenger-discovery)). Each
+  endpoint's plan ranks the incumbent, its own family's pick and every other
+  family's pick by intelligence and performance.
   `policy.cross_family.switch` (off) lets a challenger replace the family. It
   needs Gail's own eval behind it, and a combined score at least
   `min_score_margin` (0.05) above the family's pick.
@@ -58,6 +60,7 @@ performant choice. In practice:
 | Part | Where | What it does |
 |---|---|---|
 | Catalog | `serve` role, `catalog.rs` | Polls the Hub (public API, unauthenticated, every `poll_interval_seconds`, at least 15 min apart) for each family's `authors`. It keeps chat LLMs and finds the trusted `<Name>-GGUF` repo, pinned to a commit, with shard sizes and sha256s. For each preferred quant it reads the GGUF header with HTTP range requests (first 256 KiB, growing to 64 MiB) and classifies the tensors. Those classes are cached per revision, so headers are read once. It also reads public eval results from the model card's `model-index`. If a poll fails, the last good catalog stays in use. |
+| Vendors | `serve` role, `vendors.rs` | Once a day, ranks model families by downloads on ollama.com and the Hub, summed over all versions and sizes, and nominates the top eligible ones as challenger families (see [Challenger discovery](#challenger-discovery)). |
 | Facts | each executor run, `facts.rs` | Measures the host: MemTotal and MemAvailable; the unit's cgroup `memory.max`/`memory.high` (tightest along its ancestry); disk free and the storage class under `models_dir`; each GPU's VRAM and PCIe link; CPU model and count; the llama.cpp build and which architectures it knows; and the serving process's RSS (anonymous and file-backed), VRAM, and `/metrics` speeds. |
 | Tiering | `planner`, `tiering.rs` | Places a model's tensor classes in GPU, RAM and disk tiers, and estimates generation and prompt speed (see [MoE-aware fit](#moe-aware-fit)). |
 | Eval | executor canary, `eval.rs` | Gail's fixed eval set `gail-eval-v1`: a JSON object, three short reasoning tasks, two code tasks and a trading advisory in the advisor schema (weighted 2). The result is a weighted score from 0 to 1, plus measured speeds. |
@@ -237,7 +240,74 @@ The combined score is `(1 - performance_weight) × intelligence +
 performance_weight × performance`, where performance is the generation speed
 over `target_tokens_per_second`. The default weights are 0.75 and 0.25.
 
-To compare vendors, add families, each with its own trusted publishers:
+### Challenger discovery
+
+Other vendors are the model families on ollama.com and the Hugging Face Hub.
+How much a family is used is a good guide to which ones to compare, but only
+when it is counted per family. A release from last week has few downloads of
+its own, while its earlier versions have many. So a family is ranked by its
+downloads summed over **all** its versions and sizes, and a new release
+inherits its family's rank. Its own count is never used.
+
+A background task in the serve role reads two sources, at most once a day
+(`vendor_discovery.refresh_seconds`, at least 86400):
+
+- the Hub's `/api/models` text-generation listing and its GGUF listing, both
+  sorted by downloads (`hf_listing_limit` entries each, default 500);
+- the ollama.com library page (`/library?sort=popular`) with each model's
+  pull count.
+
+Each model maps to a family key. `Qwen/Qwen4-35B-A3B`, `qwen2.5-coder` and
+`unsloth/Qwen3.8-27B-GGUF` are all `qwen`; `gpt-oss-20b` is `gpt-oss`;
+`Mistral-Small-3.2-24B` is `mistral`. A fine-tune or a quantisation counts
+toward its `base_model`. Embedding, reranker, OCR, speech and vision-only
+models are left out. A family's score is its share of the Hub total plus its
+share of the ollama.com total, because the Hub counts the last 30 days and
+ollama.com counts all time.
+
+A family is nominated as a challenger only if all of these hold:
+
+- its licence (that of its most downloaded original repo) is in
+  `eligible_licences` (Apache-2.0 and MIT, since the product is commercial);
+- GGUF builds exist from `ggml-org`, the family's own organisation or a
+  `trusted_gguf_publishers` entry (unsloth, bartowski, lmstudio-community);
+- it released an original repo within `recent_release_days` (365);
+- it is not configured already and not in `exclude_families`.
+
+At most `max_challengers` (3) are nominated, in rank order. Families under any
+other licence, or an unknown one, are listed in the plan with a `flag` and a
+plan note for the owner's review. They are never nominated.
+
+A nominated family joins the catalog like a configured one, with four
+differences:
+
+- every file of a quant must carry a sha256 (`require_sha256`), or the quant
+  is dropped;
+- a Hub failure for a challenger leaves it at its last good entry, or empty
+  with the reason. It never fails the catalog for the configured families;
+- a challenger gets no routing aliases;
+- its generation is read from the model name after the organisation, where a
+  size is never a version and an unversioned first release (`gpt-oss-20b`)
+  is generation 1.
+
+Requests send `User-Agent: gail-model-rotation/<version>` and nothing about
+the user, the estate or the host. The report is cached at `cache_path`, so a
+restart does not refetch. A failed fetch keeps the last good list and shows
+its error as `vendors_error` in `GET /v1/model-rotation/status`. Nothing is
+fetched on the request path.
+
+The plan's `vendors` lists the top `show_top` (15) families with their
+totals, licence and flag. Every `comparison` row carries `family_downloads`:
+rank, Hub downloads (30 days), ollama.com pulls, licence and eligibility.
+
+Downloads only nominate and rank. Switching an endpoint to another family
+still needs `policy.cross_family.switch` (off by default), Gail's own eval
+behind the challenger, and the score margin below.
+
+### Configured families
+
+Families can also be configured by hand, each with its own trusted
+publishers:
 
 ```yaml
 model_rotation:
@@ -478,6 +548,19 @@ model_rotation:
       preferred_quants: [Q8_0, Q6_K, Q5_K_M, Q4_K_M, Q4_K, Q3_K_M, Q2_K]
       generation_fallback: true # newest generation that fits, if newer than the incumbent
       # generation_pattern: '(?:^|[/_\-:\s])qwen[-_]?v?(\d+)(?:\.(\d+))?'
+      # require_sha256: false   # true for discovered challengers
+  vendor_discovery:             # challenger families by family downloads
+    enabled: true
+    refresh_seconds: 86400      # at least a day
+    cache_path: /srv/gail-training/model-rotation/vendors.json
+    ollama_base: https://ollama.com
+    hf_listing_limit: 500       # per Hub listing (text-generation, GGUF)
+    max_challengers: 3
+    recent_release_days: 365
+    eligible_licences: [apache-2.0, mit]
+    trusted_gguf_publishers: [unsloth, bartowski, lmstudio-community]
+    exclude_families: []
+    show_top: 15
   policy:
     prevent_downsize: true
     unusable_below_tokens_per_second: 0.5   # routing floor, never a rollback
@@ -547,13 +630,16 @@ Without it, the incumbent's eval provides them.
 
 `gail --config <file> --model-rotation-dry-run` fetches the live catalog once
 (reusing tensor classes from `catalog_cache_path` when it is readable) and
-plans from any statuses in `status_dir`. It prints the catalog and plan as
+plans from any statuses in `status_dir`. It uses the vendor ranking at
+`vendor_discovery.cache_path` when it is less than a day old, and fetches it
+otherwise. It prints the catalog and plan as
 JSON. It does not need `enabled` and publishes nothing.
 
 ## API and metrics
 
 - `GET /v1/model-rotation` (scope `status`): catalog summary, plan, endpoint
-  observations and host statuses.
+  observations, host statuses, leases, and the vendor ranking with
+  `vendors_error`.
 - `GET /v1/model-rotation/plan` (scope `status`): the plan contract.
 - `GET /v1/model-rotation/gate?host=H` (scope `status`): the gate decision.
 - `POST /v1/model-rotation/status`: an executor's status. The token must
@@ -593,9 +679,13 @@ Prometheus series:
   its quorum.
 - **No builds.** The executor never compiles anything. llama.cpp arrives as a
   prebuilt artefact.
-- **Secrets.** Hub access is unauthenticated, and no token is sent to the
-  Hub. The executor's Gail token comes from an environment variable and is
-  never logged. Status reports carry no secrets.
+- **Secrets and privacy.** Hub and ollama.com access is unauthenticated, and
+  no token is sent to either. Their User-Agent names only the software and
+  its version. The executor's Gail token comes from an environment variable
+  and is never logged. Status reports carry no secrets.
+- **Challengers are verified, not trusted.** A discovered family's GGUF
+  comes only from trusted publishers and only with a sha256 for every file,
+  and licences other than Apache-2.0 and MIT are flagged, never used.
 
 ## Evidence
 

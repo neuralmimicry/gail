@@ -32,6 +32,7 @@ pub mod gguf;
 pub mod planner;
 pub mod runtime;
 pub mod tiering;
+pub mod vendors;
 
 use std::{cmp::Ordering, collections::BTreeMap, fmt};
 
@@ -240,6 +241,10 @@ pub struct RotationFamilyConfig {
     /// the version right after the family name (`mistral-(?:small|large)-(\d+)(?:\.(\d+))?`).
     /// Group 1 is the major version, group 2 the optional minor.
     pub generation_pattern: Option<String>,
+    /// Only quants whose every file has a sha256 on the Hub.
+    pub require_sha256: bool,
+    /// Added by vendor discovery as a challenger (not configured).
+    pub discovered: bool,
 }
 
 impl RotationFamilyConfig {
@@ -252,7 +257,17 @@ impl RotationFamilyConfig {
         {
             Some(pattern) => Regex::new(&format!("(?i){pattern}"))
                 .ok()
-                .and_then(|regex| generation_from_captures(&regex, name)),
+                .and_then(|regex| {
+                    if !self.discovered {
+                        return generation_from_captures(&regex, name);
+                    }
+                    // Discovered families: the model name, not the
+                    // organisation (`deepseek-ai/`), and an unversioned
+                    // first release (`gpt-oss-20b`) is generation 1.
+                    let tail = name.trim().rsplit('/').next().unwrap_or_default();
+                    generation_from_captures(&regex, tail)
+                        .or_else(|| regex.is_match(tail).then(|| Generation::new(1, 0)))
+                }),
             None => parse_generation(&self.name, name),
         }
     }
@@ -283,6 +298,8 @@ impl Default for RotationFamilyConfig {
             .collect(),
             generation_fallback: true,
             generation_pattern: None,
+            require_sha256: false,
+            discovered: false,
         }
     }
 }
@@ -777,6 +794,8 @@ pub struct ModelRotationConfig {
     pub llama_cpp: LlamaCppPolicy,
     pub endpoints: Vec<RotationEndpointConfig>,
     pub executor: RotationExecutorConfig,
+    /// Challenger families from ollama.com and Hub downloads.
+    pub vendor_discovery: vendors::VendorDiscoveryConfig,
 }
 
 impl Default for ModelRotationConfig {
@@ -803,6 +822,7 @@ impl Default for ModelRotationConfig {
             llama_cpp: LlamaCppPolicy::default(),
             endpoints: Vec::new(),
             executor: RotationExecutorConfig::default(),
+            vendor_discovery: vendors::VendorDiscoveryConfig::default(),
         }
     }
 }
@@ -810,6 +830,7 @@ impl Default for ModelRotationConfig {
 impl ModelRotationConfig {
     pub fn normalize(&mut self) -> Result<()> {
         self.hf_api_base = self.hf_api_base.trim().trim_end_matches('/').to_string();
+        self.vendor_discovery.normalize();
         if self.enabled {
             let parsed = url::Url::parse(&self.hf_api_base).map_err(|_| {
                 GailError::invalid_config("model_rotation.hf_api_base must be a URL")
@@ -954,6 +975,20 @@ impl ModelRotationConfig {
             ));
         }
         Ok(())
+    }
+
+    /// This configuration plus the challenger families vendor discovery
+    /// nominated (configured families always win on a name clash).
+    pub fn with_challengers(&self, report: Option<&vendors::VendorReport>) -> Self {
+        let mut config = self.clone();
+        if let Some(report) = report.filter(|_| self.vendor_discovery.enabled) {
+            for family in report.challenger_families() {
+                if config.family(&family.name).is_none() {
+                    config.families.push(family);
+                }
+            }
+        }
+        config
     }
 
     pub fn family(&self, name: &str) -> Option<&RotationFamilyConfig> {

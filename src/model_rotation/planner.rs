@@ -36,6 +36,7 @@ use super::{
     gguf::{KvGeometry, TensorClasses, cache_type_bytes},
     now_rfc3339, parse_parameter_counts,
     tiering::{self, HostResources, Placement, SpeedBasis, SpeedEstimate, round1},
+    vendors::{VendorFamily, VendorReport},
 };
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -232,7 +233,33 @@ pub struct CandidateScore {
     /// `(1 - w) * intelligence + w * performance`; unknown without an
     /// intelligence score.
     pub combined: Option<f64>,
+    /// How much the world uses the row's family, summed over all its
+    /// versions and sizes (a new release is never judged by its own count).
+    pub family_downloads: Option<FamilyDownloads>,
     pub note: String,
+}
+
+/// A family's download totals in a comparison row.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FamilyDownloads {
+    pub rank: u32,
+    pub hf_downloads_30d: u64,
+    pub ollama_pulls: u64,
+    pub licence: Option<String>,
+    pub eligible: bool,
+}
+
+impl From<&VendorFamily> for FamilyDownloads {
+    fn from(family: &VendorFamily) -> Self {
+        Self {
+            rank: family.rank,
+            hf_downloads_30d: family.hf_downloads_30d,
+            ollama_pulls: family.ollama_pulls,
+            licence: family.licence.clone(),
+            eligible: family.eligible,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -287,6 +314,12 @@ pub struct RotationPlan {
     pub hosts: Vec<HostPlan>,
     #[serde(default)]
     pub notes: Vec<String>,
+    /// The most used families on ollama.com and the Hub (challenger
+    /// nomination, licence flags for the owner).
+    #[serde(default)]
+    pub vendors: Vec<VendorFamily>,
+    #[serde(default)]
+    pub vendors_fetched_at: Option<String>,
 }
 
 impl RotationPlan {
@@ -320,6 +353,8 @@ pub struct Observations {
     /// Own-eval score sum and sample count per model alias (lower-case).
     pub evals: BTreeMap<String, (f64, u32)>,
     pub failures: BTreeMap<String, Vec<FailedCandidate>>,
+    /// Which families the world uses (ollama.com and Hub downloads).
+    pub vendors: Option<VendorReport>,
 }
 
 fn key(repo: &str, quant: &str) -> (String, String) {
@@ -1274,6 +1309,7 @@ fn score_desired(
         generation_tps,
         performance,
         combined: combined(config, desired.intelligence.as_ref(), performance),
+        family_downloads: None,
         note: String::new(),
     }
 }
@@ -1386,6 +1422,26 @@ pub fn plan(
                 .to_string(),
         );
     }
+    let flagged: Vec<String> = observations
+        .vendors
+        .iter()
+        .flat_map(|report| report.families.iter())
+        .take(config.vendor_discovery.show_top)
+        .filter(|family| family.flag.is_some())
+        .map(|family| {
+            format!(
+                "{} ({})",
+                family.family,
+                family.licence.as_deref().unwrap_or("unknown")
+            )
+        })
+        .collect();
+    if !flagged.is_empty() {
+        notes.push(format!(
+            "widely used families flagged for the owner's licence review, never nominated: {}",
+            flagged.join(", ")
+        ));
+    }
     RotationPlan {
         schema: PLAN_SCHEMA.to_string(),
         plan_id,
@@ -1395,6 +1451,17 @@ pub fn plan(
         latest,
         hosts,
         notes,
+        vendors: observations
+            .vendors
+            .iter()
+            .flat_map(|report| report.families.iter())
+            .take(config.vendor_discovery.show_top)
+            .cloned()
+            .collect(),
+        vendors_fetched_at: observations
+            .vendors
+            .as_ref()
+            .map(|report| report.fetched_at.clone()),
     }
 }
 
@@ -1497,6 +1564,11 @@ fn compare_families(
                 note: pick.reason,
                 ..CandidateScore::default()
             }),
+        }
+    }
+    if let Some(vendors) = observations.vendors.as_ref() {
+        for row in &mut rows {
+            row.family_downloads = vendors.family(&row.family).map(FamilyDownloads::from);
         }
     }
     rows.sort_by(|left, right| {

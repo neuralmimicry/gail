@@ -400,7 +400,7 @@ impl HubClient {
         self
     }
 
-    async fn get_json(&self, path_and_query: &str) -> Result<Value> {
+    pub(crate) async fn get_json(&self, path_and_query: &str) -> Result<Value> {
         if !self.pause.is_zero() {
             tokio::time::sleep(self.pause).await;
         }
@@ -572,7 +572,11 @@ impl HubClient {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let (quants, sidecars) = group_gguf_files(&siblings);
+            let (mut quants, sidecars) = group_gguf_files(&siblings);
+            if family.require_sha256 {
+                // Discovered families: only files the executor can verify.
+                quants.retain(|quant| quant.files.iter().all(|file| file.sha256.is_some()));
+            }
             if quants.is_empty() {
                 continue;
             }
@@ -787,15 +791,36 @@ pub(crate) async fn fetch_catalog_with(
 ) -> Result<Catalog> {
     let mut families = Vec::new();
     for family in &config.families {
-        families.push(
-            hub.family_catalog(
+        let fetched = hub
+            .family_catalog(
                 family,
                 config.max_catalog_models,
                 &config.tiering,
                 previous.and_then(|catalog| catalog.family(&family.name)),
             )
-            .await?,
-        );
+            .await;
+        match fetched {
+            Ok(fetched) => families.push(fetched),
+            // A discovered challenger never costs the configured families
+            // their catalog: it keeps its last good entry, or is listed
+            // empty with the reason.
+            Err(error) if family.discovered => {
+                families.push(
+                    previous
+                        .and_then(|catalog| catalog.family(&family.name))
+                        .cloned()
+                        .unwrap_or_else(|| FamilyCatalog {
+                            family: family.name.clone(),
+                            models: Vec::new(),
+                            skipped: vec![SkippedModel {
+                                id: String::new(),
+                                reason: format!("challenger fetch failed: {error}"),
+                            }],
+                        }),
+                );
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(Catalog {
         fetched_at: now_rfc3339(),
@@ -1194,5 +1219,95 @@ pub(crate) mod tests {
         assert_eq!(q4.total_bytes, 21);
         assert_eq!(q4.files[0].name, "Model-Q4_K_M-00001-of-00002.gguf");
         assert_eq!(sidecars.len(), 1);
+    }
+
+    /// Discovered challengers: only quants the executor can verify, and a
+    /// challenger's Hub failure never costs the configured families.
+    #[tokio::test]
+    async fn challengers_need_checksums_and_never_fail_the_catalog() {
+        let server = MockServer::start().await;
+        // Qwen3.8-27B's Q8_0 has no sha256 on the Hub.
+        Mock::given(method("GET"))
+            .and(path("/api/models/ggml-org/Qwen3.8-27B-GGUF"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "ggml-org/Qwen3.8-27B-GGUF",
+                "sha": "b3",
+                "siblings": [
+                    {"rfilename": "Qwen3.8-27B-Q4_K_M.gguf", "size": 16 * GIB_U64,
+                     "lfs": {"sha256": "ab".repeat(32), "size": 16 * GIB_U64}},
+                    {"rfilename": "Qwen3.8-27B-Q8_0.gguf", "size": 29 * GIB_U64},
+                ],
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mock_hub(&server, false).await;
+        let hub = HubClient::new(&server.uri(), Duration::from_secs(5))
+            .unwrap()
+            .without_pause();
+        let quants_of = |catalog: &Catalog| -> Vec<String> {
+            let model = catalog
+                .family("qwen")
+                .unwrap()
+                .models
+                .iter()
+                .find(|model| model.id == "Qwen/Qwen3.8-27B")
+                .unwrap()
+                .clone();
+            model
+                .gguf
+                .map(|gguf| gguf.quants.into_iter().map(|quant| quant.quant).collect())
+                .unwrap_or_default()
+        };
+        let mut config = test_config(&server.uri());
+        let catalog = fetch_catalog_with(&hub, &config, None).await.unwrap();
+        assert_eq!(quants_of(&catalog), vec!["Q4_K_M", "Q8_0"]);
+
+        config.families[0].require_sha256 = true;
+        // A discovered challenger whose Hub calls all fail (no mocks).
+        config.families.push(RotationFamilyConfig {
+            name: "gpt-oss".to_string(),
+            authors: vec!["openai".to_string()],
+            gguf_publishers: vec!["ggml-org".to_string()],
+            aliases: Vec::new(),
+            require_sha256: true,
+            discovered: true,
+            ..RotationFamilyConfig::default()
+        });
+        let catalog = fetch_catalog_with(&hub, &config, None).await.unwrap();
+        assert_eq!(
+            quants_of(&catalog),
+            vec!["Q4_K_M"],
+            "unverifiable Q8_0 dropped"
+        );
+        let challenger = catalog.family("gpt-oss").unwrap();
+        assert!(challenger.models.is_empty());
+        assert!(
+            challenger.skipped[0]
+                .reason
+                .starts_with("challenger fetch failed"),
+            "{:?}",
+            challenger.skipped
+        );
+        // The challenger keeps its last good entry when one exists.
+        let mut previous = catalog.clone();
+        previous
+            .families
+            .iter_mut()
+            .find(|family| family.family == "gpt-oss")
+            .unwrap()
+            .models
+            .push(CatalogModel {
+                id: "openai/gpt-oss-20b".to_string(),
+                family: "gpt-oss".to_string(),
+                ..CatalogModel::default()
+            });
+        let kept = fetch_catalog_with(&hub, &config, Some(&previous))
+            .await
+            .unwrap();
+        assert_eq!(kept.family("gpt-oss").unwrap().models.len(), 1);
+        // A configured family that fails still fails the fetch.
+        config.families[1].discovered = false;
+        assert!(fetch_catalog_with(&hub, &config, None).await.is_err());
     }
 }
