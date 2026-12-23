@@ -10111,5 +10111,30 @@ mod tests {
             status["catalog_error"].is_string(),
             "hub mock has no catalog"
         );
+        // Executors report their facts; unknown hosts are refused.
+        let report = |host: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/v1/model-rotation/status")
+                .header("authorization", "Bearer secret")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "schema": crate::model_rotation::STATUS_SCHEMA,
+                        "host": host,
+                        "state": "keep",
+                        "facts": {"measured_at_unix": 1, "mem_total_gib": 125.7},
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+        let stored = app.clone().oneshot(report("QC02")).await.unwrap();
+        assert_eq!(stored.status(), StatusCode::OK);
+        let stored = read_json(stored).await;
+        assert_eq!(stored["host"], "qc02");
+        assert!(state.path().join("status/qc02.json").exists());
+        let refused = app.clone().oneshot(report("qc09")).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     }
 }

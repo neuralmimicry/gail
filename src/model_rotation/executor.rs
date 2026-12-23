@@ -1448,7 +1448,20 @@ impl Executor {
                 "{have}{need}{pull_note}: install the prebuilt llama.cpp artefact for this host (docs/model-rotation.md); the executor never builds llama.cpp"
             )
         };
-        // Refuse before downloading a model the build cannot load.
+        // Refuse before downloading a model the build cannot load. A known
+        // build number decides first: an architecture name can predate the
+        // implementation a release needs.
+        let reported_build = status
+            .facts
+            .as_ref()
+            .and_then(|facts| facts.llama_cpp.build);
+        if let (Some(required), Some(build)) = (desired.min_llama_cpp_build, reported_build)
+            && build < required
+        {
+            status.state = "refused_llama_cpp".to_string();
+            status.detail = format!("{bin} is too old for {}{}", desired.alias, build_note());
+            return (Outcome::Refused, status);
+        }
         if let Some(arch) = desired.gguf_architecture.as_deref() {
             let known = status
                 .facts
@@ -1663,8 +1676,11 @@ impl Executor {
                         canary.usable = report.usable;
                         canary
                     }
+                    // Production's mmap setting is not known here: treat
+                    // the figures as this host's only.
                     _ => CanaryReport {
                         side_by_side: false,
+                        mmap: true,
                         detail: format!("in-place check passed: {}", report.detail),
                         ..report
                     },

@@ -829,6 +829,13 @@ async fn refuses_before_downloading_when_the_build_lacks_the_gguf_architecture()
     desired.min_llama_cpp_build = Some(13141);
     fixture.write_plan_with(RotationMode::Canary, false, desired);
     fixture.production_serves(&["qwen3.5:9b"]).await;
+    // The binary contains the name (as the estate's b11670 does), but the
+    // reported build is older than the plan's minimum.
+    fs::write(
+        fixture.root.join("llama-server"),
+        b"\x7fELF..qwen35\0qwen4exp\0..",
+    )
+    .unwrap();
     let mut facts = host_facts();
     facts.llama_cpp.build = Some(11670);
     let (outcome, status) = fixture
@@ -840,6 +847,16 @@ async fn refuses_before_downloading_when_the_build_lacks_the_gguf_architecture()
     assert!(status.detail.contains("b11670"), "{}", status.detail);
     assert!(status.detail.contains(">= b13141"), "{}", status.detail);
     assert!(status.detail.contains("never builds"), "{}", status.detail);
+    // Without a build number, a binary that lacks the architecture.
+    fs::write(fixture.root.join("llama-server"), b"\x7fELF..qwen35\0").unwrap();
+    let mut facts = host_facts();
+    facts.llama_cpp.build = None;
+    let (outcome, status) = fixture
+        .executor_with(RotationMode::Canary, 100.0, facts)
+        .run_once()
+        .await;
+    assert_eq!(outcome, Outcome::Refused);
+    assert!(status.detail.contains("`qwen4exp`"), "{}", status.detail);
     assert!(
         fixture
             .hub

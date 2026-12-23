@@ -179,6 +179,8 @@ pub struct Capacity {
     pub known_architectures: BTreeMap<String, bool>,
     pub served_generation_tps: Option<f64>,
     pub served_prompt_tps: Option<f64>,
+    /// What the unit reported serving (overrides a stale `current_model`).
+    pub served_models: Vec<String>,
     pub basis: BudgetBasis,
 }
 
@@ -532,6 +534,9 @@ pub fn capacity_for(
             .unwrap_or_default(),
         served_generation_tps: current.and_then(|current| current.generation_tps),
         served_prompt_tps: current.and_then(|current| current.prompt_tps),
+        served_models: current
+            .map(|current| current.models.clone())
+            .unwrap_or_default(),
         basis,
     }
 }
@@ -1370,9 +1375,22 @@ fn plan_endpoint(
     endpoint: &RotationEndpointConfig,
 ) -> HostPlan {
     let capacity = capacity_for(config, endpoint, observations);
+    let family_config = config.family(&endpoint.family).cloned().unwrap_or_default();
+    // The unit's own report of what it serves beats a stale configured
+    // `current_model` (the newest generation of the family, if several).
+    let mut endpoint = endpoint.clone();
+    if let Some(served) = capacity
+        .served_models
+        .iter()
+        .filter_map(|model| family_config.generation_of(model).map(|g| (g, model)))
+        .max_by(|left, right| left.0.cmp(&right.0))
+        .map(|(_, model)| model.clone())
+    {
+        endpoint.current_model = Some(served);
+    }
+    let endpoint = &endpoint;
     let budget = budget_from(config, endpoint, &capacity);
     let resources = resources_for(config, endpoint, &capacity, &budget, observations);
-    let family_config = config.family(&endpoint.family).cloned().unwrap_or_default();
     let current_generation = endpoint
         .current_model
         .as_deref()
@@ -1472,11 +1490,12 @@ fn plan_endpoint(
             .gguf_architecture
             .as_deref()
             .and_then(|arch| capacity.known_architectures.get(arch).copied());
-        let too_old = match known {
-            Some(known) => !known,
-            None => required
-                .zip(capacity.llama_cpp_build)
-                .is_some_and(|(required, build)| build < required),
+        // A known build number decides: an architecture name can predate
+        // the implementation a release needs (b11670 already contains an
+        // early `qwen4exp`). Without one, the architecture check decides.
+        let too_old = match (required, capacity.llama_cpp_build) {
+            (Some(required), Some(build)) => build < required,
+            _ => known == Some(false),
         };
         if too_old {
             host.blocked_by = Some("llama_cpp".to_string());

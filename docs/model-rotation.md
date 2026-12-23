@@ -256,12 +256,18 @@ maps architectures to minimum builds (`qwen4exp` and `qwen4_moe` are
   - an action item: "needs llama.cpp >= b13141 for `qwen4exp` (host has
     b11670): install the prebuilt centriq2400 artefact".
 
-  If the build reports that it knows the architecture, that wins over the
-  build number. An unknown build gives a `llama_cpp_unknown` item.
-- **The executor never builds llama.cpp.** Before downloading, it checks that
-  the binary (and the `libllama*.so` next to it) knows the GGUF architecture.
-  If not, it refuses with `refused_llama_cpp` (exit 12). After the download
-  it checks the file's own architecture again.
+  A reported build number decides, because an architecture name can predate
+  the implementation a release needs. The estate's b11670 `libllama.so`
+  already contains an early `qwen4exp`. Only without a build number does the
+  architecture check decide. An unknown build gives a `llama_cpp_unknown`
+  item.
+- **The executor never builds llama.cpp.** Before downloading, it refuses
+  (`refused_llama_cpp`, exit 12) in either case:
+  - the reported build is below the plan's `min_llama_cpp_build`;
+  - the binary (and the `libllama*.so` next to it) does not know the GGUF
+    architecture.
+
+  After the download it checks the file's own architecture again.
 
 ### Proposed delivery (for swarmhpc)
 

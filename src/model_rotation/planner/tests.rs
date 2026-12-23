@@ -381,6 +381,22 @@ fn live_facts_replace_stale_configured_capacities() {
 }
 
 #[test]
+fn the_served_model_beats_a_stale_configured_one() {
+    // Configured as the 9B, but the unit reports Qwen4.
+    let config = config_with(vec![endpoint("sm00", 52.0, "qwen3.5:9b")]);
+    let mut measured = facts(60, 92.0, 77.0);
+    measured.current.as_mut().unwrap().models = vec!["qwen4:35b-a3b".to_string()];
+    let plan = plan(
+        &config,
+        Some(&qwen4_catalog()),
+        &with_facts("sm00", measured),
+    );
+    let host = plan.host("sm00").unwrap();
+    assert_eq!(host.current_model.as_deref(), Some("qwen4:35b-a3b"));
+    assert_eq!(host.action, PlanAction::Keep, "{}", host.reason);
+}
+
+#[test]
 fn stale_facts_fall_back_to_the_configuration() {
     let mut qc04 = endpoint("qc04", 0.0, "qwen3.5:9b");
     qc04.ram_budget_gib = None;
@@ -416,7 +432,9 @@ fn a_cgroup_limit_caps_the_budget() {
 
 #[test]
 fn measured_gpu_facts_set_vram_and_pcie() {
-    let mut sm00 = endpoint("sm00", 52.0, "qwen3.5:9b");
+    // 30 GiB of RAM: the conservative Q8_0 (40 GiB left for RAM) does not
+    // fit, the tiered Q4_K_M does.
+    let mut sm00 = endpoint("sm00", 30.0, "qwen3.5:9b");
     sm00.gpu = true;
     sm00.vram_gib = 12.0;
     sm00.vram_reserve_gib = Some(4.0);
@@ -553,18 +571,44 @@ fn an_old_llama_cpp_is_an_action_item_not_a_keep() {
     assert!(item.detail.contains("b11670"), "{}", item.detail);
     assert!(item.detail.contains("centriq2400"), "{}", item.detail);
     assert!(item.detail.contains("qwen4exp"), "{}", item.detail);
-    // A build that reports the architecture is trusted over the number.
-    let mut knows = old.clone();
-    knows
+    // The estate's b11670 already contains an early `qwen4exp`: the name
+    // alone does not make a build new enough.
+    let mut early = old.clone();
+    early
         .llama_cpp
         .architectures
         .insert("qwen4exp".to_string(), true);
+    let still = plan(
+        &config,
+        Some(&qwen4_tiered_catalog()),
+        &with_facts("qc02", early.clone()),
+    );
+    assert_eq!(still.host("qc02").unwrap().blocked_by.as_deref(), Some("llama_cpp"));
+    // Without a build number, the architecture check decides.
+    let mut knows = early;
+    knows.llama_cpp.build = None;
     let ok = plan(
         &config,
         Some(&qwen4_tiered_catalog()),
-        &with_facts("qc02", knows),
+        &with_facts("qc02", knows.clone()),
     );
     assert!(ok.host("qc02").unwrap().blocked_by.is_none());
+    let mut unknown_arch = knows;
+    unknown_arch
+        .llama_cpp
+        .architectures
+        .insert("qwen4exp".to_string(), false);
+    let missing = plan(
+        &config,
+        Some(&qwen4_tiered_catalog()),
+        &with_facts("qc02", unknown_arch),
+    );
+    let item = &missing.host("qc02").unwrap().action_items;
+    assert!(
+        item.iter()
+            .any(|item| item.detail.contains("does not know the architecture")),
+        "{item:?}"
+    );
     // New enough: not blocked.
     let mut new = old;
     new.llama_cpp.build = Some(13141);
@@ -619,9 +663,9 @@ fn vendors_are_compared_but_not_switched_by_default() {
     let config = two_vendor_config();
     assert!(!config.policy.cross_family.switch);
     let catalog = two_vendor_catalog();
-    let plan = plan(&config, Some(&catalog), &none());
-    let host = plan.host("big").unwrap();
-    assert_eq!(desired(&plan, "big").model_id, "Qwen/Qwen4-35B-A3B");
+    let reported = plan(&config, Some(&catalog), &none());
+    let host = reported.host("big").unwrap();
+    assert_eq!(desired(&reported, "big").model_id, "Qwen/Qwen4-35B-A3B");
     let roles: Vec<&str> = host.comparison.iter().map(|row| row.role.as_str()).collect();
     assert!(roles.contains(&"current") && roles.contains(&"pick"));
     let challenger = host
@@ -632,19 +676,20 @@ fn vendors_are_compared_but_not_switched_by_default() {
     assert_eq!(challenger.family, "gemma");
     assert!(challenger.fits && challenger.combined.is_none());
     assert!(
-        plan.notes
+        reported
+            .notes
             .iter()
             .any(|note| note.contains("cross_family.switch")),
         "{:?}",
-        plan.notes
+        reported.notes
     );
     // Gail's own eval says Gemma is better: still reported, not switched.
     let gemma_alias = &catalog.families[1].models[0].alias;
     let mut observations = none();
     observations.add_eval(&eval("qwen4:35b-a3b", 0.7));
     observations.add_eval(&eval(gemma_alias, 0.95));
-    let plan = plan(&config, Some(&catalog), &observations);
-    let host = plan.host("big").unwrap();
+    let better = plan(&config, Some(&catalog), &observations);
+    let host = better.host("big").unwrap();
     assert_eq!(host.family, "qwen");
     assert!(
         host.considered
