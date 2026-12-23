@@ -4,7 +4,8 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
+    fs::{self, OpenOptions},
+    io,
     path::Path,
     sync::{
         Arc, RwLock,
@@ -13,6 +14,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use fs2::FileExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -50,7 +52,8 @@ pub struct RuntimeState {
     /// Statuses POSTed by executors (also persisted to `status_dir`).
     #[serde(skip)]
     pub reported: BTreeMap<String, HostStatus>,
-    /// Rotation leases by host (persisted to `lease_path`).
+    /// Rotation leases by host, as last read from `lease_path` (the file is
+    /// the source of truth).
     pub leases: BTreeMap<String, RotationLease>,
     /// Vendor discovery: the last good report, and the last error.
     #[serde(skip)]
@@ -98,7 +101,6 @@ pub struct ModelRotationRuntime {
     cursor: AtomicUsize,
     /// The status files were read (no plan is served without them).
     statuses_loaded: AtomicBool,
-    leases_loaded: AtomicBool,
     lease_lock: std::sync::Mutex<()>,
 }
 
@@ -121,7 +123,6 @@ impl ModelRotationRuntime {
             state: RwLock::new(RuntimeState::default()),
             cursor: AtomicUsize::new(0),
             statuses_loaded: AtomicBool::new(false),
-            leases_loaded: AtomicBool::new(false),
             lease_lock: std::sync::Mutex::new(()),
         })
     }
@@ -184,10 +185,13 @@ impl ModelRotationRuntime {
         let Ok(raw) = fs::read(&self.config.vendor_discovery.cache_path) else {
             return;
         };
-        if let Ok(cached) = serde_json::from_slice::<VendorReport>(&raw)
+        if let Ok(mut cached) = serde_json::from_slice::<VendorReport>(&raw)
             && let Ok(mut state) = self.state.write()
             && state.vendors.is_none()
         {
+            // Never trust the cached nominations: re-derive them under the
+            // current configuration (exclusions, licences, allow-lists).
+            cached.renominate(&self.config, unix_now());
             state.vendors_polled_at_unix = Some(cached.fetched_at_unix);
             state.vendors = Some(cached);
         }
@@ -551,7 +555,15 @@ impl ModelRotationRuntime {
         }
         if let Ok(mut state) = self.state.write() {
             state.reported.insert(key.clone(), status.clone());
-            state.statuses.insert(key, status);
+            state.statuses.insert(key.clone(), status);
+        }
+        // A report is the end of the host's run: whatever lease it still
+        // holds (a crashed or rebooted run that never gave it back) is over.
+        if let Err(error) = self.update_leases(|leases| {
+            let removed = leases.remove(&key).is_some();
+            (removed, removed)
+        }) {
+            tracing::warn!(%error, host = %endpoint.host, "model rotation: lease not released on report");
         }
         Ok(endpoint.host.clone())
     }
@@ -608,31 +620,81 @@ impl ModelRotationRuntime {
             <= self.config.probe_interval_seconds.saturating_mul(3).max(30)
     }
 
-    fn ensure_leases_loaded(&self) {
-        if self.leases_loaded.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let Ok(raw) = fs::read(&self.config.lease_path) else {
-            return;
+    /// Read, change and write the lease file under an exclusive file lock.
+    /// The file is the source of truth, so a restart or a second replica
+    /// sharing `lease_path` sees every grant; a failed write fails the
+    /// change (fail closed), and so does an unreadable file. `change`
+    /// returns its result and whether it changed the leases.
+    /// The unexpired leases in `lease_path`, read without the lock (a
+    /// view only; decisions go through `update_leases`).
+    fn leases_on_disk(&self) -> Option<BTreeMap<String, RotationLease>> {
+        let raw = match fs::read(&self.config.lease_path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(BTreeMap::new()),
+            Err(_) => return None,
         };
-        if let Ok(leases) = serde_json::from_slice::<BTreeMap<String, RotationLease>>(&raw)
-            && let Ok(mut state) = self.state.write()
-        {
-            for (host, lease) in leases {
-                state.leases.entry(host).or_insert(lease);
-            }
+        if raw.iter().all(u8::is_ascii_whitespace) {
+            return Some(BTreeMap::new());
         }
+        let mut leases: BTreeMap<String, RotationLease> = serde_json::from_slice(&raw).ok()?;
+        let now = unix_now();
+        leases.retain(|_, lease| lease.expires_at_unix > now);
+        Some(leases)
     }
 
-    fn persist_leases(&self, leases: &BTreeMap<String, RotationLease>) {
-        match serde_json::to_vec_pretty(leases) {
-            Ok(bytes) => {
-                if let Err(error) = write_atomic(Path::new(&self.config.lease_path), &bytes) {
-                    tracing::warn!(%error, path = %self.config.lease_path, "model rotation: leases not persisted");
-                }
-            }
-            Err(error) => tracing::warn!(%error, "model rotation: leases not encoded"),
+    fn update_leases<T>(
+        &self,
+        change: impl FnOnce(&mut BTreeMap<String, RotationLease>) -> (T, bool),
+    ) -> std::result::Result<T, String> {
+        let _guard = self.lease_lock.lock().map_err(|error| error.to_string())?;
+        let path = Path::new(&self.config.lease_path);
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("lease directory {}: {error}", parent.display()))?;
         }
+        let lock_path = path.with_extension("lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|error| format!("lease lock {}: {error}", lock_path.display()))?;
+        let mut locked = false;
+        for _ in 0..50 {
+            if lock.try_lock_exclusive().is_ok() {
+                locked = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !locked {
+            return Err(format!("lease lock {} is held", lock_path.display()));
+        }
+        let mut leases: BTreeMap<String, RotationLease> = match fs::read(path) {
+            Ok(raw) if raw.iter().all(u8::is_ascii_whitespace) => BTreeMap::new(),
+            Ok(raw) => serde_json::from_slice(&raw)
+                .map_err(|error| format!("lease file {} unreadable: {error}", path.display()))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(format!("lease file {}: {error}", path.display())),
+        };
+        let now = unix_now();
+        let before = leases.len();
+        leases.retain(|_, lease| lease.expires_at_unix > now);
+        let expired = leases.len() != before;
+        let (result, changed) = change(&mut leases);
+        if changed || expired {
+            let bytes = serde_json::to_vec_pretty(&leases).map_err(|error| error.to_string())?;
+            write_atomic(path, &bytes)
+                .map_err(|error| format!("lease file {} not written: {error}", path.display()))?;
+        }
+        if let Ok(mut state) = self.state.write() {
+            state.leases = leases;
+        }
+        let _ = FileExt::unlock(&lock);
+        Ok(result)
     }
 
     /// Grant `host` the rotation lease, or say who holds the conflicting
@@ -656,78 +718,107 @@ impl ModelRotationRuntime {
             return Err(format!("host `{host}` is not under model rotation"));
         };
         bound_to_host(client_id, &endpoint.host)?;
-        self.ensure_leases_loaded();
-        let _guard = self.lease_lock.lock().map_err(|error| error.to_string())?;
-        let now = unix_now();
-        let policy = &self.config.policy.lease;
-        let mut state = self.state.write().map_err(|error| error.to_string())?;
-        state.leases.retain(|_, lease| lease.expires_at_unix > now);
-        let key = endpoint.host.to_ascii_lowercase();
-        let others: Vec<&RotationLease> = state
-            .leases
-            .iter()
-            .filter(|(holder, _)| **holder != key)
-            .map(|(_, lease)| lease)
-            .collect();
-        let conflict = |lease: &RotationLease| -> Option<String> {
-            if lease.tier.eq_ignore_ascii_case(&endpoint.tier) {
-                return Some(format!("{} (same tier `{}`)", lease.host, lease.tier));
-            }
-            let primary_with_advisor = (endpoint.advisor == AdvisorRole::Primary
-                && lease.advisor != AdvisorRole::None)
-                || (endpoint.advisor != AdvisorRole::None && lease.advisor == AdvisorRole::Primary);
-            primary_with_advisor.then(|| {
-                format!(
-                    "{} (the big advisor and another advisor host never rotate together)",
-                    lease.host
-                )
-            })
-        };
-        let conflicts: Vec<String> = others.iter().filter_map(|lease| conflict(lease)).collect();
-        let full = others.len() >= policy.max_concurrent as usize;
-        if !conflicts.is_empty() || full {
-            let holders: Vec<String> = others.iter().map(|lease| lease.host.clone()).collect();
-            let reason = if conflicts.is_empty() {
-                format!(
-                    "{} host(s) already rotating, the limit is {}",
-                    others.len(),
-                    policy.max_concurrent
-                )
-            } else {
-                format!("conflicts with {}", conflicts.join(", "))
-            };
+        // Fail closed: the advisor rule cannot be checked while any
+        // endpoint's role is unknown.
+        let missing = self.config.advisor_roles_missing();
+        if !missing.is_empty() {
             return Ok(LeaseDecision {
                 host: endpoint.host.clone(),
                 granted: false,
-                holders,
+                refused: true,
+                holders: Vec::new(),
                 expires_at_unix: 0,
-                reason,
+                reason: format!(
+                    "advisor roles are unset for {}: set model_rotation.endpoints[].advisor (none, member or primary); no lease until then",
+                    missing.join(", ")
+                ),
             });
         }
-        let acquired_at_unix = state
-            .leases
-            .get(&key)
-            .map(|lease| lease.acquired_at_unix)
-            .unwrap_or(now);
-        let lease = RotationLease {
+        let role = endpoint.advisor.unwrap_or_default();
+        let policy = &self.config.policy.lease;
+        let key = endpoint.host.to_ascii_lowercase();
+        let purpose: String = purpose.chars().take(32).collect();
+        let outcome = self.update_leases(|leases| {
+            let now = unix_now();
+            let others: Vec<&RotationLease> = leases
+                .iter()
+                .filter(|(holder, _)| **holder != key)
+                .map(|(_, lease)| lease)
+                .collect();
+            let conflict = |lease: &RotationLease| -> Option<String> {
+                if lease.tier.eq_ignore_ascii_case(&endpoint.tier) {
+                    return Some(format!("{} (same tier `{}`)", lease.host, lease.tier));
+                }
+                let primary_with_advisor = (role == AdvisorRole::Primary
+                    && lease.advisor != AdvisorRole::NotAdvisor)
+                    || (role != AdvisorRole::NotAdvisor && lease.advisor == AdvisorRole::Primary);
+                primary_with_advisor.then(|| {
+                    format!(
+                        "{} (the big advisor and another advisor host never rotate together)",
+                        lease.host
+                    )
+                })
+            };
+            let conflicts: Vec<String> =
+                others.iter().filter_map(|lease| conflict(lease)).collect();
+            let full = others.len() >= policy.max_concurrent as usize;
+            if !conflicts.is_empty() || full {
+                let holders: Vec<String> = others.iter().map(|lease| lease.host.clone()).collect();
+                let reason = if conflicts.is_empty() {
+                    format!(
+                        "{} host(s) already rotating, the limit is {}",
+                        others.len(),
+                        policy.max_concurrent
+                    )
+                } else {
+                    format!("conflicts with {}", conflicts.join(", "))
+                };
+                return (
+                    LeaseDecision {
+                        host: endpoint.host.clone(),
+                        granted: false,
+                        refused: false,
+                        holders,
+                        expires_at_unix: 0,
+                        reason,
+                    },
+                    false,
+                );
+            }
+            let acquired_at_unix = leases
+                .get(&key)
+                .map(|lease| lease.acquired_at_unix)
+                .unwrap_or(now);
+            let lease = RotationLease {
+                host: endpoint.host.clone(),
+                tier: endpoint.tier.clone(),
+                advisor: role,
+                purpose: purpose.clone(),
+                acquired_at_unix,
+                expires_at_unix: now + policy.ttl_seconds,
+            };
+            leases.insert(key.clone(), lease.clone());
+            (
+                LeaseDecision {
+                    host: lease.host,
+                    granted: true,
+                    refused: false,
+                    holders: Vec::new(),
+                    expires_at_unix: lease.expires_at_unix,
+                    reason: format!("granted for {}", lease.purpose),
+                },
+                true,
+            )
+        });
+        // A grant that is not on disk is no grant.
+        Ok(outcome.unwrap_or_else(|error| LeaseDecision {
             host: endpoint.host.clone(),
-            tier: endpoint.tier.clone(),
-            advisor: endpoint.advisor,
-            purpose: purpose.chars().take(32).collect(),
-            acquired_at_unix,
-            expires_at_unix: now + policy.ttl_seconds,
-        };
-        state.leases.insert(key, lease.clone());
-        let leases = state.leases.clone();
-        drop(state);
-        self.persist_leases(&leases);
-        Ok(LeaseDecision {
-            host: lease.host,
-            granted: true,
+            granted: false,
+            refused: false,
             holders: Vec::new(),
-            expires_at_unix: lease.expires_at_unix,
-            reason: format!("granted for {}", lease.purpose),
-        })
+            expires_at_unix: 0,
+            reason: format!("lease not recorded: {error}"),
+        }))
     }
 
     /// Give a lease back (only the holder's own token may).
@@ -745,19 +836,11 @@ impl ModelRotationRuntime {
             return Err(format!("host `{host}` is not under model rotation"));
         };
         bound_to_host(client_id, &endpoint.host)?;
-        self.ensure_leases_loaded();
-        let _guard = self.lease_lock.lock().map_err(|error| error.to_string())?;
-        let mut state = self.state.write().map_err(|error| error.to_string())?;
-        let removed = state
-            .leases
-            .remove(&endpoint.host.to_ascii_lowercase())
-            .is_some();
-        let leases = state.leases.clone();
-        drop(state);
-        if removed {
-            self.persist_leases(&leases);
-        }
-        Ok(removed)
+        let key = endpoint.host.to_ascii_lowercase();
+        self.update_leases(|leases| {
+            let removed = leases.remove(&key).is_some();
+            (removed, removed)
+        })
     }
 
     /// May `host`'s endpoint restart now? `in_flight` is Gail's live request
@@ -963,7 +1046,8 @@ impl ModelRotationRuntime {
             "publish_error": state.publish_error,
             "served": state.served,
             "statuses": state.statuses,
-            "leases": state.leases,
+            // The file is the source of truth (other processes write it).
+            "leases": self.leases_on_disk().unwrap_or_else(|| state.leases.clone()),
             "vendors": state.vendors.as_ref().map(|report| json!({
                 "fetched_at": report.fetched_at,
                 "sources": report.sources,
@@ -1131,6 +1215,7 @@ mod tests {
             ram_budget_gib: Some(ram_budget),
             disk_free_gib: 200.0,
             current_model: Some(current.to_string()),
+            advisor: Some(crate::model_rotation::AdvisorRole::NotAdvisor),
             ..RotationEndpointConfig::default()
         }
     }
@@ -1606,8 +1691,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let roles = |rotation: &mut ModelRotationConfig| {
             rotation.policy.lease.max_concurrent = 4;
-            rotation.endpoints[0].advisor = AdvisorRole::Member; // qc00
-            rotation.endpoints[2].advisor = AdvisorRole::Primary; // n1sdp
+            rotation.endpoints[0].advisor = Some(AdvisorRole::Member); // qc00
+            rotation.endpoints[2].advisor = Some(AdvisorRole::Primary); // n1sdp
         };
         let first = runtime_with("http://127.0.0.1:9", dir.path(), roles);
         let take = |runtime: &ModelRotationRuntime, host: &str| {
@@ -1682,6 +1767,183 @@ mod tests {
         .unwrap();
         let after_expiry = runtime("http://127.0.0.1:9", dir.path());
         assert!(take(&after_expiry, "qc00").granted);
+    }
+
+    fn take(runtime: &ModelRotationRuntime, host: &str) -> LeaseDecision {
+        runtime
+            .acquire_lease(Some(&format!("model-rotator-{host}")), host, "canary")
+            .unwrap()
+    }
+
+    /// Round 2, item 3: a report means the run is over, so it ends the
+    /// host's lease even when the run died before releasing it.
+    #[test]
+    fn a_report_ends_the_hosts_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime("http://127.0.0.1:9", dir.path());
+        assert!(take(&runtime, "qc00").granted);
+        assert!(!take(&runtime, "qc02").granted, "one at a time");
+        // A crashed run never released it; the next run (or a Keep) reports.
+        runtime
+            .accept_status(
+                Some("model-rotator-qc00"),
+                reported("qc00", 6.0, 20.0, 10.0),
+            )
+            .unwrap();
+        assert!(take(&runtime, "qc02").granted);
+        let on_disk: BTreeMap<String, RotationLease> =
+            serde_json::from_slice(&fs::read(dir.path().join("leases.json")).unwrap()).unwrap();
+        assert_eq!(on_disk.keys().collect::<Vec<_>>(), vec!["qc02"]);
+        // Another host's report leaves it alone.
+        runtime
+            .accept_status(
+                Some("model-rotator-qc00"),
+                reported("qc00", 6.0, 20.0, 10.0),
+            )
+            .unwrap();
+        assert!(!take(&runtime, "n1sdp").granted);
+        // The TTL is short (renewed while held), never hours by default.
+        assert_eq!(
+            ModelRotationConfig::default().policy.lease.ttl_seconds,
+            20 * 60
+        );
+    }
+
+    /// Round 2, item 4: the lease file is the source of truth, read and
+    /// written under a file lock, so two Gail processes sharing it never
+    /// grant conflicting leases (each would otherwise keep its own map).
+    #[test]
+    fn processes_sharing_the_lease_file_never_grant_conflicting_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = runtime("http://127.0.0.1:9", dir.path());
+        let b = runtime("http://127.0.0.1:9", dir.path());
+        // b has read (and cached) the file before a's grant.
+        assert!(take(&b, "n1sdp").granted);
+        assert!(
+            b.release_lease(Some("model-rotator-n1sdp"), "n1sdp")
+                .unwrap()
+        );
+        assert!(take(&a, "qc00").granted);
+        let refused = take(&b, "qc02");
+        assert!(!refused.granted, "b sees a's lease");
+        assert_eq!(refused.holders, vec!["qc00".to_string()]);
+        // b can end a's lease for qc00's own token; a then sees it gone.
+        assert!(b.release_lease(Some("model-rotator-qc00"), "qc00").unwrap());
+        assert!(take(&a, "qc02").granted);
+        assert!(!take(&b, "qc00").granted);
+        // Each one's status shows the file, not its own last view.
+        let leases = |runtime: &ModelRotationRuntime| {
+            runtime.status_value()["leases"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(leases(&a), vec!["qc02"]);
+        assert_eq!(leases(&b), vec!["qc02"]);
+        // Grants from many threads at once: exactly one wins.
+        let dir = tempfile::tempdir().unwrap();
+        let runtimes: Vec<_> = (0..3)
+            .map(|_| runtime("http://127.0.0.1:9", dir.path()))
+            .collect();
+        let granted: usize = std::thread::scope(|scope| {
+            let handles: Vec<_> = runtimes
+                .iter()
+                .zip(["qc00", "qc02", "n1sdp"])
+                .map(|(runtime, host)| scope.spawn(move || take(runtime, host).granted))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| usize::from(handle.join().unwrap()))
+                .sum()
+        });
+        assert_eq!(granted, 1);
+    }
+
+    /// Round 2, item 4: a lease that cannot be recorded is not granted, and
+    /// an unreadable lease file grants nothing.
+    #[test]
+    fn an_unrecorded_lease_is_never_granted() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("not-a-dir"), b"x").unwrap();
+        let unwritable = runtime_with("http://127.0.0.1:9", dir.path(), |rotation| {
+            rotation.lease_path = dir
+                .path()
+                .join("not-a-dir/leases.json")
+                .display()
+                .to_string();
+        });
+        let decision = take(&unwritable, "qc00");
+        assert!(!decision.granted && !decision.refused);
+        assert!(decision.holders.is_empty());
+        assert!(
+            decision.reason.contains("not recorded"),
+            "{}",
+            decision.reason
+        );
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("leases.json"), b"{ truncated").unwrap();
+        let corrupt = runtime("http://127.0.0.1:9", dir.path());
+        let decision = take(&corrupt, "qc00");
+        assert!(!decision.granted);
+        assert!(
+            decision.reason.contains("unreadable"),
+            "{}",
+            decision.reason
+        );
+        assert!(
+            corrupt
+                .release_lease(Some("model-rotator-qc00"), "qc00")
+                .is_err(),
+            "nothing is overwritten"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("leases.json")).unwrap(),
+            b"{ truncated"
+        );
+    }
+
+    /// Round 2, item 5: an endpoint without an `advisor` role refuses every
+    /// lease, so canary and rotate cannot start until swarmhpc sets them.
+    #[test]
+    fn unset_advisor_roles_refuse_every_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_with("http://127.0.0.1:9", dir.path(), |rotation| {
+            rotation.endpoints[1].advisor = None;
+        });
+        for host in ["qc00", "qc02", "n1sdp"] {
+            let decision = take(&runtime, host);
+            assert!(!decision.granted && decision.refused, "{host}");
+            assert!(decision.reason.contains("qc02"), "{}", decision.reason);
+        }
+        assert!(!dir.path().join("leases.json").exists());
+    }
+
+    /// Round 2, item 4: the lease file and vendor cache default next to
+    /// `status_dir` (the persistent volume), never to a path the container
+    /// may not mount.
+    #[test]
+    fn state_files_default_next_to_the_status_dir() {
+        let mut rotation = ModelRotationConfig {
+            status_dir: "/app/data/model-rotation/status".to_string(),
+            ..ModelRotationConfig::default()
+        };
+        assert!(rotation.lease_path.is_empty());
+        assert!(rotation.vendor_discovery.cache_path.is_empty());
+        rotation.normalize().unwrap();
+        assert_eq!(rotation.lease_path, "/app/data/model-rotation/leases.json");
+        assert_eq!(
+            rotation.vendor_discovery.cache_path,
+            "/app/data/model-rotation/vendors.json"
+        );
+        // Explicit paths are kept.
+        let mut rotation = ModelRotationConfig {
+            lease_path: "/srv/x/leases.json".to_string(),
+            ..ModelRotationConfig::default()
+        };
+        rotation.normalize().unwrap();
+        assert_eq!(rotation.lease_path, "/srv/x/leases.json");
     }
 
     #[test]

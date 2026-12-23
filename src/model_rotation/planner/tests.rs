@@ -111,6 +111,7 @@ fn endpoint(host: &str, ram_budget: f64, current: &str) -> RotationEndpointConfi
         ram_budget_gib: Some(ram_budget),
         disk_free_gib: 200.0,
         current_model: Some(current.to_string()),
+        advisor: Some(AdvisorRole::NotAdvisor),
         ..RotationEndpointConfig::default()
     }
 }
@@ -694,6 +695,8 @@ fn a_llama_cpp_upgrade_tells_the_build_scheduler_what_and_where() {
     }
     endpoints.push(endpoint("n1sdp", 30.0, "qwen3.8:27b"));
     endpoints.push(endpoint("sm00", 30.0, "qwen3.5:9b"));
+    // n1sdp serves the big advisor.
+    endpoints[2].advisor = Some(AdvisorRole::Primary);
     let config = config_with(endpoints);
     let old = |arch: &str, available: f64, page_cache: f64, cpus: u32| {
         let mut host = facts(60, 63.0, available);
@@ -704,6 +707,7 @@ fn a_llama_cpp_upgrade_tells_the_build_scheduler_what_and_where() {
         host.cpu = CpuFacts {
             arch: arch.to_string(),
             logical_cpus: Some(cpus),
+            load_5m: Some(1.0),
             ..CpuFacts::default()
         };
         host.current.as_mut().unwrap().rss_file_gib = Some(page_cache);
@@ -764,6 +768,40 @@ fn a_llama_cpp_upgrade_tells_the_build_scheduler_what_and_where() {
         (4.0, 3, true)
     );
     assert_eq!(n1sdp.basis, Basis::Measured);
+    // Round 2: spare CPU counts too (4 threads, load 1.0: 3 spare).
+    assert_eq!(
+        (n1sdp.cores, n1sdp.spare_cores, n1sdp.advisor),
+        (Some(4), Some(3), true)
+    );
+    let builders_with = |load_5m: Option<f64>, role: AdvisorRole| {
+        let mut config = config.clone();
+        config.endpoints[2].advisor = Some(role);
+        let mut observations = observations.clone();
+        let n1sdp = observations.facts.get_mut("n1sdp").unwrap();
+        n1sdp.cpu.load_5m = load_5m;
+        n1sdp.cpu.load_1m = None;
+        super::plan(&config, Some(&qwen4_tiered_catalog()), &observations)
+            .builds
+            .into_iter()
+            .find(|build| build.target == "centriq2400")
+            .unwrap()
+            .native_builders
+    };
+    // A busy host gets fewer jobs, never all its cores.
+    let busy = builders_with(Some(2.6), AdvisorRole::Primary);
+    assert_eq!((busy[0].spare_cores, busy[0].jobs), (Some(1), 1));
+    // An advisor host without a free core (or unmeasured) is no builder.
+    assert!(builders_with(Some(3.5), AdvisorRole::Primary).is_empty());
+    assert!(builders_with(None, AdvisorRole::Member).is_empty());
+    // Another host with unknown load is listed but given no jobs.
+    let unknown = builders_with(None, AdvisorRole::NotAdvisor);
+    assert_eq!((unknown[0].spare_cores, unknown[0].jobs), (None, 0));
+    assert!(!unknown[0].fits_now);
+    assert!(
+        unknown[0].note.contains("spare CPU unknown"),
+        "{}",
+        unknown[0].note
+    );
     // One plan-level request per target, naming every host that waits.
     let centriq: Vec<&BuildRequest> = plan
         .builds
@@ -794,9 +832,12 @@ fn a_llama_cpp_upgrade_tells_the_build_scheduler_what_and_where() {
         (4, 14.0, 5.0)
     );
     assert!(cuda.cross_compile.as_deref().unwrap().contains("CUDA"));
-    assert_eq!(config.llama_cpp.build_cuda.jobs_within(4.0, Some(4)), 0);
-    assert_eq!(config.llama_cpp.build_cuda.jobs_within(11.0, Some(4)), 3);
-    assert_eq!(config.llama_cpp.build_cpu.jobs_within(40.0, Some(2)), 2);
+    assert_eq!(config.llama_cpp.build_cuda.jobs_within(4.0, 4), 0);
+    assert_eq!(config.llama_cpp.build_cuda.jobs_within(11.0, 4), 3);
+    assert_eq!(config.llama_cpp.build_cpu.jobs_within(40.0, 2), 2);
+    // Never more jobs than spare cores, and none without one.
+    assert_eq!(config.llama_cpp.build_cpu.jobs_within(40.0, 1), 1);
+    assert_eq!(config.llama_cpp.build_cpu.jobs_within(40.0, 0), 0);
     let sm00 = build_request(
         &config,
         &config.endpoints[3],
@@ -1206,4 +1247,62 @@ fn an_unknown_current_generation_is_kept_and_reported() {
     served.current.as_mut().unwrap().models = vec!["qwen3.5:9b".to_string()];
     let plan = plan(&config, Some(&qwen4_catalog()), &with_facts("qc03", served));
     assert_eq!(plan.host("qc03").unwrap().action, PlanAction::Rotate);
+}
+
+/// Round 2, item 5: an endpoint without an advisor role is named in the
+/// plan, since Gail grants no rotation lease until every endpoint has one.
+#[test]
+fn unset_advisor_roles_are_named_in_the_plan() {
+    let mut endpoints = vec![
+        endpoint("qc02", 30.0, "qwen3.5:9b"),
+        endpoint("qc03", 30.0, "qwen3.5:9b"),
+    ];
+    endpoints[1].advisor = None;
+    let config = config_with(endpoints);
+    let plan = plan(&config, Some(&qwen4_catalog()), &none());
+    let unset: Vec<&str> = plan
+        .hosts
+        .iter()
+        .filter(|host| {
+            host.action_items
+                .iter()
+                .any(|item| item.kind == "advisor_role_unset")
+        })
+        .map(|host| host.host.as_str())
+        .collect();
+    assert_eq!(unset, vec!["qc03"]);
+    assert!(
+        plan.notes
+            .iter()
+            .any(|note| note.contains("advisor roles unset for qc03")),
+        "{:?}",
+        plan.notes
+    );
+    assert!(!plan.vendors_stale);
+}
+
+/// Round 2, vendor item: a ranking older than `stale_after_days` is marked
+/// stale in the plan.
+#[test]
+fn a_stale_vendor_ranking_is_marked_in_the_plan() {
+    let config = config_with(vec![endpoint("qc02", 30.0, "qwen3.5:9b")]);
+    let mut observations = none();
+    observations.vendors = Some(crate::model_rotation::vendors::VendorReport {
+        fetched_at: "2026-12-01T00:00:00Z".to_string(),
+        fetched_at_unix: NOW - 8 * 86_400,
+        ..Default::default()
+    });
+    let plan = plan(&config, Some(&qwen4_catalog()), &observations);
+    assert!(plan.vendors_stale);
+    assert!(
+        plan.notes.iter().any(|note| note.contains("stale")),
+        "{:?}",
+        plan.notes
+    );
+    observations.vendors.as_mut().unwrap().fetched_at_unix = NOW - 86_400;
+    assert!(!plan_fresh(&config, &observations));
+}
+
+fn plan_fresh(config: &ModelRotationConfig, observations: &Observations) -> bool {
+    plan(config, Some(&qwen4_catalog()), observations).vendors_stale
 }

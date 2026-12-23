@@ -10063,6 +10063,7 @@ mod tests {
                     host: host.to_string(),
                     family: "qwen".to_string(),
                     tier: "cpu".to_string(),
+                    advisor: Some(crate::model_rotation::AdvisorRole::NotAdvisor),
                     ..Default::default()
                 });
         }

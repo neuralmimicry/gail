@@ -81,7 +81,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 now_unix.saturating_sub(report.fetched_at_unix)
                     < rotation.vendor_discovery.refresh_seconds
             }) {
-                Some(report) => Some(report),
+                Some(mut report) => {
+                    report.renominate(rotation, now_unix);
+                    Some(report)
+                }
                 None => {
                     let hub = model_rotation::catalog::HubClient::new(
                         &rotation.hf_api_base,

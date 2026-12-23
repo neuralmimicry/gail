@@ -214,6 +214,26 @@ impl Fixture {
             .await;
     }
 
+    /// The purposes of the lease POSTs so far (`canary`, `swap`,
+    /// `incumbent_eval`).
+    async fn lease_purposes(&self) -> Vec<String> {
+        self.gail
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|request| {
+                request.url.path() == "/v1/model-rotation/lease"
+                    && request.method.as_str() == "POST"
+            })
+            .filter_map(|request| {
+                serde_json::from_slice::<Value>(&request.body)
+                    .ok()
+                    .and_then(|body| body["purpose"].as_str().map(str::to_string))
+            })
+            .collect()
+    }
+
     async fn lease_requests(&self) -> Vec<String> {
         self.gail
             .received_requests()
@@ -300,6 +320,7 @@ impl Fixture {
             notes: Vec::new(),
             vendors: Vec::new(),
             vendors_fetched_at: None,
+            vendors_stale: false,
             builds: Vec::new(),
         };
         fs::write(
@@ -352,6 +373,7 @@ impl Fixture {
             collect_facts: Arc::new(move |_| facts.clone()),
             health_poll: Duration::from_millis(20),
             lease_held: Default::default(),
+            lease_renewal: Default::default(),
         }
     }
 
@@ -1169,26 +1191,216 @@ async fn answered_wrong_json_still_fails_the_canary() {
     assert_eq!(status.failed_candidates.len(), 1);
 }
 
-/// Finding 3: an in-place check that goes unanswered keeps the swap (speed
-/// or a busy endpoint never rolls back).
-#[tokio::test]
-async fn an_unanswered_in_place_check_keeps_the_swap() {
-    let fixture = Fixture::new().await;
-    fixture.write_plan(RotationMode::Rotate, false);
-    fixture.production_swaps_to("qwen4:35b-a3b").await;
+/// Answer the first `answered` eval tasks correctly on `server`; the rest
+/// time out (504).
+async fn answer_some(server: &MockServer, answered: usize) {
+    for task in TASKS.iter().take(answered) {
+        let marker: String = task
+            .prompt
+            .lines()
+            .next()
+            .unwrap()
+            .chars()
+            .take(24)
+            .collect();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains(marker))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"content": reference_answer(task.id)}}],
+                "timings": {"predicted_per_second": 18.5, "prompt_per_second": 40.0},
+            })))
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .respond_with(ResponseTemplate::new(504))
-        .mount(&fixture.production)
+        .mount(server)
         .await;
+}
+
+/// Round 2, item 1: an in-place check that goes (almost) unanswered is no
+/// verdict, but the unit is not serving either (the advisor pool calls the
+/// host directly): roll back, record no failure, and back off.
+#[tokio::test]
+async fn an_unanswered_in_place_check_rolls_back_without_a_failure() {
+    let fixture = Fixture::new().await;
+    fixture.write_plan(RotationMode::Rotate, false);
+    fixture.production_swaps_to("qwen4:35b-a3b").await;
+    answer_some(&fixture.production, 0).await;
     fixture.gate(true, true).await;
     // Too little memory for a side-by-side canary: the check runs in place.
+    let (outcome, status) = fixture.executor(RotationMode::Rotate, 4.0).run_once().await;
+    assert_eq!(outcome, Outcome::Pending, "{status:?}");
+    assert_eq!(status.state, "rolled_back_unanswered");
+    assert!(status.detail.contains("unanswered"), "{}", status.detail);
+    assert!(
+        status.detail.contains("rollback healthy"),
+        "{}",
+        status.detail
+    );
+    assert_eq!(
+        *fixture.service.restarts.lock().unwrap(),
+        2,
+        "swap + rollback"
+    );
+    assert_eq!(
+        *fixture.service.dropin.lock().unwrap(),
+        None,
+        "incumbent back"
+    );
+    assert!(status.failed_candidates.is_empty(), "no ban");
+    let waiting = status.inconclusive.clone().unwrap();
+    assert!(waiting.is_for(&fixture.desired()));
+    assert_eq!((waiting.stage.as_str(), waiting.count), ("in_place", 1));
+    assert!(waiting.retry_after_unix >= now_unix() + 6 * 3600 - 5);
+    // The next run waits: no lease, no restart, no download.
+    fixture.production.reset().await;
+    fixture.production_serves(&["qwen3.5:9b"]).await;
+    let swaps = |purposes: Vec<String>| purposes.iter().filter(|p| *p == "swap").count();
+    let before = swaps(fixture.lease_purposes().await);
+    assert_eq!(before, 1);
+    let (outcome, status) = fixture.executor(RotationMode::Rotate, 4.0).run_once().await;
+    assert_eq!(outcome, Outcome::Pending, "{status:?}");
+    assert_eq!(status.state, "inconclusive_backoff");
+    assert!(status.detail.contains("1 consecutive"), "{}", status.detail);
+    assert_eq!(swaps(fixture.lease_purposes().await), before);
+    assert_eq!(*fixture.service.restarts.lock().unwrap(), 2);
+    assert_eq!(status.inconclusive, Some(waiting), "carried");
+}
+
+/// Round 2, item 1: partly unanswered with every answer passing keeps the
+/// swap (speed or a busy endpoint never rolls back).
+#[tokio::test]
+async fn a_mostly_answered_in_place_check_keeps_the_swap() {
+    let fixture = Fixture::new().await;
+    fixture.write_plan(RotationMode::Rotate, false);
+    fixture.production_swaps_to("qwen4:35b-a3b").await;
+    let answered = TASKS.len().div_ceil(2);
+    answer_some(&fixture.production, answered).await;
+    fixture.gate(true, true).await;
     let (outcome, status) = fixture.executor(RotationMode::Rotate, 4.0).run_once().await;
     assert_eq!(outcome, Outcome::Done, "{status:?}");
     assert_eq!(status.state, "rotated");
     assert!(status.detail.contains("unanswered"), "{}", status.detail);
     assert_eq!(*fixture.service.restarts.lock().unwrap(), 1, "no rollback");
     assert!(status.failed_candidates.is_empty());
+    assert_eq!(status.inconclusive, None);
+}
+
+/// Round 2, item 1: fewer than `in_place_min_answered_fraction` answered
+/// rolls back.
+#[tokio::test]
+async fn a_mostly_unanswered_in_place_check_rolls_back() {
+    let fixture = Fixture::new().await;
+    fixture.write_plan(RotationMode::Rotate, false);
+    fixture.production_swaps_to("qwen4:35b-a3b").await;
+    answer_some(&fixture.production, TASKS.len() / 2 - 1).await;
+    fixture.gate(true, true).await;
+    let (outcome, status) = fixture.executor(RotationMode::Rotate, 4.0).run_once().await;
+    assert_eq!(outcome, Outcome::Pending, "{status:?}");
+    assert_eq!(status.state, "rolled_back_unanswered");
+    assert!(status.failed_candidates.is_empty());
+}
+
+/// Round 2, item 2: the backoff doubles per consecutive unanswered run, is
+/// capped, and a different candidate starts again.
+#[tokio::test]
+async fn the_inconclusive_backoff_doubles_is_capped_and_resets() {
+    let fixture = Fixture::new().await;
+    let desired = fixture.desired();
+    let mut status = HostStatus::default();
+    let backoff = |status: &HostStatus| {
+        let waiting = status.inconclusive.as_ref().unwrap();
+        (
+            waiting.count,
+            waiting.retry_after_unix - waiting.last_at_unix,
+        )
+    };
+    status.record_inconclusive(&desired, "canary", "x", 100, 350);
+    assert_eq!(backoff(&status), (1, 100));
+    status.record_inconclusive(&desired, "canary", "x", 100, 350);
+    assert_eq!(backoff(&status), (2, 200));
+    status.record_inconclusive(&desired, "canary", "x", 100, 350);
+    assert_eq!(backoff(&status), (3, 350), "capped");
+    for _ in 0..80 {
+        status.record_inconclusive(&desired, "canary", "x", 100, 350);
+    }
+    assert_eq!(backoff(&status), (83, 350), "no overflow");
+    let mut other = desired.clone();
+    other.revision = Some("rev2".to_string());
+    status.record_inconclusive(&other, "canary", "x", 100, 350);
+    assert_eq!(backoff(&status), (1, 100), "a new candidate starts again");
+    status.clear_inconclusive(&desired);
+    assert!(
+        status.inconclusive.is_some(),
+        "only its own candidate clears it"
+    );
+    status.clear_inconclusive(&other);
+    assert!(status.inconclusive.is_none());
+    // The defaults: 6 h doubling to a week.
+    let exec = RotationExecutorConfig::default();
+    assert_eq!(
+        (
+            exec.inconclusive_retry_base_seconds,
+            exec.inconclusive_retry_max_seconds
+        ),
+        (6 * 3600, 7 * 24 * 3600)
+    );
+}
+
+/// Round 2, item 2: an inconclusive canary backs off instead of reloading
+/// the candidate (and holding the lease) on every timer run.
+#[tokio::test]
+async fn an_inconclusive_canary_backs_off() {
+    let fixture = Fixture::new().await;
+    fixture.write_plan(RotationMode::Canary, false);
+    fixture.production_serves(&["qwen3.5:9b"]).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&fixture.canary)
+        .await;
+    let (outcome, status) = fixture
+        .executor(RotationMode::Canary, 100.0)
+        .run_once()
+        .await;
+    assert_eq!(outcome, Outcome::Pending, "{status:?}");
+    assert_eq!(status.state, "canary_inconclusive");
+    assert!(status.detail.contains("retried after"), "{}", status.detail);
+    let first = status.inconclusive.clone().unwrap();
+    assert_eq!((first.stage.as_str(), first.count), ("canary", 1));
+    let launches = fixture.launches.lock().unwrap().len();
+    let canaries = |purposes: Vec<String>| purposes.iter().filter(|p| *p == "canary").count();
+    let leases = canaries(fixture.lease_purposes().await);
+    assert_eq!(leases, 1);
+    // Within the backoff: nothing is loaded and no lease is asked for.
+    let (outcome, status) = fixture
+        .executor(RotationMode::Canary, 100.0)
+        .run_once()
+        .await;
+    assert_eq!(outcome, Outcome::Pending);
+    assert_eq!(status.state, "inconclusive_backoff");
+    assert_eq!(fixture.launches.lock().unwrap().len(), launches);
+    assert_eq!(canaries(fixture.lease_purposes().await), leases);
+    // Once it has passed, the canary runs again and the backoff doubles.
+    let mut previous = fixture.status();
+    previous.inconclusive.as_mut().unwrap().retry_after_unix = now_unix() - 1;
+    fixture.previous(previous);
+    let (_, status) = fixture
+        .executor(RotationMode::Canary, 100.0)
+        .run_once()
+        .await;
+    assert_eq!(status.state, "canary_inconclusive");
+    assert_eq!(fixture.launches.lock().unwrap().len(), launches + 1);
+    let second = status.inconclusive.unwrap();
+    assert_eq!(second.count, 2);
+    assert_eq!(
+        second.retry_after_unix - second.last_at_unix,
+        2 * RotationExecutorConfig::default().inconclusive_retry_base_seconds
+    );
 }
 
 /// Finding 7: production's mapped weights are not spare memory for a
@@ -1414,4 +1626,78 @@ async fn stranded_candidates_are_cleaned_up() {
         .run_once()
         .await;
     assert!(again.exists());
+}
+
+/// Round 2, item 5: a lease Gail refuses outright (advisor roles unset)
+/// stops the run as refused; one it could not record is retried later.
+#[tokio::test]
+async fn refused_and_unrecorded_leases() {
+    for (refused, reason, outcome, state) in [
+        (
+            true,
+            "advisor roles are unset for qc02",
+            Outcome::Refused,
+            "refused_lease",
+        ),
+        (
+            false,
+            "lease not recorded: disk full",
+            Outcome::Pending,
+            "lease_unavailable",
+        ),
+    ] {
+        let fixture = Fixture::new().await;
+        fixture.write_plan(RotationMode::Canary, false);
+        fixture.production_serves(&["qwen3.5:9b"]).await;
+        Mock::given(method("POST"))
+            .and(path("/v1/model-rotation/lease"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "host": "qc00",
+                "granted": false,
+                "refused": refused,
+                "holders": [],
+                "reason": reason,
+            })))
+            .with_priority(1)
+            .mount(&fixture.gail)
+            .await;
+        let (got, status) = fixture
+            .executor(RotationMode::Canary, 100.0)
+            .run_once()
+            .await;
+        assert_eq!(got, outcome, "{status:?}");
+        assert_eq!(status.state, state);
+        assert!(status.detail.contains(reason), "{}", status.detail);
+        assert!(fixture.launches.lock().unwrap().is_empty(), "no canary");
+    }
+}
+
+/// Round 2, item 3: the lease is renewed while held (short TTL) and the
+/// renewals stop when it is released.
+#[tokio::test]
+async fn a_held_lease_is_renewed_until_released() {
+    let fixture = Fixture::new().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/model-rotation/lease"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "host": "qc00",
+            "granted": true,
+            "holders": [],
+            "expires_at_unix": now_unix() + 3,
+            "reason": "granted",
+        })))
+        .with_priority(1)
+        .mount(&fixture.gail)
+        .await;
+    let executor = fixture.executor(RotationMode::Canary, 100.0);
+    assert!(executor.acquire_lease("canary").await.unwrap().granted);
+    let posts = |requests: Vec<String>| requests.iter().filter(|m| *m == "POST").count();
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    let renewed = posts(fixture.lease_requests().await);
+    assert!(renewed >= 2, "{renewed} POSTs");
+    executor.release_lease().await;
+    let released = fixture.lease_requests().await;
+    assert!(released.contains(&"DELETE".to_string()));
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert_eq!(posts(fixture.lease_requests().await), posts(released));
 }

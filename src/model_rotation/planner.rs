@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Generation, ModelRotationConfig, PLAN_SCHEMA, RotationEndpointConfig, RotationFamilyConfig,
-    RotationMode, StorageClass, bytes_to_gib,
+    AdvisorRole, Generation, ModelRotationConfig, PLAN_SCHEMA, RotationEndpointConfig,
+    RotationFamilyConfig, RotationMode, StorageClass, bytes_to_gib,
     catalog::{Catalog, CatalogModel, FamilyCatalog, GgufFile, GgufQuant},
     eval::EvalSummary,
     executor::{FailedCandidate, HostStatus},
@@ -179,6 +179,8 @@ pub struct Capacity {
     pub pcie_gbps: Option<f64>,
     pub cpu_model: Option<String>,
     pub cpu_threads: Option<u32>,
+    /// 5-minute load average (1-minute when that is all there is).
+    pub cpu_load: Option<f64>,
     /// CPU architecture (`aarch64`, `x86_64`).
     pub arch: String,
     /// The incumbent's file-backed resident set (its mmap'd weights in page
@@ -322,10 +324,16 @@ pub struct NativeBuilder {
     /// MemAvailable minus the running server's page cache and the headroom.
     pub spare_ram_gib: f64,
     pub cores: Option<u32>,
-    /// Parallel jobs that fit in `spare_ram_gib` (0: does not fit now).
+    /// Cores minus the 5-minute load average (unknown without fresh facts).
+    pub spare_cores: Option<u32>,
+    /// In the trading advisor pool (or its role is unset).
+    pub advisor: bool,
+    /// Parallel jobs that fit in both the spare RAM and the spare cores (0:
+    /// does not fit now). Never all cores by default.
     pub jobs: u32,
     pub fits_now: bool,
     pub basis: Basis,
+    pub note: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -379,6 +387,11 @@ pub struct RotationPlan {
     pub vendors: Vec<VendorFamily>,
     #[serde(default)]
     pub vendors_fetched_at: Option<String>,
+    /// The ranking is older than `vendor_discovery.stale_after_days` (the
+    /// daily refresh keeps failing): its nominations are still re-checked
+    /// against the configuration, but the counts are old.
+    #[serde(default)]
+    pub vendors_stale: bool,
     /// llama.cpp artefacts hosts are waiting for, one per target, for the
     /// build scheduler.
     #[serde(default)]
@@ -670,6 +683,9 @@ pub fn capacity_for(
         pcie_gbps: facts.and_then(HostFacts::pcie_gbps).or(endpoint.pcie_gbps),
         cpu_model: facts.and_then(|facts| facts.cpu.model.clone()),
         cpu_threads: facts.and_then(|facts| facts.cpu.logical_cpus),
+        cpu_load: facts
+            .and_then(|facts| facts.cpu.load_5m.or(facts.cpu.load_1m))
+            .filter(|load| load.is_finite() && *load >= 0.0),
         arch: facts
             .map(|facts| facts.cpu.arch.clone())
             .filter(|arch| !arch.is_empty())
@@ -1463,6 +1479,23 @@ pub fn plan(
         .map(|endpoint| plan_endpoint(config, catalog, observations, endpoint))
         .collect::<Vec<_>>();
     let builds = survey_builders(config, &mut hosts);
+    // Fail closed: without every advisor role, no lease is granted.
+    let missing_roles = config.advisor_roles_missing();
+    for host in &mut hosts {
+        if missing_roles
+            .iter()
+            .any(|missing| missing.eq_ignore_ascii_case(&host.host))
+        {
+            host.action_items.push(ActionItem {
+                kind: "advisor_role_unset".to_string(),
+                detail: format!(
+                    "set model_rotation.endpoints[].advisor for {} (none, member or primary): until every endpoint has one, Gail grants no rotation lease, so no canary, swap or incumbent eval runs anywhere",
+                    host.host
+                ),
+                build: None,
+            });
+        }
+    }
     let mut hasher = Sha256::new();
     for host in &hosts {
         hasher.update(host.host.as_bytes());
@@ -1481,6 +1514,12 @@ pub fn plan(
     let mut notes = vec![
         "policy: within a family the newest generation that fits is the desired state; speed shapes routing and arguments only; only functional failures (load, chat/JSON, eval regression) roll back".to_string(),
     ];
+    if !missing_roles.is_empty() {
+        notes.push(format!(
+            "advisor roles unset for {}: no rotation lease is granted until every endpoint has one (fail closed)",
+            missing_roles.join(", ")
+        ));
+    }
     if config.mode == RotationMode::PlanOnly
         && hosts.iter().any(|host| host.action == PlanAction::Rotate)
     {
@@ -1510,8 +1549,23 @@ pub fn plan(
         .collect();
     if !flagged.is_empty() {
         notes.push(format!(
-            "widely used families flagged for the owner's licence review, never nominated: {}",
+            "widely used families flagged for the owner's review, never nominated: {}",
             flagged.join(", ")
+        ));
+    }
+    let vendors_stale = observations
+        .vendors
+        .as_ref()
+        .is_some_and(|report| report.is_stale(&config.vendor_discovery, observations.now_unix));
+    if vendors_stale {
+        notes.push(format!(
+            "the vendor ranking is stale (fetched {}, older than {} days): check vendor discovery's Hub/ollama access",
+            observations
+                .vendors
+                .as_ref()
+                .map(|report| report.fetched_at.as_str())
+                .unwrap_or("never"),
+            config.vendor_discovery.stale_after_days
         ));
     }
     RotationPlan {
@@ -1534,6 +1588,7 @@ pub fn plan(
             .vendors
             .as_ref()
             .map(|report| report.fetched_at.clone()),
+        vendors_stale,
         builds,
     }
 }
@@ -1600,23 +1655,51 @@ fn build_request(
 /// Fill each build request's native builders from every planned host, and
 /// merge the requests into one per target for the plan.
 fn survey_builders(config: &ModelRotationConfig, hosts: &mut [HostPlan]) -> Vec<BuildRequest> {
+    struct Candidate {
+        host: String,
+        arch: String,
+        spare_ram: f64,
+        cores: Option<u32>,
+        spare_cores: Option<u32>,
+        advisor: bool,
+        basis: Basis,
+    }
     let headroom = config.memory_headroom_gib;
-    let candidates: Vec<(String, String, f64, Option<u32>, Basis)> = hosts
+    let candidates: Vec<Candidate> = hosts
         .iter()
         .filter(|host| !config.llama_cpp.never_builds_on(&host.host))
         .filter_map(|host| {
             let capacity = host.capacity.as_ref()?;
             // The running server keeps its page cache: a build that evicts
             // the weights slows production, so it is not spare.
-            let spare =
+            let spare_ram =
                 (capacity.ram_available_gib - capacity.current_file_gib - headroom).max(0.0);
-            Some((
-                host.host.clone(),
-                capacity.arch.clone(),
-                round1(spare),
-                capacity.cpu_threads,
-                capacity.basis.ram,
-            ))
+            let measured = capacity.basis.facts_age_seconds.is_some();
+            let spare_cores = match (capacity.cpu_threads, capacity.cpu_load) {
+                (Some(cores), Some(load)) if measured => {
+                    Some((f64::from(cores) - load).floor().max(0.0) as u32)
+                }
+                _ => None,
+            };
+            // An unset role may be an advisor: treat it as one.
+            let advisor = config
+                .endpoints
+                .iter()
+                .find(|endpoint| endpoint.host.eq_ignore_ascii_case(&host.host))
+                .is_none_or(|endpoint| endpoint.advisor != Some(AdvisorRole::NotAdvisor));
+            // An advisor host builds only on CPU it measurably has spare.
+            if advisor && spare_cores.is_none_or(|spare| spare == 0) {
+                return None;
+            }
+            Some(Candidate {
+                host: host.host.clone(),
+                arch: capacity.arch.clone(),
+                spare_ram: round1(spare_ram),
+                cores: capacity.cpu_threads,
+                spare_cores,
+                advisor,
+                basis: capacity.basis.ram,
+            })
         })
         .collect();
     let mut builds: Vec<BuildRequest> = Vec::new();
@@ -1633,16 +1716,32 @@ fn survey_builders(config: &ModelRotationConfig, hosts: &mut [HostPlan]) -> Vec<
             };
             build.native_builders = candidates
                 .iter()
-                .filter(|(_, arch, ..)| *arch == build.arch)
-                .map(|(name, _, spare, cores, basis)| {
-                    let jobs = cost.jobs_within(*spare, *cores);
+                .filter(|candidate| candidate.arch == build.arch)
+                .map(|candidate| {
+                    let jobs = candidate
+                        .spare_cores
+                        .map(|spare| cost.jobs_within(candidate.spare_ram, spare))
+                        .unwrap_or(0);
+                    let note = match candidate.spare_cores {
+                        None => "spare CPU unknown (no fresh load average): not a builder until measured".to_string(),
+                        Some(_) if jobs == 0 => format!(
+                            "needs {:.1} GiB and a free core; {:.1} GiB and {} core(s) spare",
+                            cost.peak_ram_gib(1),
+                            candidate.spare_ram,
+                            candidate.spare_cores.unwrap_or(0)
+                        ),
+                        Some(_) => format!("fits {jobs} job(s) beside the running server"),
+                    };
                     NativeBuilder {
-                        host: name.clone(),
-                        spare_ram_gib: *spare,
-                        cores: *cores,
+                        host: candidate.host.clone(),
+                        spare_ram_gib: candidate.spare_ram,
+                        cores: candidate.cores,
+                        spare_cores: candidate.spare_cores,
+                        advisor: candidate.advisor,
                         jobs,
                         fits_now: jobs > 0,
-                        basis: *basis,
+                        basis: candidate.basis,
+                        note,
                     }
                 })
                 .collect();

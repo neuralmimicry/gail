@@ -34,7 +34,12 @@ pub mod runtime;
 pub mod tiering;
 pub mod vendors;
 
-use std::{cmp::Ordering, collections::BTreeMap, fmt};
+use std::{
+    cmp::Ordering,
+    collections::BTreeMap,
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -245,6 +250,10 @@ pub struct RotationFamilyConfig {
     pub require_sha256: bool,
     /// Added by vendor discovery as a challenger (not configured).
     pub discovered: bool,
+    /// Licences a release must carry (Hub `license:` tag) to be a
+    /// candidate; empty = no check. Discovered challengers get the
+    /// discovery's eligible licences, checked per release.
+    pub eligible_licences: Vec<String>,
 }
 
 impl RotationFamilyConfig {
@@ -300,6 +309,7 @@ impl Default for RotationFamilyConfig {
             generation_pattern: None,
             require_sha256: false,
             discovered: false,
+            eligible_licences: Vec::new(),
         }
     }
 }
@@ -430,7 +440,10 @@ pub struct RotationPolicyConfig {
 #[serde(default)]
 pub struct LeasePolicy {
     pub max_concurrent: u32,
-    /// A lease the executor never released (crash, reboot) expires.
+    /// A lease expires unless renewed: the executor renews it every third
+    /// of this while a canary, swap or eval runs, so one that crashed or
+    /// rebooted frees it within this long. A status report from the host
+    /// (the end of its run) frees it at once.
     pub ttl_seconds: u64,
 }
 
@@ -438,7 +451,7 @@ impl Default for LeasePolicy {
     fn default() -> Self {
         Self {
             max_concurrent: 1,
-            ttl_seconds: 4 * 3600,
+            ttl_seconds: 20 * 60,
         }
     }
 }
@@ -619,19 +632,19 @@ impl BuildCost {
         self.base_ram_gib + self.ram_per_job_gib * f64::from(jobs.max(1))
     }
 
-    /// The most jobs (up to `jobs`) that fit in `spare_gib`; 0 if not even
-    /// one does.
-    pub fn jobs_within(&self, spare_gib: f64, cores: Option<u32>) -> u32 {
-        if self.ram_per_job_gib <= 0.0 {
-            return self.jobs.min(cores.unwrap_or(self.jobs));
-        }
-        let fit = ((spare_gib - self.base_ram_gib) / self.ram_per_job_gib).floor();
-        if !fit.is_finite() || fit < 1.0 {
-            return 0;
-        }
-        (fit as u32)
-            .min(self.jobs)
-            .min(cores.unwrap_or(self.jobs).max(1))
+    /// The most jobs that fit in `spare_gib` and `spare_cores`, at most
+    /// `jobs`; 0 if not even one does. Never more jobs than spare cores.
+    pub fn jobs_within(&self, spare_gib: f64, spare_cores: u32) -> u32 {
+        let by_ram = if self.ram_per_job_gib <= 0.0 {
+            self.jobs
+        } else {
+            let fit = ((spare_gib - self.base_ram_gib) / self.ram_per_job_gib).floor();
+            if !fit.is_finite() || fit < 1.0 {
+                return 0;
+            }
+            fit.min(f64::from(u32::MAX)) as u32
+        };
+        by_ram.min(self.jobs).min(spare_cores)
     }
 }
 
@@ -717,8 +730,10 @@ pub struct RotationEndpointConfig {
     /// (they size the KV cache).
     pub ctx_size: Option<u32>,
     pub parallel: Option<u32>,
-    /// Role in the trading advisor pool, for the lease rules.
-    pub advisor: AdvisorRole,
+    /// Role in the trading advisor pool, for the lease rules. Unset fails
+    /// closed: no lease (so no canary, swap or incumbent eval) is granted
+    /// while any endpoint lacks one.
+    pub advisor: Option<AdvisorRole>,
     pub notes: Option<String>,
 }
 
@@ -726,8 +741,10 @@ pub struct RotationEndpointConfig {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AdvisorRole {
+    /// Not in the advisor pool (`none` in configuration).
     #[default]
-    None,
+    #[serde(rename = "none")]
+    NotAdvisor,
     Member,
     /// The big advisor (quorum must never lose it together with another).
     Primary,
@@ -797,6 +814,15 @@ pub struct RotationExecutorConfig {
     /// ... once they have not been wanted for this long (sooner when disk
     /// is below the margin).
     pub stranded_grace_seconds: u64,
+    /// An unanswered (inconclusive) canary or in-place check is retried
+    /// after this long, doubling with each consecutive one ...
+    pub inconclusive_retry_base_seconds: u64,
+    /// ... up to this.
+    pub inconclusive_retry_max_seconds: u64,
+    /// An in-place check that answered less than this share of its tasks
+    /// is rolled back (not recorded as a failure) and retried later: the
+    /// unit is not serving, and the advisor pool calls it directly.
+    pub in_place_min_answered_fraction: f64,
 }
 
 impl Default for RotationExecutorConfig {
@@ -834,6 +860,9 @@ impl Default for RotationExecutorConfig {
             eval_request_timeout_seconds: 900,
             cleanup_stranded: true,
             stranded_grace_seconds: 2 * 24 * 3600,
+            inconclusive_retry_base_seconds: 6 * 3600,
+            inconclusive_retry_max_seconds: 7 * 24 * 3600,
+            in_place_min_answered_fraction: 0.5,
         }
     }
 }
@@ -855,7 +884,10 @@ pub struct ModelRotationConfig {
     pub plan_path: String,
     pub status_dir: String,
     pub catalog_cache_path: String,
-    /// Active rotation leases (survive a Gail restart).
+    /// Active rotation leases: the source of truth, read and written under
+    /// a file lock on every grant and release. Empty (the default): next to
+    /// `status_dir` (`<status_dir>/../leases.json`), which must be
+    /// persistent anyway.
     pub lease_path: String,
     pub memory_headroom_gib: f64,
     pub kv_cache_gib: f64,
@@ -884,7 +916,7 @@ impl Default for ModelRotationConfig {
             plan_path: "/srv/gail-training/model-rotation/plan.json".to_string(),
             status_dir: "/srv/gail-training/model-rotation/status".to_string(),
             catalog_cache_path: "/srv/gail-training/model-rotation/catalog.json".to_string(),
-            lease_path: "/srv/gail-training/model-rotation/leases.json".to_string(),
+            lease_path: String::new(),
             memory_headroom_gib: 4.0,
             kv_cache_gib: 2.0,
             disk_margin_gib: 10.0,
@@ -903,6 +935,19 @@ impl ModelRotationConfig {
     pub fn normalize(&mut self) -> Result<()> {
         self.hf_api_base = self.hf_api_base.trim().trim_end_matches('/').to_string();
         self.vendor_discovery.normalize();
+        // Leases and the vendor ranking live with the statuses unless set:
+        // the live deployment mounts only that tree persistently.
+        let state_dir = Path::new(self.status_dir.trim())
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        if self.lease_path.trim().is_empty() {
+            self.lease_path = state_dir.join("leases.json").display().to_string();
+        }
+        if self.vendor_discovery.cache_path.trim().is_empty() {
+            self.vendor_discovery.cache_path = state_dir.join("vendors.json").display().to_string();
+        }
         for cost in [
             &mut self.llama_cpp.build_cpu,
             &mut self.llama_cpp.build_cuda,
@@ -944,7 +989,7 @@ impl ModelRotationConfig {
         policy.performance_weight = finite_or(policy.performance_weight, 0.25).clamp(0.0, 1.0);
         policy.max_ram_budget_gib = finite_or(policy.max_ram_budget_gib, 384.0).clamp(1.0, 16384.0);
         policy.lease.max_concurrent = policy.lease.max_concurrent.clamp(1, 64);
-        policy.lease.ttl_seconds = policy.lease.ttl_seconds.clamp(300, 24 * 3600);
+        policy.lease.ttl_seconds = policy.lease.ttl_seconds.clamp(120, 4 * 3600);
         policy.target_tokens_per_second =
             finite_or(policy.target_tokens_per_second, 10.0).clamp(0.1, 1e4);
         policy.cross_family.min_score_margin =
@@ -1049,6 +1094,14 @@ impl ModelRotationConfig {
         executor.eval_request_timeout_seconds =
             executor.eval_request_timeout_seconds.clamp(30, 3600);
         executor.stranded_grace_seconds = executor.stranded_grace_seconds.clamp(0, 90 * 24 * 3600);
+        executor.inconclusive_retry_base_seconds = executor
+            .inconclusive_retry_base_seconds
+            .clamp(600, 7 * 24 * 3600);
+        executor.inconclusive_retry_max_seconds = executor
+            .inconclusive_retry_max_seconds
+            .clamp(executor.inconclusive_retry_base_seconds, 30 * 24 * 3600);
+        executor.in_place_min_answered_fraction =
+            finite_or(executor.in_place_min_answered_fraction, 0.5).clamp(0.0, 1.0);
         if executor.canary_port == executor.service_port {
             return Err(GailError::invalid_config(
                 "model_rotation.executor.canary_port must differ from service_port",
@@ -1062,13 +1115,27 @@ impl ModelRotationConfig {
     pub fn with_challengers(&self, report: Option<&vendors::VendorReport>) -> Self {
         let mut config = self.clone();
         if let Some(report) = report.filter(|_| self.vendor_discovery.enabled) {
-            for family in report.challenger_families() {
+            // Re-checked under this configuration, whatever the report's
+            // origin (a cache written under another configuration).
+            let mut report = report.clone();
+            report.renominate(self, now_unix());
+            for family in report.challenger_families(&self.vendor_discovery) {
                 if config.family(&family.name).is_none() {
                     config.families.push(family);
                 }
             }
         }
         config
+    }
+
+    /// Endpoints without an explicit `advisor` role. While any exists, no
+    /// rotation lease is granted (the advisor rule cannot be checked).
+    pub fn advisor_roles_missing(&self) -> Vec<String> {
+        self.endpoints
+            .iter()
+            .filter(|endpoint| endpoint.advisor.is_none())
+            .map(|endpoint| endpoint.host.clone())
+            .collect()
     }
 
     pub fn family(&self, name: &str) -> Option<&RotationFamilyConfig> {
@@ -1106,11 +1173,15 @@ pub(crate) fn bytes_to_gib(bytes: u64) -> f64 {
     bytes as f64 / GIB
 }
 
-pub(crate) fn now_rfc3339() -> String {
-    let now = std::time::SystemTime::now()
+pub(crate) fn now_unix() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    format_unix_rfc3339(now.as_secs())
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub(crate) fn now_rfc3339() -> String {
+    format_unix_rfc3339(now_unix())
 }
 
 /// Format seconds since the epoch as `YYYY-MM-DDTHH:MM:SSZ` (UTC).

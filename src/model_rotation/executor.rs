@@ -140,6 +140,34 @@ pub struct FailedCandidate {
 /// Failed candidates kept per host.
 pub const MAX_FAILED_CANDIDATES: usize = 16;
 
+/// The desired candidate's checks went unanswered (timeouts, transport):
+/// no verdict, so it is retried, but only after an interval that doubles
+/// with every consecutive inconclusive run. Without it a host whose eval
+/// always times out would reload a 30-50 GiB canary beside production
+/// (under the estate-wide lease) on every timer run.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct InconclusiveCandidate {
+    pub repo: String,
+    pub revision: Option<String>,
+    pub quant: String,
+    /// `canary` or `in_place`.
+    pub stage: String,
+    /// Consecutive inconclusive runs for this candidate.
+    pub count: u32,
+    pub last_at_unix: u64,
+    pub retry_after_unix: u64,
+    pub detail: String,
+}
+
+impl InconclusiveCandidate {
+    fn is_for(&self, desired: &DesiredModel) -> bool {
+        self.repo.eq_ignore_ascii_case(&desired.repo)
+            && self.quant.eq_ignore_ascii_case(&desired.quant)
+            && self.revision == desired.revision
+    }
+}
+
 /// Written to `<status_dir>/<host>.json` after every run (and POSTed to
 /// Gail when `report_to_gail` is on).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -170,6 +198,8 @@ pub struct HostStatus {
     pub usable: Option<bool>,
     /// Stranded model directories (or partial downloads) removed this run.
     pub cleaned_up: Vec<String>,
+    /// The desired candidate's last inconclusive check and its backoff.
+    pub inconclusive: Option<InconclusiveCandidate>,
     pub updated_at: String,
     pub executor_version: String,
 }
@@ -237,6 +267,15 @@ impl HostStatus {
         for path in &mut self.cleaned_up {
             truncate(path, 512);
         }
+        if let Some(inconclusive) = self.inconclusive.as_mut() {
+            truncate(&mut inconclusive.repo, 200);
+            truncate(&mut inconclusive.quant, 32);
+            truncate(&mut inconclusive.stage, 32);
+            truncate(&mut inconclusive.detail, 500);
+            if let Some(revision) = inconclusive.revision.as_mut() {
+                truncate(revision, 64);
+            }
+        }
         if let Some(facts) = self.facts.as_mut() {
             facts.sanitize();
         }
@@ -279,6 +318,52 @@ impl HostStatus {
             if let Some(revision) = failure.revision.as_mut() {
                 truncate(revision, 64);
             }
+        }
+    }
+
+    /// Remember that `desired` went unanswered here, and when to try again:
+    /// `base` doubled per consecutive inconclusive run, at most `max`.
+    pub fn record_inconclusive(
+        &mut self,
+        desired: &DesiredModel,
+        stage: &str,
+        detail: &str,
+        base: u64,
+        max: u64,
+    ) {
+        let now = now_unix();
+        let count = self
+            .inconclusive
+            .as_ref()
+            .filter(|previous| previous.is_for(desired))
+            .map(|previous| previous.count)
+            .unwrap_or(0)
+            .saturating_add(1);
+        let backoff = base
+            .saturating_mul(1u64 << (count - 1).min(20))
+            .min(max.max(base));
+        let mut detail = detail.to_string();
+        truncate(&mut detail, 500);
+        self.inconclusive = Some(InconclusiveCandidate {
+            repo: desired.repo.clone(),
+            revision: desired.revision.clone(),
+            quant: desired.quant.clone(),
+            stage: stage.to_string(),
+            count,
+            last_at_unix: now,
+            retry_after_unix: now.saturating_add(backoff),
+            detail,
+        });
+    }
+
+    /// A conclusive verdict (passed, failed, rotated) ends the backoff.
+    pub fn clear_inconclusive(&mut self, desired: &DesiredModel) {
+        if self
+            .inconclusive
+            .as_ref()
+            .is_some_and(|previous| previous.is_for(desired))
+        {
+            self.inconclusive = None;
         }
     }
 
@@ -544,6 +629,9 @@ impl NotHealthy {
 pub struct LeaseDecision {
     pub host: String,
     pub granted: bool,
+    /// Configuration forbids leases (advisor roles unset): retrying does
+    /// not help until it changes.
+    pub refused: bool,
     pub holders: Vec<String>,
     pub expires_at_unix: u64,
     pub reason: String,
@@ -750,6 +838,20 @@ pub struct Executor {
     pub health_poll: Duration,
     /// Holding Gail's rotation lease (released at the end of the run).
     pub lease_held: std::sync::atomic::AtomicBool,
+    /// Renews the lease while it is held (a short TTL frees it soon after a
+    /// crash; renewals keep it through a long canary or eval).
+    pub lease_renewal: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for Executor {
+    /// No renewals outlive the run (the lease then expires on its own).
+    fn drop(&mut self) {
+        if let Ok(mut renewal) = self.lease_renewal.lock()
+            && let Some(task) = renewal.take()
+        {
+            task.abort();
+        }
+    }
 }
 
 impl Executor {
@@ -778,6 +880,7 @@ impl Executor {
             collect_facts: Arc::new(facts::collect),
             health_poll: Duration::from_secs(2),
             lease_held: Default::default(),
+            lease_renewal: Default::default(),
             config: rotation,
         })
     }
@@ -1220,13 +1323,69 @@ impl Executor {
             .map_err(|error| format!("lease body: {error}"))?;
         if decision.granted {
             self.lease_held.store(true, Ordering::SeqCst);
+            self.renew_lease_while_held(&base, purpose, decision.expires_at_unix);
         }
         Ok(decision)
+    }
+
+    /// Renew the lease every third of its remaining life until it is
+    /// released. If this process dies the renewals stop and the lease
+    /// expires on its own within `policy.lease.ttl_seconds`.
+    fn renew_lease_while_held(&self, base: &str, purpose: &str, expires_at_unix: u64) {
+        let Ok(mut renewal) = self.lease_renewal.lock() else {
+            return;
+        };
+        if renewal.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        let every = |expires_at_unix: u64| {
+            Duration::from_secs((expires_at_unix.saturating_sub(now_unix()) / 3).clamp(1, 3600))
+        };
+        let mut wait = every(expires_at_unix);
+        let request = self
+            .authed(
+                self.client
+                    .post(format!("{base}/v1/model-rotation/lease"))
+                    .timeout(Duration::from_secs(15)),
+            )
+            .json(&json!({"host": self.exec().host_id, "purpose": purpose}));
+        *renewal = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(wait).await;
+                let Some(request) = request.try_clone() else {
+                    return;
+                };
+                match request.send().await {
+                    Ok(response) if response.status().is_success() => {
+                        match response.json::<LeaseDecision>().await {
+                            Ok(decision) if decision.granted => {
+                                wait = every(decision.expires_at_unix);
+                            }
+                            Ok(decision) => {
+                                tracing::warn!(reason = %decision.reason, "model rotation: lease renewal refused")
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "model rotation: lease renewal unreadable")
+                            }
+                        }
+                    }
+                    Ok(response) => {
+                        tracing::warn!(status = %response.status(), "model rotation: lease renewal refused");
+                    }
+                    Err(error) => tracing::warn!(%error, "model rotation: lease renewal failed"),
+                }
+            }
+        }));
     }
 
     /// Give the lease back (it also expires on its own).
     pub async fn release_lease(&self) {
         use std::sync::atomic::Ordering;
+        if let Ok(mut renewal) = self.lease_renewal.lock()
+            && let Some(task) = renewal.take()
+        {
+            task.abort();
+        }
         if !self.lease_held.swap(false, Ordering::SeqCst) {
             return;
         }
@@ -1852,6 +2011,17 @@ impl Executor {
     ) -> Option<(Outcome, HostStatus)> {
         match self.acquire_lease(purpose).await {
             Ok(decision) if decision.granted => None,
+            Ok(decision) if decision.refused => {
+                status.state = "refused_lease".to_string();
+                status.detail = decision.reason;
+                Some((Outcome::Refused, status.clone()))
+            }
+            Ok(decision) if decision.holders.is_empty() => {
+                // Not held by anyone: Gail could not record the grant.
+                status.state = "lease_unavailable".to_string();
+                status.detail = decision.reason;
+                Some((Outcome::Pending, status.clone()))
+            }
             Ok(decision) => {
                 status.state = "busy_lease".to_string();
                 status.detail = format!(
@@ -1894,6 +2064,7 @@ impl Executor {
             if let Some(previous) = previous.as_ref() {
                 status.failed_candidates = previous.failed_candidates.clone();
                 status.incumbent_eval = previous.incumbent_eval.clone();
+                status.inconclusive = previous.inconclusive.clone();
                 if whole {
                     // Nothing measured this run: the last measurement (with
                     // its own age) is still the best the planner has.
@@ -1987,6 +2158,23 @@ impl Executor {
             status.state = "planned".to_string();
             status.detail = entry.reason.clone();
             return (Outcome::Done, status);
+        }
+        // Unanswered last time: wait out the backoff before loading the
+        // candidate again (no canary, no lease, no restart).
+        if let Some(waiting) = status
+            .inconclusive
+            .as_ref()
+            .filter(|previous| previous.is_for(&desired) && now_unix() < previous.retry_after_unix)
+        {
+            status.state = "inconclusive_backoff".to_string();
+            status.detail = format!(
+                "{} consecutive unanswered {} check(s) of {}; next try in {} s",
+                waiting.count,
+                waiting.stage.replace('_', "-"),
+                desired.alias,
+                waiting.retry_after_unix.saturating_sub(now_unix())
+            );
+            return (Outcome::Pending, status);
         }
         let bin = self.exec().llama_server_bin.clone();
         let pull_note = desired
@@ -2124,10 +2312,26 @@ impl Executor {
             let detail = report.detail.clone();
             status.canary = Some(report);
             if inconclusive && !functional {
+                let exec = self.exec();
+                status.record_inconclusive(
+                    &desired,
+                    "canary",
+                    &detail,
+                    exec.inconclusive_retry_base_seconds,
+                    exec.inconclusive_retry_max_seconds,
+                );
                 status.state = "canary_inconclusive".to_string();
-                status.detail = detail;
+                status.detail = format!(
+                    "{detail}; retried after {} s",
+                    status
+                        .inconclusive
+                        .as_ref()
+                        .map(|record| record.retry_after_unix.saturating_sub(now_unix()))
+                        .unwrap_or_default()
+                );
                 return (Outcome::Pending, status);
             }
+            status.clear_inconclusive(&desired);
             if !passed {
                 status.state = "canary_failed".to_string();
                 status.detail = detail.clone();
@@ -2264,8 +2468,18 @@ impl Executor {
             if let Some(failure) = report.failure.clone() {
                 return Err((format!("post-swap check: {}", report.detail), Some(failure)));
             }
-            // Unanswered (timeouts, transport): no verdict, so the swap
-            // stands; speed or a busy endpoint never rolls back.
+            // Partly unanswered: the answers passed, so the swap stands
+            // (speed or a busy endpoint never rolls back). Almost nothing
+            // answered: the unit is not serving (the advisor pool calls it
+            // directly), so roll back, record no failure and retry later.
+            if report.inconclusive
+                && answered_fraction(&report) < self.exec().in_place_min_answered_fraction
+            {
+                return Err((
+                    format!("post-swap check went unanswered: {}", report.detail),
+                    Some(UNANSWERED.to_string()),
+                ));
+            }
             Ok::<_, (String, Option<String>)>((served, report))
         };
         match swap.await {
@@ -2299,11 +2513,12 @@ impl Executor {
                         ""
                     },
                     if report.inconclusive {
-                        "; the in-place check went unanswered (timeouts), kept and re-checked later"
+                        "; some in-place tasks went unanswered (timeouts) and every answer passed, so the swap stands"
                     } else {
                         ""
                     }
                 );
+                status.clear_inconclusive(&desired);
                 (Outcome::Done, status)
             }
             Err((error, failure)) => {
@@ -2329,13 +2544,50 @@ impl Executor {
                         "NOT healthy - needs attention"
                     }
                 );
+                if failure.as_deref() == Some(UNANSWERED) {
+                    // No verdict: no failure record, a backoff instead.
+                    let exec = self.exec();
+                    let detail = status.detail.clone();
+                    status.record_inconclusive(
+                        &desired,
+                        "in_place",
+                        &detail,
+                        exec.inconclusive_retry_base_seconds,
+                        exec.inconclusive_retry_max_seconds,
+                    );
+                    status.state = "rolled_back_unanswered".to_string();
+                    return (
+                        if healthy_again {
+                            Outcome::Pending
+                        } else {
+                            Outcome::Unhealthy
+                        },
+                        status,
+                    );
+                }
                 if failure.is_some() {
                     let detail = status.detail.clone();
                     status.record_failure(&desired, "rolled_back", &detail);
+                    status.clear_inconclusive(&desired);
                 }
                 (Outcome::Unhealthy, status)
             }
         }
+    }
+}
+
+/// Marks an in-place check that went (almost) unanswered.
+const UNANSWERED: &str = "unanswered";
+
+/// Share of the check's tasks that were answered (the smoke check is one).
+fn answered_fraction(report: &CanaryReport) -> f64 {
+    match report.eval.as_ref() {
+        Some(eval) if eval.total > 0 => {
+            f64::from(eval.total.saturating_sub(eval.errors)) / f64::from(eval.total)
+        }
+        Some(_) => 0.0,
+        None if report.inconclusive => 0.0,
+        None => 1.0,
     }
 }
 

@@ -244,6 +244,27 @@ pub fn rejection_reason(family: &RotationFamilyConfig, entry: &Value) -> Option<
     {
         return Some("quantised derivative".to_string());
     }
+    // Each release under its own licence (a family's licence can change
+    // between versions); untagged fails closed.
+    if !family.eligible_licences.is_empty() {
+        let licence = tags
+            .iter()
+            .find_map(|tag| tag.strip_prefix("license:"))
+            .map(str::to_ascii_lowercase);
+        match licence {
+            Some(licence)
+                if family
+                    .eligible_licences
+                    .iter()
+                    .any(|eligible| eligible.eq_ignore_ascii_case(&licence)) => {}
+            Some(licence) => {
+                return Some(format!(
+                    "licence `{licence}` is not eligible for a challenger (the owner reviews it)"
+                ));
+            }
+            None => return Some("no licence tag (a challenger needs an eligible one)".to_string()),
+        }
+    }
     let tail = id.rsplit('/').next().unwrap_or(id);
     for pattern in &family.exclude_name_patterns {
         if let Ok(regex) = Regex::new(&format!("(?i){pattern}"))
@@ -381,6 +402,32 @@ pub struct HubClient {
     pause: Duration,
 }
 
+/// Largest Hub, ollama.com or model-card response read (listings of 500
+/// models are about 1 MiB): a bigger one is an error, never buffered.
+pub(crate) const MAX_RESPONSE_BYTES: usize = 8 << 20;
+
+/// The body of `response`, refused once it passes `cap` bytes (checked
+/// against `Content-Length` first, then while streaming).
+pub(crate) async fn read_capped(
+    mut response: reqwest::Response,
+    cap: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > cap as u64)
+    {
+        return Err(format!("response larger than {cap} bytes"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        if bytes.len() + chunk.len() > cap {
+            return Err(format!("response larger than {cap} bytes"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 impl HubClient {
     pub fn new(base: &str, timeout: Duration) -> Result<Self> {
         let client = Client::builder()
@@ -419,9 +466,10 @@ impl HubClient {
                 format!("GET {path_and_query} returned {status}"),
             ));
         }
-        response
-            .json()
+        let bytes = read_capped(response, MAX_RESPONSE_BYTES)
             .await
+            .map_err(|error| GailError::upstream("huggingface", Some(status), error))?;
+        serde_json::from_slice(&bytes)
             .map_err(|error| GailError::upstream("huggingface", Some(status), error.to_string()))
     }
 
@@ -438,7 +486,8 @@ impl HubClient {
         if !response.status().is_success() {
             return None;
         }
-        response.text().await.ok()
+        let bytes = read_capped(response, MAX_RESPONSE_BYTES).await.ok()?;
+        String::from_utf8(bytes).ok()
     }
 
     /// The first `limit` bytes of `file` at `revision`. Never reads more than
@@ -1309,5 +1358,93 @@ pub(crate) mod tests {
         // A configured family that fails still fails the fetch.
         config.families[1].discovered = false;
         assert!(fetch_catalog_with(&hub, &config, None).await.is_err());
+    }
+
+    /// Round 2: each release is checked under its own licence, not the
+    /// family's most downloaded one.
+    #[test]
+    fn challenger_releases_are_checked_under_their_own_licence() {
+        let family = RotationFamilyConfig {
+            name: "gpt-oss".to_string(),
+            authors: vec!["openai".to_string()],
+            discovered: true,
+            eligible_licences: vec!["apache-2.0".to_string(), "mit".to_string()],
+            ..RotationFamilyConfig::default()
+        };
+        let release = |id: &str, tags: &[&str]| json!({"id": id, "pipeline_tag": "text-generation", "tags": tags});
+        let licence_reason = |entry: &Value| {
+            rejection_reason(&family, entry).filter(|reason| reason.contains("licence"))
+        };
+        assert_eq!(
+            licence_reason(&release("openai/gpt-oss-20b", &["license:apache-2.0"])),
+            None
+        );
+        assert_eq!(
+            licence_reason(&release("openai/gpt-oss-2-20b", &["license:MIT"])),
+            None,
+            "case-insensitive"
+        );
+        let changed = licence_reason(&release("openai/gpt-oss-3-20b", &["license:other"]));
+        assert!(
+            changed.as_deref().unwrap().contains("`other`"),
+            "{changed:?}"
+        );
+        assert!(
+            licence_reason(&release("openai/gpt-oss-4-20b", &[]))
+                .unwrap()
+                .contains("no licence tag")
+        );
+        // A configured family (no list) keeps the owner's choice.
+        let configured = RotationFamilyConfig {
+            eligible_licences: Vec::new(),
+            ..family.clone()
+        };
+        assert!(
+            rejection_reason(
+                &configured,
+                &release("openai/gpt-oss-3-20b", &["license:other"])
+            )
+            .is_none_or(|reason| !reason.contains("licence"))
+        );
+    }
+
+    /// Round 2: every Hub and ollama.com body is size-limited, whether the
+    /// server announces its length or streams it.
+    #[tokio::test]
+    async fn oversized_responses_are_refused() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/models/huge"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(" ".repeat(MAX_RESPONSE_BYTES + 1)),
+            )
+            .mount(&server)
+            .await;
+        let hub = HubClient::new(&server.uri(), Duration::from_secs(5))
+            .unwrap()
+            .without_pause();
+        let error = hub.get_json("/api/models/huge").await.unwrap_err();
+        assert!(error.to_string().contains("larger than"), "{error}");
+        // Chunked, no Content-Length: the cap applies while streaming.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let mut reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            for _ in 0..5 {
+                reply.extend_from_slice(b"3e8\r\n");
+                reply.extend_from_slice(&[b'x'; 1000]);
+                reply.extend_from_slice(b"\r\n");
+            }
+            reply.extend_from_slice(b"0\r\n\r\n");
+            let _ = socket.write_all(&reply).await;
+        });
+        let response = reqwest::get(format!("http://{address}/")).await.unwrap();
+        assert_eq!(response.content_length(), None);
+        let error = read_capped(response, 3000).await.unwrap_err();
+        assert!(error.contains("larger than 3000"), "{error}");
     }
 }

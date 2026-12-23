@@ -34,7 +34,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    ModelRotationConfig, RotationFamilyConfig, catalog::HubClient, format_unix_rfc3339, now_rfc3339,
+    ModelRotationConfig, RotationFamilyConfig,
+    catalog::{HubClient, MAX_RESPONSE_BYTES, read_capped},
+    format_unix_rfc3339, now_rfc3339,
 };
 use crate::errors::{GailError, Result};
 
@@ -61,10 +63,18 @@ pub struct VendorDiscoveryConfig {
     /// Well-known GGUF publishers trusted besides `ggml-org` and the
     /// family's own organisation.
     pub trusted_gguf_publishers: Vec<String>,
+    /// Each family's own Hub organisations: the only originals listed, and
+    /// (with `ggml-org` and `trusted_gguf_publishers`) the only GGUF
+    /// publishers trusted. Never inferred from download tallies, so a
+    /// popular repacker never becomes trusted; a family missing here is
+    /// listed but not nominated.
+    pub family_orgs: BTreeMap<String, Vec<String>>,
     /// Family keys never nominated.
     pub exclude_families: Vec<String>,
     /// Ranked families shown in the plan.
     pub show_top: usize,
+    /// A cached ranking older than this is marked stale in the plan.
+    pub stale_after_days: u64,
 }
 
 impl Default for VendorDiscoveryConfig {
@@ -72,7 +82,8 @@ impl Default for VendorDiscoveryConfig {
         Self {
             enabled: true,
             refresh_seconds: 24 * 3600,
-            cache_path: "/srv/gail-training/model-rotation/vendors.json".to_string(),
+            // Empty: next to `status_dir` (see ModelRotationConfig::normalize).
+            cache_path: String::new(),
             ollama_base: "https://ollama.com".to_string(),
             hf_listing_limit: 500,
             max_challengers: 3,
@@ -82,8 +93,35 @@ impl Default for VendorDiscoveryConfig {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
+            family_orgs: [
+                ("qwen", &["Qwen"][..]),
+                ("gemma", &["google"]),
+                ("gpt-oss", &["openai"]),
+                ("mistral", &["mistralai"]),
+                ("llama", &["meta-llama"]),
+                ("deepseek", &["deepseek-ai"]),
+                ("phi", &["microsoft"]),
+                ("granite", &["ibm-granite"]),
+                ("olmo", &["allenai"]),
+                ("smollm", &["HuggingFaceTB"]),
+                ("glm", &["zai-org", "THUDM"]),
+                ("kimi", &["moonshotai"]),
+                ("minimax", &["MiniMaxAI"]),
+                ("falcon", &["tiiuae"]),
+                ("nemotron", &["nvidia"]),
+                ("exaone", &["LGAI-EXAONE"]),
+            ]
+            .into_iter()
+            .map(|(family, orgs)| {
+                (
+                    family.to_string(),
+                    orgs.iter().map(|org| org.to_string()).collect(),
+                )
+            })
+            .collect(),
             exclude_families: Vec::new(),
             show_top: 15,
+            stale_after_days: 7,
         }
     }
 }
@@ -96,9 +134,22 @@ impl VendorDiscoveryConfig {
         self.max_challengers = self.max_challengers.min(8);
         self.recent_release_days = self.recent_release_days.clamp(30, 3650);
         self.show_top = self.show_top.clamp(1, 50);
+        self.stale_after_days = self.stale_after_days.clamp(2, 365);
         for licence in &mut self.eligible_licences {
             *licence = licence.trim().to_ascii_lowercase();
         }
+        self.family_orgs = std::mem::take(&mut self.family_orgs)
+            .into_iter()
+            .map(|(family, orgs)| (family.trim().to_ascii_lowercase(), orgs))
+            .collect();
+    }
+
+    /// The family's own organisations (the allow-list), if known.
+    pub fn orgs_of(&self, family: &str) -> &[String] {
+        self.family_orgs
+            .get(&family.to_ascii_lowercase())
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 }
 
@@ -122,10 +173,18 @@ pub struct VendorFamily {
     /// Share of the Hub total plus share of the ollama.com total (the
     /// ranking score; the two counts are not on the same scale).
     pub share: f64,
-    /// Original publishers on the Hub, by downloads.
+    /// The family's own organisations, from `family_orgs` (the allow-list):
+    /// the originals the catalog lists.
     pub authors: Vec<String>,
-    /// Trusted GGUF publishers seen for the family, in order of preference.
+    /// Original publishers seen in the listings, by downloads: information
+    /// only, never trusted.
+    pub observed_authors: Vec<String>,
+    /// Allow-listed GGUF publishers (ggml-org, the family's organisations,
+    /// `trusted_gguf_publishers`) that publish this family, in that order.
     pub gguf_publishers: Vec<String>,
+    /// Every GGUF publisher seen for the family (lower case, by downloads):
+    /// the evidence the allow-list is matched against.
+    pub gguf_seen: Vec<String>,
     /// Licence of the family's most downloaded original repo.
     pub licence: Option<String>,
     pub other_licences: Vec<String>,
@@ -151,6 +210,101 @@ pub struct VendorReport {
 }
 
 impl VendorReport {
+    /// Older than `stale_after_days`.
+    pub fn is_stale(&self, config: &VendorDiscoveryConfig, now_unix: u64) -> bool {
+        now_unix.saturating_sub(self.fetched_at_unix)
+            > config.stale_after_days.saturating_mul(86_400)
+    }
+
+    /// Re-derive trust and nomination from the stored counts under the
+    /// current configuration (licences, allow-lists, exclusions, limits,
+    /// configured families). A cached report never carries a nomination
+    /// the configuration no longer allows.
+    pub fn renominate(&mut self, config: &ModelRotationConfig, now_unix: u64) {
+        renominate_families(&mut self.families, config, now_unix);
+    }
+}
+
+/// See [`VendorReport::renominate`]; `families` is in rank order.
+fn renominate_families(families: &mut [VendorFamily], config: &ModelRotationConfig, now_unix: u64) {
+    {
+        let discovery = &config.vendor_discovery;
+        let cutoff = format_unix_rfc3339(
+            now_unix.saturating_sub(discovery.recent_release_days.saturating_mul(86_400)),
+        );
+        let configured: BTreeSet<String> = config
+            .families
+            .iter()
+            .filter(|family| !family.discovered)
+            .map(|family| family.name.to_ascii_lowercase())
+            .collect();
+        let excluded: BTreeSet<String> = discovery
+            .exclude_families
+            .iter()
+            .map(|name| name.trim().to_ascii_lowercase())
+            .collect();
+        let mut nominated = 0;
+        for family in families.iter_mut() {
+            let key = family.family.to_ascii_lowercase();
+            family.authors = discovery.orgs_of(&key).to_vec();
+            let seen: BTreeSet<String> = family
+                .gguf_seen
+                .iter()
+                .map(|name| name.to_ascii_lowercase())
+                .collect();
+            let mut publishers: Vec<String> = Vec::new();
+            for candidate in std::iter::once("ggml-org".to_string())
+                .chain(family.authors.iter().cloned())
+                .chain(discovery.trusted_gguf_publishers.iter().cloned())
+            {
+                if seen.contains(&candidate.to_ascii_lowercase())
+                    && !publishers
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(&candidate))
+                {
+                    publishers.push(candidate);
+                }
+            }
+            family.gguf_publishers = publishers;
+            family.configured = configured.contains(&key);
+            family.eligible = family.licence.as_deref().is_some_and(|licence| {
+                discovery
+                    .eligible_licences
+                    .iter()
+                    .any(|eligible| eligible.eq_ignore_ascii_case(licence))
+            });
+            family.flag = if !family.eligible {
+                Some(match family.licence.as_deref() {
+                    Some(licence) => format!(
+                        "licence `{licence}` is not Apache-2.0 or MIT: the owner reviews it before commercial use"
+                    ),
+                    None => "licence unknown (no original repo in the Hub listings): the owner reviews it before commercial use".to_string(),
+                })
+            } else if family.authors.is_empty() {
+                Some(format!(
+                    "organisation unknown: add vendor_discovery.family_orgs.{key} to compare it"
+                ))
+            } else {
+                None
+            };
+            let recent = family.newest_release.as_deref().is_some_and(|newest| {
+                newest.get(..19).unwrap_or(newest) >= cutoff.get(..19).unwrap_or(&cutoff)
+            });
+            family.nominated = nominated < discovery.max_challengers
+                && !family.configured
+                && family.eligible
+                && !family.authors.is_empty()
+                && !family.gguf_publishers.is_empty()
+                && recent
+                && !excluded.contains(&key);
+            if family.nominated {
+                nominated += 1;
+            }
+        }
+    }
+}
+
+impl VendorReport {
     pub fn family(&self, name: &str) -> Option<&VendorFamily> {
         self.families
             .iter()
@@ -160,10 +314,19 @@ impl VendorReport {
     /// Challenger family configurations for the nominated families: their
     /// original organisations, trusted GGUF publishers only, sha256 on every
     /// file, no routing aliases.
-    pub fn challenger_families(&self) -> Vec<RotationFamilyConfig> {
+    pub fn challenger_families(
+        &self,
+        discovery: &VendorDiscoveryConfig,
+    ) -> Vec<RotationFamilyConfig> {
         self.families
             .iter()
             .filter(|family| family.nominated)
+            .filter(|family| {
+                !discovery
+                    .exclude_families
+                    .iter()
+                    .any(|excluded| excluded.trim().eq_ignore_ascii_case(&family.family))
+            })
             .map(|family| RotationFamilyConfig {
                 name: family.family.clone(),
                 authors: family.authors.clone(),
@@ -179,6 +342,8 @@ impl VendorReport {
                 )),
                 require_sha256: true,
                 discovered: true,
+                // Each release is checked under its own licence.
+                eligible_licences: discovery.eligible_licences.clone(),
                 ..RotationFamilyConfig::default()
             })
             .collect()
@@ -474,41 +639,13 @@ pub fn aggregate(
             part as f64 / total as f64
         }
     };
-    let cutoff = format_unix_rfc3339(
-        now_unix.saturating_sub(discovery.recent_release_days.saturating_mul(86_400)),
-    );
-    let configured: BTreeSet<String> = config
-        .families
-        .iter()
-        .filter(|family| !family.discovered)
-        .map(|family| family.name.to_ascii_lowercase())
-        .collect();
-    let excluded: BTreeSet<String> = discovery
-        .exclude_families
-        .iter()
-        .map(|name| name.to_ascii_lowercase())
-        .collect();
     let mut families: Vec<VendorFamily> = tallies
         .into_iter()
         .map(|(key, mut tally)| {
-            let mut authors: Vec<(String, u64)> = tally.authors.into_iter().collect();
-            authors.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
-            let authors: Vec<String> = authors.into_iter().take(3).map(|(name, _)| name).collect();
-            // ggml-org first, then the family's own organisations, then
-            // the well-known publishers; nobody else.
-            let mut gguf_publishers = Vec::new();
-            for candidate in std::iter::once("ggml-org".to_string())
-                .chain(authors.iter().cloned())
-                .chain(discovery.trusted_gguf_publishers.iter().cloned())
-            {
-                if tally.gguf_authors.contains(&candidate.to_ascii_lowercase())
-                    && !gguf_publishers
-                        .iter()
-                        .any(|seen: &String| seen.eq_ignore_ascii_case(&candidate))
-                {
-                    gguf_publishers.push(candidate);
-                }
-            }
+            let mut observed: Vec<(String, u64)> = tally.authors.into_iter().collect();
+            observed.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+            let observed_authors: Vec<String> =
+                observed.into_iter().take(3).map(|(name, _)| name).collect();
             let licence = tally
                 .top_original
                 .as_ref()
@@ -526,22 +663,6 @@ pub fn aggregate(
                 .filter(|other| Some(*other) != licence.as_ref())
                 .cloned()
                 .collect();
-            let eligible = licence.as_deref().is_some_and(|licence| {
-                discovery
-                    .eligible_licences
-                    .iter()
-                    .any(|eligible| eligible == licence)
-            });
-            let flag = if eligible {
-                None
-            } else {
-                Some(match licence.as_deref() {
-                    Some(licence) => format!(
-                        "licence `{licence}` is not Apache-2.0 or MIT: the owner reviews it before commercial use"
-                    ),
-                    None => "licence unknown (no original repo in the Hub listings): the owner reviews it before commercial use".to_string(),
-                })
-            };
             tally
                 .ollama_models
                 .sort_by_key(|model| std::cmp::Reverse(model.1));
@@ -551,7 +672,7 @@ pub fn aggregate(
                     * 10_000.0)
                     .round()
                     / 10_000.0,
-                configured: configured.contains(&key),
+                configured: false,
                 hf_downloads_30d: tally.hf_downloads,
                 hf_repos: tally.hf_repos,
                 ollama_pulls: tally.ollama_pulls,
@@ -561,12 +682,15 @@ pub fn aggregate(
                     .take(5)
                     .map(|(name, _)| name.clone())
                     .collect(),
-                authors,
-                gguf_publishers,
+                // Filled by renominate_families from the allow-lists.
+                authors: Vec::new(),
+                observed_authors,
+                gguf_publishers: Vec::new(),
+                gguf_seen: tally.gguf_authors.into_iter().collect(),
                 licence,
                 other_licences,
-                eligible,
-                flag,
+                eligible: false,
+                flag: None,
                 newest_release: tally.newest_release,
                 family: key,
                 rank: 0,
@@ -580,24 +704,10 @@ pub fn aggregate(
             .total_cmp(&left.share)
             .then(left.family.cmp(&right.family))
     });
-    let mut nominated = 0;
     for (index, family) in families.iter_mut().enumerate() {
         family.rank = index as u32 + 1;
-        let recent = family.newest_release.as_deref().is_some_and(|newest| {
-            newest.get(..19).unwrap_or(newest) >= cutoff.get(..19).unwrap_or(&cutoff)
-        });
-        if nominated < discovery.max_challengers
-            && !family.configured
-            && family.eligible
-            && !family.gguf_publishers.is_empty()
-            && !family.authors.is_empty()
-            && recent
-            && !excluded.contains(&family.family)
-        {
-            family.nominated = true;
-            nominated += 1;
-        }
     }
+    renominate_families(&mut families, config, now_unix);
     families
 }
 
@@ -636,10 +746,12 @@ pub async fn fetch(config: &ModelRotationConfig, hub: &HubClient) -> Result<Vend
             format!("GET /library returned {status}"),
         ));
     }
-    let html = response
-        .text()
-        .await
-        .map_err(|error| GailError::upstream("ollama.com", Some(status), error.to_string()))?;
+    let html = String::from_utf8_lossy(
+        &read_capped(response, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|error| GailError::upstream("ollama.com", Some(status), error))?,
+    )
+    .into_owned();
     let ollama = parse_ollama_library(&html);
     if ollama.is_empty() {
         return Err(GailError::upstream(
@@ -954,7 +1066,7 @@ pub(crate) mod tests {
             ),
             ..VendorReport::default()
         };
-        let challengers = report.challenger_families();
+        let challengers = report.challenger_families(&config.vendor_discovery);
         assert_eq!(challengers.len(), 1, "max_challengers");
         let family = &challengers[0];
         assert!(family.require_sha256 && family.discovered);
@@ -969,7 +1081,7 @@ pub(crate) mod tests {
                 }],
                 ..VendorReport::default()
             }
-            .challenger_families()
+            .challenger_families(&VendorDiscoveryConfig::default())
             .remove(0)
         };
         // Sizes are never versions: an unversioned name is the first
@@ -1000,5 +1112,182 @@ pub(crate) mod tests {
             challenger("gemma").generation_of("google/gemma-3-27b-it"),
             Some(super::super::Generation::new(3, 0))
         );
+    }
+
+    #[test]
+    fn untagged_repackers_and_unknown_organisations_are_never_trusted() {
+        let config = ModelRotationConfig::default();
+        let created = "2026-11-01T00:00:00.000Z";
+        let mut listing = hub_listing();
+        let extra = [
+            // Popular, with no base_model tag: its own id is the origin, so
+            // download tallies alone would have made it a trusted publisher.
+            entry(
+                created,
+                "randomuser/gpt-oss-20b-GGUF",
+                30_000_000,
+                "apache-2.0",
+                None,
+                true,
+            ),
+            // A family nobody has allow-listed, even from its own uploader.
+            entry(created, "acme/Zorro-2-7B", 9_000_000, "mit", None, false),
+            entry(
+                created,
+                "acme/Zorro-2-7B-GGUF",
+                8_000_000,
+                "mit",
+                None,
+                true,
+            ),
+            entry(
+                created,
+                "bartowski/Zorro-2-7B-GGUF",
+                7_000_000,
+                "mit",
+                Some("acme/Zorro-2-7B"),
+                true,
+            ),
+        ];
+        listing.as_array_mut().unwrap().extend(extra);
+        let families = aggregate(
+            &config,
+            &parse_hub_listing(&listing),
+            &ollama(),
+            1_798_000_000,
+        );
+        let find = |name: &str| {
+            families
+                .iter()
+                .find(|family| family.family == name)
+                .unwrap()
+        };
+        let gpt_oss = find("gpt-oss");
+        assert_eq!(gpt_oss.authors, vec!["openai".to_string()]);
+        assert!(
+            gpt_oss.observed_authors.contains(&"randomuser".to_string()),
+            "seen, for information"
+        );
+        assert_eq!(gpt_oss.gguf_publishers, vec!["ggml-org".to_string()]);
+        let zorro = find("zorro");
+        assert!(zorro.eligible && !zorro.nominated);
+        assert!(zorro.authors.is_empty() && zorro.gguf_publishers == vec!["bartowski".to_string()]);
+        assert!(
+            zorro.flag.as_deref().unwrap().contains("family_orgs.zorro"),
+            "{:?}",
+            zorro.flag
+        );
+        // Allow-listing the organisation is the owner's decision; then the
+        // family's own GGUF counts too.
+        let mut allowed = config.clone();
+        allowed
+            .vendor_discovery
+            .family_orgs
+            .insert("zorro".to_string(), vec!["acme".to_string()]);
+        let families = aggregate(
+            &allowed,
+            &parse_hub_listing(&listing),
+            &ollama(),
+            1_798_000_000,
+        );
+        let zorro = families
+            .iter()
+            .find(|family| family.family == "zorro")
+            .unwrap();
+        assert_eq!(
+            zorro.gguf_publishers,
+            vec!["acme".to_string(), "bartowski".to_string()]
+        );
+        assert!(zorro.flag.is_none());
+    }
+
+    #[test]
+    fn cached_nominations_are_rechecked_against_the_current_configuration() {
+        let now = 1_798_000_000;
+        let report = VendorReport {
+            fetched_at_unix: now,
+            families: aggregate(
+                &ModelRotationConfig::default(),
+                &parse_hub_listing(&hub_listing()),
+                &ollama(),
+                now,
+            ),
+            ..VendorReport::default()
+        };
+        let nominated = |report: &VendorReport| -> Vec<String> {
+            let mut names: Vec<String> = report
+                .families
+                .iter()
+                .filter(|family| family.nominated)
+                .map(|family| family.family.clone())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(nominated(&report), vec!["gpt-oss", "mistral"]);
+        // A cache written before the owner excluded a family.
+        let mut config = ModelRotationConfig::default();
+        config.vendor_discovery.exclude_families = vec!["GPT-OSS".to_string()];
+        let mut cached = report.clone();
+        cached.renominate(&config, now);
+        assert_eq!(nominated(&cached), vec!["mistral"]);
+        assert!(
+            config
+                .with_challengers(Some(&report))
+                .family("gpt-oss")
+                .is_none(),
+            "with_challengers re-checks whatever report it is given"
+        );
+        // Fewer challengers allowed.
+        let mut config = ModelRotationConfig::default();
+        config.vendor_discovery.max_challengers = 0;
+        let mut cached = report.clone();
+        cached.renominate(&config, now);
+        assert!(nominated(&cached).is_empty());
+        // A narrower licence list.
+        let mut config = ModelRotationConfig::default();
+        config.vendor_discovery.eligible_licences = vec!["mit".to_string()];
+        let mut cached = report.clone();
+        cached.renominate(&config, now);
+        assert!(nominated(&cached).is_empty());
+        assert!(cached.family("mistral").unwrap().flag.is_some());
+        // A cache from before the publisher evidence was stored trusts
+        // nobody until the next refresh.
+        let mut old = serde_json::to_value(&report).unwrap();
+        for family in old["families"].as_array_mut().unwrap() {
+            family.as_object_mut().unwrap().remove("gguf_seen");
+        }
+        let mut old: VendorReport = serde_json::from_value(old).unwrap();
+        old.renominate(&ModelRotationConfig::default(), now);
+        assert!(nominated(&old).is_empty());
+        // Staleness.
+        let discovery = VendorDiscoveryConfig::default();
+        assert!(!report.is_stale(&discovery, now + 6 * 86_400));
+        assert!(report.is_stale(&discovery, now + 8 * 86_400));
+    }
+
+    #[test]
+    fn challengers_check_each_release_under_its_own_licence() {
+        let config = ModelRotationConfig::default();
+        let report = VendorReport {
+            families: aggregate(
+                &config,
+                &parse_hub_listing(&hub_listing()),
+                &ollama(),
+                1_798_000_000,
+            ),
+            ..VendorReport::default()
+        };
+        let challengers = report.challenger_families(&config.vendor_discovery);
+        assert!(!challengers.is_empty());
+        for family in challengers {
+            assert_eq!(
+                family.eligible_licences, config.vendor_discovery.eligible_licences,
+                "{}",
+                family.name
+            );
+        }
+        // Configured families keep the owner's choice (no check).
+        assert!(config.family("qwen").unwrap().eligible_licences.is_empty());
     }
 }

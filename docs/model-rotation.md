@@ -269,14 +269,40 @@ A family is nominated as a challenger only if all of these hold:
 
 - its licence (that of its most downloaded original repo) is in
   `eligible_licences` (Apache-2.0 and MIT, since the product is commercial);
-- GGUF builds exist from `ggml-org`, the family's own organisation or a
-  `trusted_gguf_publishers` entry (unsloth, bartowski, lmstudio-community);
+- its organisation is known: `family_orgs` maps each family to its own Hub
+  organisations (`qwen: [Qwen]`, `gpt-oss: [openai]`, `glm: [zai-org,
+  THUDM]` and so on). Download tallies never decide who the family's
+  publisher is, so a popular repacker (even one whose repos carry no
+  `base_model` tag) never becomes one. A family missing from `family_orgs` is
+  listed with a flag naming the key to add;
+- GGUF builds exist from `ggml-org`, one of the family's organisations, or a
+  `trusted_gguf_publishers` entry (unsloth, bartowski, lmstudio-community).
+  Nobody else is trusted (`gguf_seen` lists every publisher observed, as
+  evidence only);
 - it released an original repo within `recent_release_days` (365);
 - it is not configured already and not in `exclude_families`.
 
 At most `max_challengers` (3) are nominated, in rank order. Families under any
 other licence, or an unknown one, are listed in the plan with a `flag` and a
 plan note for the owner's review. They are never nominated.
+
+The family's licence only decides nomination. Every release of a challenger
+is then checked under its own `license:` tag (`eligible_licences` on the
+challenger family): a release under another licence, or none, is skipped with
+the reason, even if the family's earlier releases were Apache-2.0.
+
+Nominations are never taken from a cache as they were written. Loading
+`cache_path` (at start or in the dry run), every fetch, and every
+`with_challengers` call re-derive trust and nomination from the stored counts
+under the current configuration (`exclude_families`, `eligible_licences`,
+`family_orgs`, `trusted_gguf_publishers`, `max_challengers`). A cache from
+before `gguf_seen` existed trusts nobody until the next refresh. A ranking
+older than `stale_after_days` (7), because refreshes keep failing, sets
+`vendors_stale` in the plan and adds a note.
+
+Every Hub and ollama.com response body is read with a cap of 8 MiB (checked
+against `Content-Length`, then while streaming). A larger body fails that
+fetch, which keeps the last good list.
 
 A nominated family joins the catalog like a configured one, with four
 differences:
@@ -399,6 +425,14 @@ file-backed resident set (its mmap'd weights; evicting them slows
 production), minus `memory_headroom_gib`. It is measured from the executor's
 facts, or configured when no facts are fresh (`basis`).
 
+A builder's spare CPU is its logical CPUs minus its 5-minute load average
+(the 1-minute one if that is all there is), rounded down, from fresh facts
+only (`spare_cores`). `jobs` is the smallest of the cost's `jobs`, the jobs
+that fit in spare RAM, and `spare_cores`, so a build never defaults to all
+cores. A host whose spare CPU is unknown gets 0 jobs (`note` says why). A
+host that serves an advisor (`advisor: member` or `primary`, or no role set)
+is not listed at all unless it has at least one measured spare core.
+
 **The scheduling rule** (owner, 23 December 2026). ARM64 builds can run on
 n1sdp, but n1sdp has only 32 GB and 4 cores and serves Qwen4.
 
@@ -447,7 +481,7 @@ either side can hold rotation back.
 |---|---|
 | `plan_only` (default) | Measures and reports the host (facts), and reports `planned`. No downloads, no processes, no restarts, no requests to the production unit. |
 | `canary` | 0. Removes stranded downloads (see [Stranded downloads](#stranded-downloads)).<br>1. Refreshes the incumbent's eval baseline if it is missing or stale (7 requests to the production unit), only under the lease and while the endpoint is idle.<br>2. Refuses a llama.cpp build that does not know the GGUF architecture, before downloading.<br>3. Checks disk space, including `disk_margin_gib`.<br>4. Downloads from a LAN mirror (`mirror_dirs/<repo>/<file>`) or the Hub. Downloads resume, are pinned to the revision and are sha256-verified.<br>5. Checks the downloaded file's architecture against the build again.<br>6. Takes the rotation lease, then starts a canary `llama-server` on `canary_port` with the plan's placement arguments, only when `MemAvailable` minus production's file-backed resident set (its mmap'd weights) covers the estimate plus headroom. mmap is on where storage pages well; `--no-mmap` is used elsewhere. If production holds the VRAM the canary needs, it runs on the CPU as a functional check only: `-ngl 0`, `--device none` (builds that know it) and no visible CUDA/HIP devices, so it never creates a GPU context.<br>7. Puts the canary through the eval set. A functional failure fails it; speed does not. Requests that time out or fail in transport are unanswered, not wrong: a verdict that depends on them is `canary_inconclusive` (retried, never a failure record).<br>8. Records RSS (anonymous and file), VRAM, speeds, the eval and the routing usability. The production unit is never touched. |
-| `rotate` | Everything in `canary`, then:<br>1. Takes the shared service-hook lock (`/run/lock/swarmhpc-service-hook.lock`, non-blocking).<br>2. Requires Gail's gate to be open and the rotation lease.<br>2a. Re-measures memory and VRAM right before the restart; if the model no longer fits (with what the incumbent gives back), the swap is deferred (`swap_deferred_memory`).<br>3. Writes the drop-in `/etc/systemd/system/<unit>.service.d/60-gail-model-rotation.conf`, which replaces `ExecStart` with the model, alias, `serve_args` and the plan's arguments.<br>4. Runs `daemon-reload` and `try-restart`.<br>5. Waits for `/health` and requires `/v1/models` to list the new alias. A unit that fails or stops while loading is rolled back at once, not after the start timeout.<br>6. Repeats the JSON check, or runs the full eval when there was no GPU-placed side-by-side canary.<br>7. On a functional failure, restores the previous drop-in, restarts and re-checks health (`rolled_back`). A slow but working model stays, with `usable: false`; so does one whose in-place check went unanswered (noted, re-checked later). |
+| `rotate` | Everything in `canary`, then:<br>1. Takes the shared service-hook lock (`/run/lock/swarmhpc-service-hook.lock`, non-blocking).<br>2. Requires Gail's gate to be open and the rotation lease.<br>2a. Re-measures memory and VRAM right before the restart; if the model no longer fits (with what the incumbent gives back), the swap is deferred (`swap_deferred_memory`).<br>3. Writes the drop-in `/etc/systemd/system/<unit>.service.d/60-gail-model-rotation.conf`, which replaces `ExecStart` with the model, alias, `serve_args` and the plan's arguments.<br>4. Runs `daemon-reload` and `try-restart`.<br>5. Waits for `/health` and requires `/v1/models` to list the new alias. A unit that fails or stops while loading is rolled back at once, not after the start timeout.<br>6. Repeats the JSON check, or runs the full eval when there was no GPU-placed side-by-side canary.<br>7. On a functional failure, restores the previous drop-in, restarts and re-checks health (`rolled_back`). A slow but working model stays, with `usable: false`. An in-place check where fewer than `in_place_min_answered_fraction` (0.5) of the tasks were answered is no verdict, but the unit is not serving either (the advisor pool calls the host directly), so it is rolled back without a failure record (`rolled_back_unanswered`, exit 14) and backs off like an inconclusive canary. If at least that share was answered and every answer passed, the swap stands (noted). |
 
 If the host does not have enough free memory for a side-by-side canary:
 
@@ -478,20 +512,53 @@ the status files before it serves or makes its first plan after a restart.
 | A request timed out (`eval_request_timeout_seconds`, 900), failed to connect, was cut off, or got 408/429/502/503/504 | Unanswered: no verdict, retried; the incumbent and the candidate are treated alike |
 | Slow generation or prompts | Routing only (`usable`, `weight_hint`) |
 
+An inconclusive canary or an unanswered in-place check is recorded in the
+status as `inconclusive` (the candidate, the stage, a consecutive `count`,
+`retry_after_unix`). Until `retry_after_unix` the executor reports
+`inconclusive_backoff` (exit 14) without loading the candidate, taking the
+lease or restarting anything. The interval is
+`executor.inconclusive_retry_base_seconds` (6 h), doubled for each further
+consecutive inconclusive run, up to `inconclusive_retry_max_seconds` (7
+days). A verdict (passed, failed, rotated) or a different candidate starts
+again. A host whose eval always times out therefore stops reloading a 34 to
+48 GiB canary next to production on every timer run.
+
 ### Leases
 
 Each canary, swap and incumbent eval runs under Gail's rotation lease
 (`POST /v1/model-rotation/lease {host, purpose}`, released with `DELETE
-?host=H`, expiring after `policy.lease.ttl_seconds`, 4 h). Gail grants it
-only when:
+?host=H`). Gail grants it only when:
 
+- every endpoint has an `advisor` role (`none`, `member` or `primary`). While
+  any is unset the advisor rule cannot be checked, so every lease is refused
+  (`refused: true`; the executor reports `refused_lease`, exit 12) and the
+  plan lists `advisor_role_unset` for those hosts. `plan_only` needs no
+  lease and is unaffected;
 - fewer than `policy.lease.max_concurrent` (1) other hosts hold one;
 - no other holder is in the same `tier`;
 - it would not put the big advisor's host (`advisor: primary`) together with
   any other advisor host (`advisor: member` or `primary`).
 
-Leases persist in `lease_path`, so a Gail restart does not forget them. A
-host without the lease reports `busy_lease` (exit 10) and retries.
+A lease expires after `policy.lease.ttl_seconds` (20 minutes). The executor
+renews it every third of its remaining life while it works (a long canary
+keeps it), and stops renewing when it releases it or exits. A dead executor
+or a reboot therefore frees it within the TTL. A status report from a host
+also ends that host's lease, since the executor reports only after its run
+is over: a later run that finds `keep` or `active` frees a lease a crashed run
+left behind.
+
+`lease_path` is the source of truth. Every grant, renewal and release reads
+it, applies the change and writes it back atomically under an exclusive
+lock on `<lease_path>.lock`, so Gail processes that share the file never
+grant conflicting leases. A lease that cannot be written is not granted
+(`lease not recorded`; the executor reports `lease_unavailable`, exit 14),
+and an unreadable file grants nothing and is never overwritten. Every
+replica must see the same `lease_path` on a filesystem with working `flock`.
+The live deployment runs one replica with the Recreate strategy and keeps
+`/app/data` on a hostPath, so this holds. `lease_path` and
+`vendor_discovery.cache_path` default to `leases.json` and `vendors.json`
+next to `status_dir`, the persistent volume, unless set. A host without the
+lease reports `busy_lease` (exit 10) and retries.
 
 ### Stranded downloads
 
@@ -515,9 +582,9 @@ These are the same codes the quiet-restart hooks use.
 | 0 | Done or nothing to do: `keep`, `active`, `planned`, `canary_passed` or `rotated` (including a slow but working rotation). |
 | 10 | Busy: the lock is held, Gail has requests in flight, or another host holds a conflicting lease. |
 | 11 | No failover: no healthy peer covers the tier. |
-| 12 | Refused: disk, a llama.cpp build without the architecture, a missing gate or lease URL, lock or drop-in errors. |
+| 12 | Refused: disk, a llama.cpp build without the architecture, a missing gate or lease URL, unset advisor roles (`refused_lease`), lock or drop-in errors. |
 | 13 | Unhealthy: the canary failed functionally (incumbent untouched) or the unit was rolled back. |
-| 14 | Pending: the plan is unavailable, a download is incomplete or failed its checksum, the canary or swap is deferred for memory, the canary was inconclusive, or Gail's lease endpoint is unreachable. Retried on the next timer tick. |
+| 14 | Pending: the plan is unavailable, a download is incomplete or failed its checksum, the canary or swap is deferred for memory, the canary was inconclusive or the in-place check went unanswered (then `inconclusive_backoff` until its retry time), or Gail's lease endpoint is unreachable or could not record the lease. Retried on the next timer tick. |
 
 ## Runbook: promoting hosts
 
@@ -573,7 +640,7 @@ model_rotation:
   plan_path: /srv/gail-training/model-rotation/plan.json
   status_dir: /srv/gail-training/model-rotation/status
   catalog_cache_path: /srv/gail-training/model-rotation/catalog.json
-  lease_path: /srv/gail-training/model-rotation/leases.json
+  # lease_path: default leases.json next to status_dir (shared by every replica)
   memory_headroom_gib: 4
   kv_cache_gib: 2               # KV allowance only when the GGUF header is unknown
   disk_margin_gib: 10
@@ -589,15 +656,22 @@ model_rotation:
   vendor_discovery:             # challenger families by family downloads
     enabled: true
     refresh_seconds: 86400      # at least a day
-    cache_path: /srv/gail-training/model-rotation/vendors.json
+    # cache_path: default vendors.json next to status_dir
     ollama_base: https://ollama.com
     hf_listing_limit: 500       # per Hub listing (text-generation, GGUF)
     max_challengers: 3
     recent_release_days: 365
     eligible_licences: [apache-2.0, mit]
     trusted_gguf_publishers: [unsloth, bartowski, lmstudio-community]
+    family_orgs:                # each family's own Hub organisations (the allow-list)
+      qwen: [Qwen]
+      gpt-oss: [openai]
+      mistral: [mistralai]
+      # gemma, llama, deepseek, phi, granite, olmo, smollm, glm, kimi,
+      # minimax, falcon, nemotron, exaone: see the defaults in vendors.rs
     exclude_families: []
     show_top: 15
+    stale_after_days: 7
   policy:
     prevent_downsize: true
     unusable_below_tokens_per_second: 0.5   # routing floor, never a rollback
@@ -608,7 +682,7 @@ model_rotation:
     retry_failed_after_seconds: 604800
     facts_max_age_seconds: 21600
     max_ram_budget_gib: 384     # ceiling for endpoints without ram_budget_gib
-    lease: {max_concurrent: 1, ttl_seconds: 14400}
+    lease: {max_concurrent: 1, ttl_seconds: 1200}   # renewed while held
     performance_weight: 0.25
     target_tokens_per_second: 10
     cross_family: {switch: false, min_score_margin: 0.05, families: []}
@@ -636,7 +710,7 @@ model_rotation:
       disk_free_gib: 84
       storage: ssd              # nvme | ssd | hdd | network | ram | unknown
       current_model: "qwen3.5:9b"
-      advisor: none             # none | member (in the advisor pool) | primary (the big advisor)
+      advisor: none             # REQUIRED: none | member (in the advisor pool) | primary (the big advisor); unset refuses every lease
       # ctx_size, parallel (KV sizing when serve_args lack -c / --parallel)
       # gpu, vram_gib, vram_budget_gib, vram_reserve_gib, ram_budget_gib (a cap),
       # llama_cpp_build, pcie_gbps, memory_bandwidth_gbps, vram_bandwidth_gbps,
@@ -658,6 +732,9 @@ model_rotation:
     eval_max_tokens: 192
     incumbent_eval_max_age_seconds: 604800
     eval_request_timeout_seconds: 900   # per request, incumbent and candidate alike
+    inconclusive_retry_base_seconds: 21600   # doubled per consecutive unanswered run
+    inconclusive_retry_max_seconds: 604800
+    in_place_min_answered_fraction: 0.5      # below: roll back, no failure
     cleanup_stranded: true
     stranded_grace_seconds: 172800
     collect_facts: true
@@ -717,7 +794,8 @@ Prometheus series:
   only when Gail reports the endpoint idle and covered by a healthy peer, and
   only under the rotation lease: one host per tier at a time, and never the
   big advisor's host with another advisor host, so the advisor pool keeps
-  its quorum.
+  its quorum. No lease is granted while any endpoint's advisor role is
+  unset, and a swap whose in-place check goes unanswered is rolled back.
 - **No builds.** The executor never compiles anything. llama.cpp arrives as a
   prebuilt artefact.
 - **Secrets and privacy.** Hub and ollama.com access is unauthenticated, and
