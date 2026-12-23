@@ -141,9 +141,11 @@ pub fn parse_public_evals(detail: &Value) -> Vec<PublicEval> {
                 .flatten()
             {
                 let Some(value) = metric.get("value").and_then(|value| {
-                    value
-                        .as_f64()
-                        .or_else(|| value.as_str().and_then(|text| text.trim_end_matches('%').trim().parse().ok()))
+                    value.as_f64().or_else(|| {
+                        value
+                            .as_str()
+                            .and_then(|text| text.trim_end_matches('%').trim().parse().ok())
+                    })
                 }) else {
                     continue;
                 };
@@ -1110,8 +1112,13 @@ pub(crate) mod tests {
                 .count()
         };
         let after_first = header_reads(&server.received_requests().await.unwrap());
-        assert!(after_first > 3, "Q4_K_M shards plus failed first shards of the rest");
-        let second = fetch_catalog_with(&hub, &config, Some(&first)).await.unwrap();
+        assert!(
+            after_first > 3,
+            "Q4_K_M shards plus failed first shards of the rest"
+        );
+        let second = fetch_catalog_with(&hub, &config, Some(&first))
+            .await
+            .unwrap();
         let after_second = header_reads(&server.received_requests().await.unwrap());
         assert_eq!(
             after_second - after_first,

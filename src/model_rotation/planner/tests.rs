@@ -514,7 +514,11 @@ fn a_slow_host_still_rotates_and_only_a_measurement_marks_it_unusable() {
     assert_eq!(routing.weight_hint, 0.0);
     assert!(!routing.prefill_heavy_ok);
     assert_eq!(routing.basis, SpeedBasis::Measured);
-    assert!(routing.reason.contains("not a rollback"), "{}", routing.reason);
+    assert!(
+        routing.reason.contains("not a rollback"),
+        "{}",
+        routing.reason
+    );
 }
 
 #[test]
@@ -583,7 +587,10 @@ fn an_old_llama_cpp_is_an_action_item_not_a_keep() {
         Some(&qwen4_tiered_catalog()),
         &with_facts("qc02", early.clone()),
     );
-    assert_eq!(still.host("qc02").unwrap().blocked_by.as_deref(), Some("llama_cpp"));
+    assert_eq!(
+        still.host("qc02").unwrap().blocked_by.as_deref(),
+        Some("llama_cpp")
+    );
     // Without a build number, the architecture check decides.
     let mut knows = early;
     knows.llama_cpp.build = None;
@@ -666,7 +673,11 @@ fn vendors_are_compared_but_not_switched_by_default() {
     let reported = plan(&config, Some(&catalog), &none());
     let host = reported.host("big").unwrap();
     assert_eq!(desired(&reported, "big").model_id, "Qwen/Qwen4-35B-A3B");
-    let roles: Vec<&str> = host.comparison.iter().map(|row| row.role.as_str()).collect();
+    let roles: Vec<&str> = host
+        .comparison
+        .iter()
+        .map(|row| row.role.as_str())
+        .collect();
     assert!(roles.contains(&"current") && roles.contains(&"pick"));
     let challenger = host
         .comparison
@@ -731,8 +742,15 @@ fn an_enabled_cross_family_switch_needs_a_margin_on_gails_own_eval() {
     let plan_clear = plan(&config, Some(&catalog), &clear);
     let host = plan_clear.host("big").unwrap();
     assert_eq!(host.family, "gemma");
-    assert_eq!(desired(&plan_clear, "big").model_id, "google/gemma-4-31B-it");
-    assert!(host.reason.contains("switching families"), "{}", host.reason);
+    assert_eq!(
+        desired(&plan_clear, "big").model_id,
+        "google/gemma-4-31B-it"
+    );
+    assert!(
+        host.reason.contains("switching families"),
+        "{}",
+        host.reason
+    );
 }
 
 #[test]

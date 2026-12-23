@@ -268,7 +268,10 @@ fn skip_cursor_value(cursor: &mut Cursor<'_>, value_type: u32) -> Step<()> {
         };
     }
     match value_type {
-        8 => match cursor.u64().and_then(|length| cursor.take(length).map(|_| ())) {
+        8 => match cursor
+            .u64()
+            .and_then(|length| cursor.take(length).map(|_| ()))
+        {
             Ok(()) => Step::Value(()),
             Err(Truncated) => Step::Truncated,
         },
@@ -499,7 +502,8 @@ pub fn classify(
         let heads = positive(meta.arch_int("ple.heads_per_ngram"));
         let ngram = positive(meta.arch_int("ple.ngram_size"));
         if let (Some(heads), Some(ngram)) = (heads, ngram) {
-            classes.lazy_rows_per_token = Some(heads.saturating_mul(ngram.saturating_sub(1).max(1)));
+            classes.lazy_rows_per_token =
+                Some(heads.saturating_mul(ngram.saturating_sub(1).max(1)));
         }
     }
     let mut expert_layers = BTreeSet::new();
@@ -794,7 +798,10 @@ mod tests {
             &defaults.lazy_table_patterns,
         );
         let gib = |bytes: u64| bytes as f64 / crate::model_rotation::GIB;
-        assert!((gib(classes.expert_bytes) - 16.875).abs() < 0.01, "{classes:?}");
+        assert!(
+            (gib(classes.expert_bytes) - 16.875).abs() < 0.01,
+            "{classes:?}"
+        );
         assert!((gib(classes.lazy_bytes) - 10.729).abs() < 0.01);
         assert!((gib(classes.output_bytes) - 0.503).abs() < 0.01);
         assert_eq!(classes.expert_layers, 40);

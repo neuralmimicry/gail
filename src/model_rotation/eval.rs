@@ -136,7 +136,8 @@ pub fn last_integer(text: &str) -> Option<i64> {
 
 fn check_json_object(text: &str) -> bool {
     first_json(text).is_some_and(|value| {
-        value.get("ok") == Some(&Value::Bool(true)) && value.get("n").and_then(Value::as_i64) == Some(7)
+        value.get("ok") == Some(&Value::Bool(true))
+            && value.get("n").and_then(Value::as_i64) == Some(7)
     })
 }
 
@@ -181,7 +182,10 @@ fn check_advisory(text: &str) -> bool {
     let Some(object) = value.as_object() else {
         return false;
     };
-    let action = object.get("action").and_then(Value::as_str).unwrap_or_default();
+    let action = object
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     if !["buy", "sell", "hold", "strong_buy", "strong_sell"].contains(&action) {
         return false;
     }
@@ -268,7 +272,9 @@ pub fn score(results: &[TaskResult]) -> f64 {
 }
 
 fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
-    let values: Vec<f64> = values.filter(|value| value.is_finite() && *value > 0.0).collect();
+    let values: Vec<f64> = values
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .collect();
     (!values.is_empty())
         .then(|| (values.iter().sum::<f64>() / values.len() as f64 * 10.0).round() / 10.0)
 }
@@ -340,7 +346,8 @@ pub async fn run(client: &Client, base: &str, alias: &str, max_tokens: u32) -> E
         let result = match ask(client, base, alias, task.system, task.prompt, max_tokens).await {
             Ok((content, generation_tps, prompt_tps, seconds)) => {
                 let passed = (task.check)(&content);
-                let mut shown: String = strip_reasoning(&content).trim().chars().take(120).collect();
+                let mut shown: String =
+                    strip_reasoning(&content).trim().chars().take(120).collect();
                 if shown.is_empty() {
                     shown = "(empty)".to_string();
                 }
@@ -358,13 +365,13 @@ pub async fn run(client: &Client, base: &str, alias: &str, max_tokens: u32) -> E
             Err(error) => {
                 errors += 1;
                 TaskResult {
-                id: task.id.to_string(),
-                category: task.category.to_string(),
-                weight: task.weight,
-                passed: false,
-                detail: error,
-                ..TaskResult::default()
-            }
+                    id: task.id.to_string(),
+                    category: task.category.to_string(),
+                    weight: task.weight,
+                    passed: false,
+                    detail: error,
+                    ..TaskResult::default()
+                }
             }
         };
         tasks.push(result);
@@ -442,7 +449,10 @@ mod tests {
             passed,
             ..TaskResult::default()
         };
-        assert_eq!(score(&[task(1.0, true), task(1.0, false), task(2.0, true)]), 0.75);
+        assert_eq!(
+            score(&[task(1.0, true), task(1.0, false), task(2.0, true)]),
+            0.75
+        );
         assert_eq!(score(&[]), 0.0);
         let total: f64 = TASKS.iter().map(|task| task.weight).sum();
         assert_eq!(total, 8.0);

@@ -396,7 +396,10 @@ async fn canary_mode_downloads_verifies_and_canaries_without_touching_the_unit()
     assert_eq!(canary.tokens_per_second, Some(18.5));
     assert_eq!(canary.prompt_tokens_per_second, Some(40.0));
     assert_eq!(canary.eval.as_ref().unwrap().score, 1.0);
-    assert!(canary.mmap, "NVMe: the canary runs with mmap, as production");
+    assert!(
+        canary.mmap,
+        "NVMe: the canary runs with mmap, as production"
+    );
     let launches = fixture.launches.lock().unwrap();
     assert!(!launches[0].contains(&"--no-mmap".to_string()));
     assert!(launches[0].contains(&"qwen4:35b-a3b".to_string()));
@@ -430,7 +433,10 @@ async fn failed_canary_keeps_the_incumbent() {
     let (outcome, status) = executor.run_once().await;
     assert_eq!(outcome, Outcome::Unhealthy);
     assert_eq!(status.state, "canary_failed");
-    assert_eq!(status.canary.as_ref().unwrap().failure.as_deref(), Some("json"));
+    assert_eq!(
+        status.canary.as_ref().unwrap().failure.as_deref(),
+        Some("json")
+    );
     assert!(fixture.service.writes.lock().unwrap().is_empty());
     assert_eq!(*fixture.service.restarts.lock().unwrap(), 0);
     // Remembered, so the planner waits for a new revision.
@@ -517,7 +523,12 @@ async fn a_canary_runs_on_the_cpu_when_production_holds_the_vram() {
     let mut desired = fixture.desired();
     desired.estimate.ram_gib = 16.0;
     desired.estimate.vram_gib = 7.5;
-    desired.extra_args = vec!["-ngl".into(), "999".into(), "--n-cpu-moe".into(), "36".into()];
+    desired.extra_args = vec![
+        "-ngl".into(),
+        "999".into(),
+        "--n-cpu-moe".into(),
+        "36".into(),
+    ];
     fixture.write_plan_with(RotationMode::Canary, false, desired);
     fixture.production_serves(&["qwen3.5:9b"]).await;
     answer_eval(&fixture.canary, 3.0, &[]).await;
@@ -766,8 +777,16 @@ async fn a_slow_swap_is_kept_not_rolled_back() {
     assert_eq!(outcome, Outcome::Done, "{status:?}");
     assert_eq!(status.state, "rotated");
     assert_eq!(status.usable, Some(false));
-    assert!(status.detail.contains("not a rollback"), "{}", status.detail);
-    assert_eq!(fixture.service.writes.lock().unwrap().len(), 1, "no rollback");
+    assert!(
+        status.detail.contains("not a rollback"),
+        "{}",
+        status.detail
+    );
+    assert_eq!(
+        fixture.service.writes.lock().unwrap().len(),
+        1,
+        "no rollback"
+    );
 }
 
 #[tokio::test]

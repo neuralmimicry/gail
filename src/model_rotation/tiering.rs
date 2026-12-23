@@ -285,10 +285,16 @@ pub fn fit(
     let cpu_active = (dense + output) * cpu_dense_share + cpu_expert_active;
     let mut terms: Vec<(&str, f64)> = Vec::new();
     if gpu_active > 0.0 {
-        terms.push(("vram bandwidth", gb(gpu_active) / host.vram_bandwidth_gbps.max(1.0)));
+        terms.push((
+            "vram bandwidth",
+            gb(gpu_active) / host.vram_bandwidth_gbps.max(1.0),
+        ));
     }
     if cpu_active > 0.0 {
-        terms.push(("ram bandwidth", gb(cpu_active) / host.cpu_bandwidth_gbps.max(0.5)));
+        terms.push((
+            "ram bandwidth",
+            gb(cpu_active) / host.cpu_bandwidth_gbps.max(0.5),
+        ));
     }
     if cold > 0.0 {
         // Cold experts are, by choice, the rarely routed ones: a routed
@@ -439,12 +445,18 @@ pub fn dense_speed(
         0.0
     };
     let total = ram_gib + vram_gib;
-    let params = params_b.filter(|params| *params > 0.0).unwrap_or(total / 0.6 * GIB / 1e9);
+    let params = params_b
+        .filter(|params| *params > 0.0)
+        .unwrap_or(total / 0.6 * GIB / 1e9);
     let flops = 2.0 * params * 1e9;
     let gpu_share = if total > 0.0 { vram_gib / total } else { 0.0 };
     let prompt_time = flops * gpu_share / (host.gpu_tflops.max(0.1) * 1e12)
         + flops * (1.0 - gpu_share) / (host.cpu_gflops.max(1.0) * 1e9);
-    let prompt = if prompt_time > 0.0 { 1.0 / prompt_time } else { 0.0 };
+    let prompt = if prompt_time > 0.0 {
+        1.0 / prompt_time
+    } else {
+        0.0
+    };
     (generation, prompt)
 }
 
@@ -474,7 +486,10 @@ pub fn whole_file_speed(
     let (generation, prompt) = dense_speed(
         weights_gib * share(ram_gib) * active_share,
         weights_gib * share(vram_gib) * active_share,
-        params_b.zip(active_params_b).map(|(_, active)| active).or(params_b),
+        params_b
+            .zip(active_params_b)
+            .map(|(_, active)| active)
+            .or(params_b),
         host,
         config,
     );
@@ -549,7 +564,11 @@ pub(crate) mod tests {
         let unknown = fit_q4(&host(28.0, 0.0, StorageClass::Unknown)).unwrap_err();
         assert!(unknown.contains("every touched byte"), "{unknown}");
         let nvme = fit_q4(&host(28.0, 0.0, StorageClass::Nvme)).unwrap();
-        assert!(nvme.placement.ram_resident_gib < 22.0, "{:?}", nvme.placement);
+        assert!(
+            nvme.placement.ram_resident_gib < 22.0,
+            "{:?}",
+            nvme.placement
+        );
         assert!(nvme.placement.paged_from_disk_gib > 9.0);
         assert!(nvme.args.is_empty(), "CPU host: no placement args");
         // On an HDD it fits only once RAM holds the whole touched set.
@@ -568,7 +587,10 @@ pub(crate) mod tests {
         let gpu_layers = fit.placement.gpu_expert_layers;
         assert!((20..=30).contains(&gpu_layers), "{gpu_layers}");
         assert_eq!(fit.placement.cpu_expert_layers, 40 - gpu_layers);
-        assert_eq!(fit.args[..3], ["-ngl", "999", "--n-cpu-moe"].map(String::from));
+        assert_eq!(
+            fit.args[..3],
+            ["-ngl", "999", "--n-cpu-moe"].map(String::from)
+        );
         // Generation is VRAM-bound and in the measured ballpark (28 tok/s).
         assert!(
             (15.0..60.0).contains(&fit.speed.generation_tps),
@@ -595,13 +617,18 @@ pub(crate) mod tests {
         sm00.fit_args = true;
         sm00.vram_reserve_gib = 4.0;
         let x1 = fit_q4(&sm00).unwrap();
-        assert!(x1.args.starts_with(&["--fit", "on", "--fit-target", "4096"].map(String::from)));
+        assert!(
+            x1.args
+                .starts_with(&["--fit", "on", "--fit-target", "4096"].map(String::from))
+        );
         // Streaming ~12 GiB of experts over x1 at 512 tokens per micro-batch
         // is ~40 tok/s (measured: ~41); the plan picks something faster.
-        let x1_streaming_512 = 512.0 / (gb(x1.placement.cpu_expert_layers as f64 * 16.875 / 40.0) / 0.985);
+        let x1_streaming_512 =
+            512.0 / (gb(x1.placement.cpu_expert_layers as f64 * 16.875 / 40.0) / 0.985);
         assert!(x1.speed.prompt_tps > x1_streaming_512 * 1.5, "{:?}", x1);
         assert!(
-            x1.args.contains(&"--no-op-offload".to_string()) || x1.args.contains(&"-ub".to_string()),
+            x1.args.contains(&"--no-op-offload".to_string())
+                || x1.args.contains(&"-ub".to_string()),
             "{:?}",
             x1.args
         );

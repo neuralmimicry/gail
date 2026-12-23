@@ -157,7 +157,11 @@ impl ModelRotationRuntime {
     pub(crate) async fn refresh_catalog(&self, hub: &HubClient) {
         // The previous catalog lets unchanged revisions keep their tensor
         // classes without re-reading GGUF headers.
-        let previous = self.state.read().ok().and_then(|state| state.catalog.clone());
+        let previous = self
+            .state
+            .read()
+            .ok()
+            .and_then(|state| state.catalog.clone());
         match catalog::fetch_catalog_with(hub, &self.config, previous.as_ref()).await {
             Ok(fetched) => {
                 if let Ok(bytes) = serde_json::to_vec_pretty(&fetched)
@@ -1049,7 +1053,10 @@ mod tests {
         // qc02 reports 100 GiB available: its configured 19 GiB budget is a
         // cap, so a live report cannot raise it...
         let host = runtime
-            .accept_status(Some("model-rotator-qc02"), reported("QC02", 6.0, 20.0, 100.0))
+            .accept_status(
+                Some("model-rotator-qc02"),
+                reported("QC02", 6.0, 20.0, 100.0),
+            )
             .unwrap();
         assert_eq!(host, "qc02");
         assert!(dir.path().join("status/qc02.json").exists(), "persisted");
@@ -1125,8 +1132,6 @@ mod tests {
         );
         let metrics = runtime.prometheus();
         assert!(metrics.contains("gail_model_rotation_endpoint_usable{host=\"qc00\"} 0"));
-        assert!(
-            metrics.contains("gail_model_rotation_endpoint_routing_weight{host=\"qc02\"} 0.6")
-        );
+        assert!(metrics.contains("gail_model_rotation_endpoint_routing_weight{host=\"qc02\"} 0.6"));
     }
 }

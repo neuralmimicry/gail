@@ -1099,10 +1099,7 @@ impl Executor {
                 report.failure = Some("json".to_string());
             } else if summary.score < policy.min_quality_score {
                 report.failure = Some("eval_floor".to_string());
-                notes.push(format!(
-                    "below the {:.2} floor",
-                    policy.min_quality_score
-                ));
+                notes.push(format!("below the {:.2} floor", policy.min_quality_score));
             } else if let Some(incumbent) = incumbent.filter(|incumbent| incumbent.comparable())
                 && summary.score + 1e-9 < incumbent.score - policy.max_quality_regression
             {
@@ -1336,7 +1333,13 @@ impl Executor {
         if fresh || !exec.quality_eval {
             return;
         }
-        let summary = eval::run(&self.client, &self.service_base, &alias, exec.eval_max_tokens).await;
+        let summary = eval::run(
+            &self.client,
+            &self.service_base,
+            &alias,
+            exec.eval_max_tokens,
+        )
+        .await;
         // A baseline with unanswered tasks would understate the incumbent.
         if summary.comparable() {
             status.incumbent_eval = Some(summary);
@@ -1470,10 +1473,8 @@ impl Executor {
                 .or_else(|| gguf::llama_build_knows_architecture(Path::new(&bin), arch).ok());
             if known == Some(false) {
                 status.state = "refused_llama_cpp".to_string();
-                status.detail = format!(
-                    "{bin} does not know architecture `{arch}`{}",
-                    build_note()
-                );
+                status.detail =
+                    format!("{bin} does not know architecture `{arch}`{}", build_note());
                 return (Outcome::Refused, status);
             }
         }
@@ -1518,10 +1519,7 @@ impl Executor {
         let headroom = self.config.memory_headroom_gib;
         // Production holds its VRAM: a side-by-side canary that needs more
         // than is free runs on the CPU, as a functional check.
-        let free_vram = status
-            .facts
-            .as_ref()
-            .and_then(HostFacts::vram_free_gib);
+        let free_vram = status.facts.as_ref().and_then(HostFacts::vram_free_gib);
         let cpu_only = desired.estimate.vram_gib > 0.05
             && free_vram.is_some_and(|free| free < desired.estimate.vram_gib);
         let needed = if cpu_only {

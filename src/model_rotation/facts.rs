@@ -293,7 +293,11 @@ pub fn parse_proc_status(text: &str) -> (Option<f64>, Option<f64>, Option<f64>) 
 }
 
 fn csv_number(field: &str) -> Option<f64> {
-    field.trim().parse::<f64>().ok().filter(|value| value.is_finite())
+    field
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
 }
 
 /// `nvidia-smi --query-gpu=index,name,memory.total,memory.used,memory.free,
@@ -355,22 +359,22 @@ pub fn parse_cpuinfo(text: &str) -> (Option<String>, Option<u32>) {
     let model = field("model name").or_else(|| {
         let implementer = field("CPU implementer")?;
         let part = field("CPU part")?;
-        Some(
-            match (implementer.as_str(), part.as_str()) {
-                ("0x51", "0xc00") => "Qualcomm Falkor (Centriq 2400)".to_string(),
-                ("0x41", "0xd0c") => "Arm Neoverse N1".to_string(),
-                ("0x41", "0xd0b") => "Arm Cortex-A76".to_string(),
-                ("0x41", "0xd08") => "Arm Cortex-A72".to_string(),
-                _ => format!("implementer {implementer} part {part}"),
-            },
-        )
+        Some(match (implementer.as_str(), part.as_str()) {
+            ("0x51", "0xc00") => "Qualcomm Falkor (Centriq 2400)".to_string(),
+            ("0x41", "0xd0c") => "Arm Neoverse N1".to_string(),
+            ("0x41", "0xd0b") => "Arm Cortex-A76".to_string(),
+            ("0x41", "0xd08") => "Arm Cortex-A72".to_string(),
+            _ => format!("implementer {implementer} part {part}"),
+        })
     });
     (model, (count > 0).then_some(count))
 }
 
 /// `(1 min, 5 min)` load averages from `/proc/loadavg`.
 pub fn parse_loadavg(text: &str) -> (Option<f64>, Option<f64>) {
-    let mut fields = text.split_whitespace().map(|value| value.parse::<f64>().ok());
+    let mut fields = text
+        .split_whitespace()
+        .map(|value| value.parse::<f64>().ok());
     (fields.next().flatten(), fields.next().flatten())
 }
 
@@ -383,8 +387,12 @@ static LLAMA_BUILD_IN_PATH: Lazy<Regex> =
 /// back to a `b<NNNN>` component of the binary's path.
 pub fn parse_llama_version(output: &str, binary: &str) -> (Option<u32>, Option<String>) {
     if let Some(captures) = LLAMA_VERSION.captures(output) {
-        let build = captures.get(1).and_then(|value| value.as_str().parse().ok());
-        let line = captures.get(0).map(|value| value.as_str().trim().to_string());
+        let build = captures
+            .get(1)
+            .and_then(|value| value.as_str().parse().ok());
+        let line = captures
+            .get(0)
+            .map(|value| value.as_str().trim().to_string());
         return (build, line);
     }
     let build = LLAMA_BUILD_IN_PATH
@@ -458,9 +466,7 @@ fn sysfs_block(sys_root: &Path, dir: &Path, depth: u32) -> (Option<bool>, bool) 
         let mut rotational = false;
         let mut all_nvme = true;
         for slave in slaves.flatten() {
-            let path = sys_root
-                .join("class/block")
-                .join(slave.file_name());
+            let path = sys_root.join("class/block").join(slave.file_name());
             let path = fs::canonicalize(&path).unwrap_or(path);
             let (slave_rotational, slave_nvme) = sysfs_block(sys_root, &path, depth + 1);
             any = true;
@@ -530,7 +536,11 @@ pub fn mount_for_path(mountinfo: &str, path: &Path) -> Option<(String, String)> 
         let inside = path == mount_point
             || mount_point == "/"
             || path.starts_with(&format!("{}/", mount_point.trim_end_matches('/')));
-        if inside && best.as_ref().is_none_or(|(len, _, _)| mount_point.len() >= *len) {
+        if inside
+            && best
+                .as_ref()
+                .is_none_or(|(len, _, _)| mount_point.len() >= *len)
+        {
             best = Some((mount_point.len(), fs_type, source));
         }
     }
@@ -636,7 +646,13 @@ pub struct FactsRequest {
 fn cgroup_facts(cgroup_root: &Path, unit: &str) -> Option<CgroupFacts> {
     let relative = run_with_timeout(
         "systemctl",
-        &["show", "-p", "ControlGroup", "--value", &format!("{unit}.service")],
+        &[
+            "show",
+            "-p",
+            "ControlGroup",
+            "--value",
+            &format!("{unit}.service"),
+        ],
         Duration::from_secs(10),
     )
     .map(|text| text.trim().to_string())
@@ -803,7 +819,10 @@ mod tests {
         let (rss, anon, file) = parse_proc_status(status);
         assert_eq!(rss, Some(18.0));
         assert!((anon.unwrap() - 3.4).abs() < 0.01 && (file.unwrap() - 14.6).abs() < 0.01);
-        assert_eq!(parse_loadavg("33.10 41.5 40.0 3/900 1234"), (Some(33.1), Some(41.5)));
+        assert_eq!(
+            parse_loadavg("33.10 41.5 40.0 3/900 1234"),
+            (Some(33.1), Some(41.5))
+        );
     }
 
     #[test]
@@ -815,7 +834,10 @@ mod tests {
         let gpu = &gpus[0];
         assert_eq!(gpu.vram_total_gib, 12.0);
         assert_eq!(gpu.pcie_width_current, Some(1));
-        assert!((gpu.pcie_gbps().unwrap() - 0.985).abs() < 1e-9, "x1 Gen3, not x16");
+        assert!(
+            (gpu.pcie_gbps().unwrap() - 0.985).abs() < 1e-9,
+            "x1 Gen3, not x16"
+        );
         let unknown = parse_nvidia_gpus("0, Tesla, 16384, 0, 16384, [N/A], [N/A], [N/A], [N/A]");
         assert_eq!(unknown[0].pcie_gbps(), None);
         let apps = parse_nvidia_apps("4242, 7000\n4242, 779\n17, 100\n");
@@ -837,12 +859,17 @@ mod tests {
 
     #[test]
     fn parses_llama_versions_and_metrics() {
-        let output = "ggml_cuda_init: found 1 CUDA devices\nversion: 13141 (74e7f446)\nbuilt with cc\n";
+        let output =
+            "ggml_cuda_init: found 1 CUDA devices\nversion: 13141 (74e7f446)\nbuilt with cc\n";
         let (build, line) = parse_llama_version(output, "/opt/llama.cpp/build/bin/llama-server");
         assert_eq!(build, Some(13141));
         assert_eq!(line.as_deref(), Some("version: 13141 (74e7f446)"));
         assert_eq!(
-            parse_llama_version("", "/opt/llama.cpp/build-centriq2400-b11670/bin/llama-server").0,
+            parse_llama_version(
+                "",
+                "/opt/llama.cpp/build-centriq2400-b11670/bin/llama-server"
+            )
+            .0,
             Some(11670)
         );
         let metrics = "# HELP x\nllamacpp:prompt_tokens_total 20480\nllamacpp:prompt_tokens_seconds 41.2\nllamacpp:tokens_predicted_total 900\nllamacpp:predicted_tokens_seconds 7.25\n";
@@ -901,7 +928,10 @@ mod tests {
         assert_eq!(class(252, 0), StorageClass::Nvme);
         assert_eq!(class(252, 1), StorageClass::Hdd);
         assert_eq!(class(9, 9), StorageClass::Unknown);
-        assert_eq!(storage_from_sysfs(sys, 8, 1).device.as_deref(), Some("sda1"));
+        assert_eq!(
+            storage_from_sysfs(sys, 8, 1).device.as_deref(),
+            Some("sda1")
+        );
     }
 
     #[test]
@@ -919,7 +949,11 @@ mod tests {
         let unit = root.path().join("system.slice/llama-cpp.service");
         fs::create_dir_all(&unit).unwrap();
         fs::write(root.path().join("system.slice/memory.max"), "max\n").unwrap();
-        fs::write(root.path().join("system.slice/memory.high"), "42949672960\n").unwrap();
+        fs::write(
+            root.path().join("system.slice/memory.high"),
+            "42949672960\n",
+        )
+        .unwrap();
         fs::write(unit.join("memory.max"), "30064771072\n").unwrap();
         fs::write(unit.join("memory.high"), "max\n").unwrap();
         fs::write(unit.join("memory.current"), "1073741824\n").unwrap();

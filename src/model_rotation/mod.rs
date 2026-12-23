@@ -786,7 +786,8 @@ impl ModelRotationConfig {
             .filter(|family| !family.is_empty())
             .collect();
         let tiering = &mut self.tiering;
-        tiering.cold_expert_fraction = finite_or(tiering.cold_expert_fraction, 0.15).clamp(0.0, 0.9);
+        tiering.cold_expert_fraction =
+            finite_or(tiering.cold_expert_fraction, 0.15).clamp(0.0, 0.9);
         tiering.lazy_hot_fraction = finite_or(tiering.lazy_hot_fraction, 0.1).clamp(0.0, 1.0);
         tiering.gpu_overhead_gib = finite_or(tiering.gpu_overhead_gib, 1.0).clamp(0.0, 16.0);
         tiering.cpu_overhead_gib = finite_or(tiering.cpu_overhead_gib, 0.5).clamp(0.0, 16.0);

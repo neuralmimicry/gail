@@ -443,8 +443,7 @@ pub fn capacity_for(
         ..BudgetBasis::default()
     };
     let current = facts.and_then(|facts| facts.current.as_ref());
-    let (ram_available, current_resident) = match facts.and_then(|facts| facts.mem_available_gib)
-    {
+    let (ram_available, current_resident) = match facts.and_then(|facts| facts.mem_available_gib) {
         Some(available) => {
             basis.ram = Basis::Measured;
             let released = current
@@ -1276,7 +1275,10 @@ fn compare_families(
     endpoint: &RotationEndpointConfig,
     capacity: &Capacity,
     own: &FamilyPick,
-) -> (Vec<CandidateScore>, Option<(DesiredModel, String, f64, f64)>) {
+) -> (
+    Vec<CandidateScore>,
+    Option<(DesiredModel, String, f64, f64)>,
+) {
     let config = context.config;
     let observations = context.observations;
     let compared: Vec<&RotationFamilyConfig> = config
