@@ -139,8 +139,17 @@ Speed estimates use the same placement:
   512, 1024 and 2048 (if VRAM allows) with `--no-op-offload`, and emits the
   faster option.
 
-A measured incumbent calibrates the CPU-side estimates. Estimates steer
-routing and arguments only; they never block an upgrade.
+The incumbent's measured speed calibrates the CPU-side estimates only when
+it is a dense model running from RAM (the qc hosts today). Two kinds of
+incumbent would inflate the calibration, so they leave the estimate
+uncalibrated until a canary measures the new model:
+
+- A GPU-offloaded incumbent keeps host buffers resident that it never reads
+  per token. sm01's 9B holds 8.3 GiB of host memory and 5.3 GiB of VRAM at
+  46 tok/s.
+- A MoE incumbent reads only its active share per token.
+
+Estimates steer routing and arguments only; they never block an upgrade.
 
 Measurements replace the estimate's fit decision:
 

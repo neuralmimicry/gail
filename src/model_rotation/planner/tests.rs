@@ -479,6 +479,50 @@ fn measured_gpu_facts_set_vram_and_pcie() {
 }
 
 #[test]
+fn only_a_cpu_dense_incumbent_calibrates_the_speed_model() {
+    let config = config_with(vec![endpoint("qc05", 40.0, "qwen3.5:9b")]);
+    let budget = Budget {
+        ram_gib: 40.0,
+        vram_gib: 0.0,
+        disk_free_gib: 200.0,
+        basis: BudgetBasis::default(),
+    };
+    let resources = |facts: HostFacts, current: &str| {
+        let mut endpoint = config.endpoints[0].clone();
+        endpoint.current_model = Some(current.to_string());
+        let observations = with_facts("qc05", facts);
+        let capacity = capacity_for(&config, &endpoint, &observations);
+        resources_for(&config, &endpoint, &capacity, &budget, &observations)
+    };
+    let mut cpu = facts(60, 63.0, 40.0);
+    if let Some(current) = cpu.current.as_mut() {
+        current.generation_tps = Some(0.4);
+        current.prompt_tps = Some(1.0);
+    }
+    let calibrated = resources(cpu.clone(), "qwen3.5:9b");
+    assert!(calibrated.generation_calibration < 1.0, "{calibrated:?}");
+    // sm01: the 9B on the GPU with 8 GiB of host buffers, 46 tok/s.
+    let mut gpu = cpu.clone();
+    if let Some(current) = gpu.current.as_mut() {
+        current.rss_gib = Some(8.65);
+        current.vram_gib = Some(5.33);
+        current.generation_tps = Some(46.0);
+        current.prompt_tps = Some(590.0);
+    }
+    let offloaded = resources(gpu, "qwen3.5:9b");
+    assert_eq!(offloaded.generation_calibration, 1.0);
+    assert_eq!(offloaded.prompt_calibration, 1.0);
+    // A MoE incumbent reads only its active share per token.
+    let mut moe = cpu;
+    if let Some(current) = moe.current.as_mut() {
+        current.rss_gib = Some(21.6);
+        current.generation_tps = Some(13.8);
+    }
+    let sparse = resources(moe, "qwen4:35b-a3b");
+    assert_eq!(sparse.generation_calibration, 1.0);
+}
+
+#[test]
 fn a_slow_host_still_rotates_and_only_a_measurement_marks_it_unusable() {
     // An estimate below the routing floor never blocks the newer model.
     let mut slow = endpoint("slow", 30.0, "qwen3.5:9b");

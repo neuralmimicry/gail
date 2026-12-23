@@ -640,16 +640,20 @@ pub fn resources_for(
         generation_calibration: 1.0,
         prompt_calibration: 1.0,
     };
-    // Calibrate against the incumbent's measured speed when it runs mostly
-    // from RAM (what the CPU-side estimates are least sure of).
+    // Calibrate against the incumbent's measured speed only when it is a
+    // dense model running from RAM (what the CPU-side estimates are least
+    // sure of). A GPU-offloaded incumbent keeps host copies and buffers
+    // resident that it never reads per token, and a MoE incumbent reads
+    // only its active share: either would inflate the calibration.
     if let Some(current) = facts.and_then(|facts| facts.current.as_ref()) {
         let ram = current.rss_gib.unwrap_or(0.0);
         let vram = current.vram_gib.unwrap_or(0.0);
-        if ram > 0.5 && vram < ram {
-            let params = endpoint
-                .current_model
-                .as_deref()
-                .and_then(|model| parse_parameter_counts(model).0);
+        let (params, active) = endpoint
+            .current_model
+            .as_deref()
+            .map(parse_parameter_counts)
+            .unwrap_or((None, None));
+        if ram > 0.5 && vram < 0.5 && active.is_none() {
             let (generation, prompt) =
                 tiering::dense_speed(ram, vram, params, &resources, &config.tiering);
             if let Some(measured) = current.generation_tps.filter(|_| generation > 0.0) {
