@@ -379,7 +379,7 @@ pub fn parse_header(bytes: &[u8]) -> io::Result<GgufHeader> {
             return truncated(header);
         };
         let bytes = ggml_type_size(ggml_type)
-            .filter(|(block, _)| *block > 0 && elements % block == 0)
+            .filter(|(block, _)| *block > 0 && elements.is_multiple_of(*block))
             .map(|(block, size)| elements / block * size);
         header.tensors.push(TensorInfo {
             name,

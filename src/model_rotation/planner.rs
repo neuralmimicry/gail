@@ -1266,6 +1266,14 @@ fn cpu_target(endpoint: &RotationEndpointConfig, capacity: &Capacity) -> String 
     }
 }
 
+/// Another family's pick that beats this family's best by the margin.
+struct FamilyWinner {
+    desired: DesiredModel,
+    family: String,
+    challenger: f64,
+    baseline: f64,
+}
+
 /// The cross-family comparison for one endpoint, and the challenger that
 /// beats this family's best by the margin (if any, and if it has Gail's own
 /// eval behind it).
@@ -1275,10 +1283,7 @@ fn compare_families(
     endpoint: &RotationEndpointConfig,
     capacity: &Capacity,
     own: &FamilyPick,
-) -> (
-    Vec<CandidateScore>,
-    Option<(DesiredModel, String, f64, f64)>,
-) {
+) -> (Vec<CandidateScore>, Option<FamilyWinner>) {
     let config = context.config;
     let observations = context.observations;
     let compared: Vec<&RotationFamilyConfig> = config
@@ -1364,9 +1369,14 @@ fn compare_families(
         .filter_map(|(row, desired, family)| {
             let challenger = row.combined?;
             let baseline = baseline?;
-            (challenger >= baseline + margin).then_some((desired, family, challenger, baseline))
+            (challenger >= baseline + margin).then_some(FamilyWinner {
+                desired,
+                family,
+                challenger,
+                baseline,
+            })
         })
-        .max_by(|left, right| left.2.total_cmp(&right.2));
+        .max_by(|left, right| left.challenger.total_cmp(&right.challenger));
     (rows, winner)
 }
 
@@ -1460,7 +1470,13 @@ fn plan_endpoint(
     let mut chosen_family = endpoint.family.clone();
     let (comparison, winner) = compare_families(&context, catalog, endpoint, &capacity, &own);
     host.comparison = comparison;
-    if let Some((desired, family, challenger, baseline)) = winner {
+    if let Some(FamilyWinner {
+        desired,
+        family,
+        challenger,
+        baseline,
+    }) = winner
+    {
         let margin = config.policy.cross_family.min_score_margin;
         if config.policy.cross_family.switch {
             host.reason = format!(
