@@ -2074,6 +2074,40 @@ impl GailService {
         })
     }
 
+    /// Like [`Self::authorize`], but only a token that lists `required_scope`
+    /// itself: an unscoped token or a `*` wildcard does not qualify (for
+    /// writes that act for one host, such as model-rotation reports).
+    pub fn authorize_explicit(
+        &self,
+        headers: &HeaderMap,
+        required_scope: &str,
+    ) -> Result<AuthContext> {
+        let token = headers
+            .get(AUTHORIZATION)
+            .and_then(|header| header.to_str().ok())
+            .and_then(|header| header.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .ok_or_else(GailError::unauthorized)?;
+        let config = self
+            .inner
+            .config
+            .security
+            .api_tokens
+            .iter()
+            .find(|config| {
+                config.token == token
+                    && config
+                        .scopes
+                        .iter()
+                        .any(|scope| scope.eq_ignore_ascii_case(required_scope))
+            })
+            .ok_or_else(GailError::unauthorized)?;
+        Ok(AuthContext {
+            client_id: Some(config.client_id.clone()),
+        })
+    }
+
     pub fn can_access_health_unauthenticated(&self) -> bool {
         self.inner.config.security.allow_unauthenticated_health
     }

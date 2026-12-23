@@ -10,6 +10,12 @@
 //!
 //! Change [`EVAL_SET_ID`] whenever a task changes: scores from different
 //! sets are not compared.
+//!
+//! A request that times out or fails in transport (or gets a transient
+//! 408/429/502/503/504) is *unanswered*, not wrong: it says the endpoint was
+//! slow or busy, never that the model is less intelligent. Unanswered tasks
+//! count against neither side of a comparison, and a verdict that depends on
+//! them is inconclusive (retry later).
 
 use std::time::{Duration, Instant};
 
@@ -221,6 +227,9 @@ pub struct TaskResult {
     pub seconds: f64,
     pub generation_tps: Option<f64>,
     pub prompt_tps: Option<f64>,
+    /// No answer (timeout, transport or transient HTTP error): neither
+    /// passed nor wrong.
+    pub unanswered: bool,
     pub detail: String,
 }
 
@@ -235,7 +244,7 @@ pub struct EvalSummary {
     pub score: f64,
     pub passed: u32,
     pub total: u32,
-    /// Tasks whose request failed (no answer at all).
+    /// Unanswered tasks (timeout, transport or transient HTTP error).
     pub errors: u32,
     pub generation_tps: Option<f64>,
     pub prompt_tps: Option<f64>,
@@ -255,6 +264,48 @@ impl EvalSummary {
     pub fn comparable(&self) -> bool {
         self.eval_set == EVAL_SET_ID && self.total > 0 && self.errors == 0
     }
+
+    /// The JSON task: `Some(passed)` when answered, `None` when unanswered.
+    pub fn json_answer(&self) -> Option<bool> {
+        self.tasks
+            .iter()
+            .find(|task| task.id == "json_object")
+            .and_then(|task| (!task.unanswered).then_some(task.passed))
+    }
+
+    /// The best score the model could have had: every unanswered task
+    /// counted as passed. A verdict against a model uses this, so a slow
+    /// or busy endpoint is never scored down.
+    pub fn best_case_score(&self) -> f64 {
+        let total: f64 = self.tasks.iter().map(|task| task.weight).sum();
+        if total <= 0.0 {
+            return self.score;
+        }
+        let credit: f64 = self
+            .tasks
+            .iter()
+            .filter(|task| task.passed || task.unanswered)
+            .map(|task| task.weight)
+            .sum();
+        (credit / total * 1000.0).round() / 1000.0
+    }
+}
+
+/// Why a task got no usable answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AskError {
+    /// Timeout, transport or transient status: says nothing about the model.
+    pub unanswered: bool,
+    pub detail: String,
+}
+
+/// Statuses that mean "busy or restarting", not "this model fails".
+pub fn transient_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504)
+}
+
+fn transport(error: &reqwest::Error) -> bool {
+    error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
 }
 
 /// Weighted share of passed tasks.
@@ -287,7 +338,8 @@ pub async fn ask(
     system: Option<&str>,
     prompt: &str,
     max_tokens: u32,
-) -> std::result::Result<(String, Option<f64>, Option<f64>, f64), String> {
+    timeout: Duration,
+) -> std::result::Result<(String, Option<f64>, Option<f64>, f64), AskError> {
     let started = Instant::now();
     let mut messages = Vec::new();
     if let Some(system) = system {
@@ -303,18 +355,34 @@ pub async fn ask(
     });
     let response = client
         .post(format!("{base}/v1/chat/completions"))
-        .timeout(Duration::from_secs(900))
+        .timeout(timeout)
         .json(&body)
         .send()
         .await
-        .map_err(|error| format!("request failed: {error}"))?;
-    if !response.status().is_success() {
-        return Err(format!("returned {}", response.status()));
+        .map_err(|error| AskError {
+            unanswered: true,
+            detail: format!(
+                "unanswered: {}{error}",
+                if error.is_timeout() {
+                    format!("no reply within {}s: ", timeout.as_secs())
+                } else {
+                    String::new()
+                }
+            ),
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(AskError {
+            unanswered: transient_status(status),
+            detail: format!("returned {status}"),
+        });
     }
-    let payload: Value = response
-        .json()
-        .await
-        .map_err(|error| format!("body: {error}"))?;
+    let payload: Value = response.json().await.map_err(|error| AskError {
+        // A body cut off by the timeout or the connection is unanswered;
+        // a complete body that is not a completion is an answer, and wrong.
+        unanswered: transport(&error),
+        detail: format!("body: {error}"),
+    })?;
     let elapsed = started.elapsed().as_secs_f64().max(0.001);
     let generation_tps = payload
         .pointer("/timings/predicted_per_second")
@@ -339,11 +407,29 @@ pub async fn ask(
 }
 
 /// Run every task against `base` (an OpenAI-compatible llama-server).
-pub async fn run(client: &Client, base: &str, alias: &str, max_tokens: u32) -> EvalSummary {
+/// Each request may take up to `timeout`; the incumbent and every
+/// candidate are run with the same one.
+pub async fn run(
+    client: &Client,
+    base: &str,
+    alias: &str,
+    max_tokens: u32,
+    timeout: Duration,
+) -> EvalSummary {
     let mut tasks = Vec::with_capacity(TASKS.len());
     let mut errors = 0;
     for task in TASKS {
-        let result = match ask(client, base, alias, task.system, task.prompt, max_tokens).await {
+        let asked = ask(
+            client,
+            base,
+            alias,
+            task.system,
+            task.prompt,
+            max_tokens,
+            timeout,
+        )
+        .await;
+        let result = match asked {
             Ok((content, generation_tps, prompt_tps, seconds)) => {
                 let passed = (task.check)(&content);
                 let mut shown: String =
@@ -359,17 +445,21 @@ pub async fn run(client: &Client, base: &str, alias: &str, max_tokens: u32) -> E
                     seconds: (seconds * 10.0).round() / 10.0,
                     generation_tps,
                     prompt_tps,
+                    unanswered: false,
                     detail: shown,
                 }
             }
             Err(error) => {
-                errors += 1;
+                if error.unanswered {
+                    errors += 1;
+                }
                 TaskResult {
                     id: task.id.to_string(),
                     category: task.category.to_string(),
                     weight: task.weight,
                     passed: false,
-                    detail: error,
+                    unanswered: error.unanswered,
+                    detail: error.detail,
                     ..TaskResult::default()
                 }
             }
@@ -457,5 +547,85 @@ mod tests {
         let total: f64 = TASKS.iter().map(|task| task.weight).sum();
         assert_eq!(total, 8.0);
         assert_eq!(last_integer("It takes -3 then 225 minutes."), Some(225));
+    }
+
+    #[test]
+    fn unanswered_tasks_never_count_against_a_model() {
+        let task = |id: &str, passed: bool, unanswered: bool| TaskResult {
+            id: id.to_string(),
+            weight: 1.0,
+            passed,
+            unanswered,
+            ..TaskResult::default()
+        };
+        let summary = EvalSummary {
+            eval_set: EVAL_SET_ID.to_string(),
+            tasks: vec![
+                task("json_object", false, true),
+                task("a", true, false),
+                task("b", false, false),
+                task("c", false, true),
+            ],
+            score: 0.25,
+            errors: 2,
+            total: 4,
+            ..EvalSummary::default()
+        };
+        assert_eq!(
+            summary.json_answer(),
+            None,
+            "unanswered is not a JSON failure"
+        );
+        assert_eq!(summary.best_case_score(), 0.75);
+        assert!(!summary.comparable());
+        assert!(transient_status(reqwest::StatusCode::SERVICE_UNAVAILABLE));
+        assert!(transient_status(reqwest::StatusCode::GATEWAY_TIMEOUT));
+        assert!(!transient_status(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        ));
+        assert!(!transient_status(reqwest::StatusCode::BAD_REQUEST));
+    }
+
+    #[tokio::test]
+    async fn a_timeout_is_unanswered_not_wrong() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(5))
+                    .set_body_json(json!({"choices": [{"message": {"content": "225"}}]})),
+            )
+            .mount(&server)
+            .await;
+        let summary = run(
+            &Client::new(),
+            &server.uri(),
+            "slow",
+            32,
+            Duration::from_millis(200),
+        )
+        .await;
+        assert_eq!(summary.errors, summary.total);
+        assert!(summary.tasks.iter().all(|task| task.unanswered));
+        assert_eq!(summary.best_case_score(), 1.0);
+        assert_eq!(summary.json_answer(), None);
+        // A server error is an answer (the model or server failed): wrong.
+        let broken = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&broken)
+            .await;
+        let summary = run(
+            &Client::new(),
+            &broken.uri(),
+            "broken",
+            32,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(summary.errors, 0);
+        assert_eq!(summary.json_answer(), Some(false));
+        assert_eq!(summary.best_case_score(), 0.0);
     }
 }

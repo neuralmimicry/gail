@@ -8,19 +8,19 @@ use std::{
     path::Path,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use reqwest::Client;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    Generation, ModelRotationConfig, RotationEndpointConfig, STATUS_SCHEMA,
+    AdvisorRole, Generation, ModelRotationConfig, RotationEndpointConfig, STATUS_SCHEMA,
     catalog::{self, Catalog, HubClient},
-    executor::{GateDecision, HostStatus},
+    executor::{GateDecision, HostStatus, LeaseDecision},
     now_rfc3339, parse_generation,
     planner::{self, Observations, RotationPlan},
     write_atomic,
@@ -49,6 +49,39 @@ pub struct RuntimeState {
     /// Statuses POSTed by executors (also persisted to `status_dir`).
     #[serde(skip)]
     pub reported: BTreeMap<String, HostStatus>,
+    /// Rotation leases by host (persisted to `lease_path`).
+    pub leases: BTreeMap<String, RotationLease>,
+}
+
+/// One host mid-canary, mid-swap or mid-incumbent-eval.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RotationLease {
+    pub host: String,
+    pub tier: String,
+    pub advisor: AdvisorRole,
+    pub purpose: String,
+    pub acquired_at_unix: u64,
+    pub expires_at_unix: u64,
+}
+
+/// A `model-rotator-<host>` client id names exactly `host`. Shared tokens
+/// (any other client id) may not act for a host.
+pub fn bound_to_host(client_id: Option<&str>, host: &str) -> std::result::Result<(), String> {
+    let bound = client_id
+        .and_then(|client| client.strip_prefix("model-rotator-"))
+        .filter(|bound| !bound.is_empty());
+    match bound {
+        Some(bound) if bound.eq_ignore_ascii_case(host) => Ok(()),
+        Some(bound) => Err(format!(
+            "token `{}` may only act for {bound}",
+            client_id.unwrap_or_default()
+        )),
+        None => Err(format!(
+            "a model-rotation report or lease needs a per-host token with client id `model-rotator-{host}` (got `{}`)",
+            client_id.unwrap_or_default()
+        )),
+    }
 }
 
 pub struct ModelRotationRuntime {
@@ -57,6 +90,10 @@ pub struct ModelRotationRuntime {
     client: Client,
     state: RwLock<RuntimeState>,
     cursor: AtomicUsize,
+    /// The status files were read (no plan is served without them).
+    statuses_loaded: AtomicBool,
+    leases_loaded: AtomicBool,
+    lease_lock: std::sync::Mutex<()>,
 }
 
 fn unix_now() -> u64 {
@@ -77,7 +114,19 @@ impl ModelRotationRuntime {
                 .unwrap_or_default(),
             state: RwLock::new(RuntimeState::default()),
             cursor: AtomicUsize::new(0),
+            statuses_loaded: AtomicBool::new(false),
+            leases_loaded: AtomicBool::new(false),
+            lease_lock: std::sync::Mutex::new(()),
         })
+    }
+
+    /// Read the status files once before anything plans: a plan made
+    /// without them has no failures (it would re-pick a candidate that just
+    /// failed) and no facts.
+    fn ensure_statuses_loaded(&self) {
+        if !self.statuses_loaded.load(Ordering::SeqCst) {
+            self.read_statuses();
+        }
     }
 
     pub fn config(&self) -> &ModelRotationConfig {
@@ -119,6 +168,7 @@ impl ModelRotationRuntime {
         let runtime = self.clone();
         tokio::spawn(async move {
             runtime.load_catalog_cache();
+            runtime.ensure_statuses_loaded();
             let mut ticker =
                 tokio::time::interval(Duration::from_secs(runtime.config.probe_interval_seconds));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -348,16 +398,18 @@ impl ModelRotationRuntime {
             }
             state.statuses = statuses;
         }
+        self.statuses_loaded.store(true, Ordering::SeqCst);
     }
 
     /// Accept an executor's status report (`POST /v1/model-rotation/status`).
-    /// A token whose client id is `model-rotator-<host>` may report only for
-    /// that host. Returns the stored host name.
+    /// Only a token whose client id is `model-rotator-<host>` may report,
+    /// and only for that host. Returns the stored host name.
     pub fn accept_status(
         &self,
         client_id: Option<&str>,
         mut status: HostStatus,
     ) -> std::result::Result<String, String> {
+        self.ensure_statuses_loaded();
         if status.schema != STATUS_SCHEMA {
             return Err(format!(
                 "schema `{}` is not `{STATUS_SCHEMA}`",
@@ -375,16 +427,7 @@ impl ModelRotationRuntime {
                 status.host
             ));
         };
-        if let Some(bound) = client_id
-            .and_then(|client| client.strip_prefix("model-rotator-"))
-            .filter(|bound| !bound.is_empty())
-            && !bound.eq_ignore_ascii_case(&endpoint.host)
-        {
-            return Err(format!(
-                "token `{}` may only report for {bound}",
-                client_id.unwrap_or_default()
-            ));
-        }
+        bound_to_host(client_id, &endpoint.host)?;
         status.host = endpoint.host.clone();
         status.sanitize();
         let now = unix_now();
@@ -415,6 +458,7 @@ impl ModelRotationRuntime {
 
     /// Recompute the plan; write it when its content changed.
     pub fn replan_and_publish(&self) -> Option<RotationPlan> {
+        self.ensure_statuses_loaded();
         let (catalog, statuses, published) = {
             let state = self.state.read().ok()?;
             (
@@ -459,6 +503,158 @@ impl ModelRotationRuntime {
     fn observation_fresh(&self, observation: &ServedObservation) -> bool {
         unix_now().saturating_sub(observation.observed_at_unix)
             <= self.config.probe_interval_seconds.saturating_mul(3).max(30)
+    }
+
+    fn ensure_leases_loaded(&self) {
+        if self.leases_loaded.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Ok(raw) = fs::read(&self.config.lease_path) else {
+            return;
+        };
+        if let Ok(leases) = serde_json::from_slice::<BTreeMap<String, RotationLease>>(&raw)
+            && let Ok(mut state) = self.state.write()
+        {
+            for (host, lease) in leases {
+                state.leases.entry(host).or_insert(lease);
+            }
+        }
+    }
+
+    fn persist_leases(&self, leases: &BTreeMap<String, RotationLease>) {
+        match serde_json::to_vec_pretty(leases) {
+            Ok(bytes) => {
+                if let Err(error) = write_atomic(Path::new(&self.config.lease_path), &bytes) {
+                    tracing::warn!(%error, path = %self.config.lease_path, "model rotation: leases not persisted");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "model rotation: leases not encoded"),
+        }
+    }
+
+    /// Grant `host` the rotation lease, or say who holds the conflicting
+    /// one. At most `policy.lease.max_concurrent` hosts at a time, never
+    /// two of the same tier, and never the big advisor's host (`advisor:
+    /// primary`) together with any other advisor host: a canary loads the
+    /// host and a swap takes it down, and the advisor pool keeps quorum.
+    /// A host renews its own lease.
+    pub fn acquire_lease(
+        &self,
+        client_id: Option<&str>,
+        host: &str,
+        purpose: &str,
+    ) -> std::result::Result<LeaseDecision, String> {
+        let Some(endpoint) = self
+            .config
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.host.eq_ignore_ascii_case(host.trim()))
+        else {
+            return Err(format!("host `{host}` is not under model rotation"));
+        };
+        bound_to_host(client_id, &endpoint.host)?;
+        self.ensure_leases_loaded();
+        let _guard = self.lease_lock.lock().map_err(|error| error.to_string())?;
+        let now = unix_now();
+        let policy = &self.config.policy.lease;
+        let mut state = self.state.write().map_err(|error| error.to_string())?;
+        state.leases.retain(|_, lease| lease.expires_at_unix > now);
+        let key = endpoint.host.to_ascii_lowercase();
+        let others: Vec<&RotationLease> = state
+            .leases
+            .iter()
+            .filter(|(holder, _)| **holder != key)
+            .map(|(_, lease)| lease)
+            .collect();
+        let conflict = |lease: &RotationLease| -> Option<String> {
+            if lease.tier.eq_ignore_ascii_case(&endpoint.tier) {
+                return Some(format!("{} (same tier `{}`)", lease.host, lease.tier));
+            }
+            let primary_with_advisor = (endpoint.advisor == AdvisorRole::Primary
+                && lease.advisor != AdvisorRole::None)
+                || (endpoint.advisor != AdvisorRole::None && lease.advisor == AdvisorRole::Primary);
+            primary_with_advisor.then(|| {
+                format!(
+                    "{} (the big advisor and another advisor host never rotate together)",
+                    lease.host
+                )
+            })
+        };
+        let conflicts: Vec<String> = others.iter().filter_map(|lease| conflict(lease)).collect();
+        let full = others.len() >= policy.max_concurrent as usize;
+        if !conflicts.is_empty() || full {
+            let holders: Vec<String> = others.iter().map(|lease| lease.host.clone()).collect();
+            let reason = if conflicts.is_empty() {
+                format!(
+                    "{} host(s) already rotating, the limit is {}",
+                    others.len(),
+                    policy.max_concurrent
+                )
+            } else {
+                format!("conflicts with {}", conflicts.join(", "))
+            };
+            return Ok(LeaseDecision {
+                host: endpoint.host.clone(),
+                granted: false,
+                holders,
+                expires_at_unix: 0,
+                reason,
+            });
+        }
+        let acquired_at_unix = state
+            .leases
+            .get(&key)
+            .map(|lease| lease.acquired_at_unix)
+            .unwrap_or(now);
+        let lease = RotationLease {
+            host: endpoint.host.clone(),
+            tier: endpoint.tier.clone(),
+            advisor: endpoint.advisor,
+            purpose: purpose.chars().take(32).collect(),
+            acquired_at_unix,
+            expires_at_unix: now + policy.ttl_seconds,
+        };
+        state.leases.insert(key, lease.clone());
+        let leases = state.leases.clone();
+        drop(state);
+        self.persist_leases(&leases);
+        Ok(LeaseDecision {
+            host: lease.host,
+            granted: true,
+            holders: Vec::new(),
+            expires_at_unix: lease.expires_at_unix,
+            reason: format!("granted for {}", lease.purpose),
+        })
+    }
+
+    /// Give a lease back (only the holder's own token may).
+    pub fn release_lease(
+        &self,
+        client_id: Option<&str>,
+        host: &str,
+    ) -> std::result::Result<bool, String> {
+        let Some(endpoint) = self
+            .config
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.host.eq_ignore_ascii_case(host.trim()))
+        else {
+            return Err(format!("host `{host}` is not under model rotation"));
+        };
+        bound_to_host(client_id, &endpoint.host)?;
+        self.ensure_leases_loaded();
+        let _guard = self.lease_lock.lock().map_err(|error| error.to_string())?;
+        let mut state = self.state.write().map_err(|error| error.to_string())?;
+        let removed = state
+            .leases
+            .remove(&endpoint.host.to_ascii_lowercase())
+            .is_some();
+        let leases = state.leases.clone();
+        drop(state);
+        if removed {
+            self.persist_leases(&leases);
+        }
+        Ok(removed)
     }
 
     /// May `host`'s endpoint restart now? `in_flight` is Gail's live request
@@ -830,16 +1026,26 @@ mod tests {
     }
 
     fn runtime(base: &str, dir: &Path) -> Arc<ModelRotationRuntime> {
+        runtime_with(base, dir, |_| {})
+    }
+
+    fn runtime_with(
+        base: &str,
+        dir: &Path,
+        adjust: impl FnOnce(&mut ModelRotationConfig),
+    ) -> Arc<ModelRotationRuntime> {
         let mut rotation = test_config(base);
         rotation.plan_path = dir.join("plan.json").display().to_string();
         rotation.status_dir = dir.join("status").display().to_string();
         rotation.catalog_cache_path = dir.join("catalog.json").display().to_string();
+        rotation.lease_path = dir.join("leases.json").display().to_string();
         rotation.endpoints = vec![
             endpoint("qc00", "cpu", 33.0, "qwen3.5:9b"),
             endpoint("qc02", "cpu", 19.0, "qwen3.5:9b"),
             endpoint("n1sdp", "deep", 30.0, "qwen3.8:27b"),
         ];
         rotation.endpoints[2].unique_tier = true;
+        adjust(&mut rotation);
         let mut providers = vec![
             profile("LlamaCppQC00", "qc00", "qwen3.5:9b", 0.05),
             profile("LlamaCppQC02", "qc02", "qwen3.5:9b", 0.05),
@@ -1066,7 +1272,10 @@ mod tests {
         assert_eq!(qc02.budget.basis.ram, planner::Basis::Measured);
         // ...but it does lower it when the host has less than configured.
         runtime
-            .accept_status(None, reported("qc00", 6.0, 20.0, 10.0))
+            .accept_status(
+                Some("model-rotator-qc00"),
+                reported("qc00", 6.0, 20.0, 10.0),
+            )
             .unwrap();
         let lowered = runtime.replan_and_publish().unwrap();
         assert_eq!(lowered.host("qc00").unwrap().budget.ram_gib, 12.0);
@@ -1086,7 +1295,140 @@ mod tests {
         );
         let mut old = reported("qc02", 1.0, 1.0, 1.0);
         old.schema = "gail.model-rotation.status/v0".to_string();
-        assert!(runtime.accept_status(None, old).is_err());
+        assert!(
+            runtime
+                .accept_status(Some("model-rotator-qc02"), old)
+                .is_err()
+        );
+        // Unbound or shared tokens never report for a host.
+        for client in [None, Some("test"), Some("model-rotator-")] {
+            assert!(
+                runtime
+                    .accept_status(client, reported("qc02", 1.0, 1.0, 1.0))
+                    .is_err(),
+                "{client:?}"
+            );
+        }
+    }
+
+    /// Finding 9: after a restart the first plan (a GET or a report before
+    /// the first tick) is made with the status files, not without them.
+    #[test]
+    fn statuses_are_loaded_before_the_first_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = runtime("http://127.0.0.1:9", dir.path());
+        first.set_catalog(crate::model_rotation::planner::tests::qwen4_catalog());
+        first
+            .accept_status(
+                Some("model-rotator-qc00"),
+                reported("qc00", 6.0, 20.0, 10.0),
+            )
+            .unwrap();
+        // A restarted Gail: nothing in memory, no tick yet.
+        let restarted = runtime("http://127.0.0.1:9", dir.path());
+        restarted.set_catalog(crate::model_rotation::planner::tests::qwen4_catalog());
+        let plan = restarted.replan_and_publish().unwrap();
+        let qc00 = plan.host("qc00").unwrap();
+        assert_eq!(qc00.budget.basis.ram, planner::Basis::Measured);
+        assert_eq!(qc00.budget.ram_gib, 12.0);
+        // A report from another host first also sees qc00's file.
+        let restarted = runtime("http://127.0.0.1:9", dir.path());
+        restarted.set_catalog(crate::model_rotation::planner::tests::qwen4_catalog());
+        restarted
+            .accept_status(
+                Some("model-rotator-qc02"),
+                reported("qc02", 6.0, 20.0, 100.0),
+            )
+            .unwrap();
+        let plan = restarted.replan_and_publish().unwrap();
+        assert_eq!(plan.host("qc00").unwrap().budget.ram_gib, 12.0);
+    }
+
+    /// Made-routine finding c: at most one host per tier rotates at a time
+    /// and the big advisor never with another advisor host; leases persist
+    /// across restarts and need the host's own token.
+    #[test]
+    fn leases_keep_tiers_and_the_advisor_pool_covered() {
+        use crate::model_rotation::AdvisorRole;
+        let dir = tempfile::tempdir().unwrap();
+        let roles = |rotation: &mut ModelRotationConfig| {
+            rotation.policy.lease.max_concurrent = 4;
+            rotation.endpoints[0].advisor = AdvisorRole::Member; // qc00
+            rotation.endpoints[2].advisor = AdvisorRole::Primary; // n1sdp
+        };
+        let first = runtime_with("http://127.0.0.1:9", dir.path(), roles);
+        let take = |runtime: &ModelRotationRuntime, host: &str| {
+            runtime
+                .acquire_lease(Some(&format!("model-rotator-{host}")), host, "canary")
+                .unwrap()
+        };
+        assert!(take(&first, "qc00").granted);
+        let same_tier = take(&first, "qc02");
+        assert!(!same_tier.granted);
+        assert_eq!(same_tier.holders, vec!["qc00".to_string()]);
+        assert!(
+            same_tier.reason.contains("same tier"),
+            "{}",
+            same_tier.reason
+        );
+        let advisor = take(&first, "n1sdp");
+        assert!(
+            !advisor.granted,
+            "the big advisor waits for qc00 (an advisor)"
+        );
+        assert!(advisor.reason.contains("advisor"), "{}", advisor.reason);
+        assert!(take(&first, "qc00").granted, "the holder renews");
+        // Other tokens cannot take or give back a host's lease.
+        assert!(
+            first
+                .acquire_lease(Some("model-rotator-qc00"), "qc02", "swap")
+                .is_err()
+        );
+        assert!(first.acquire_lease(Some("test"), "qc02", "swap").is_err());
+        assert!(
+            first
+                .release_lease(Some("model-rotator-qc02"), "qc00")
+                .is_err()
+        );
+        // Persisted: a restarted Gail still sees qc00's lease.
+        let restarted = runtime_with("http://127.0.0.1:9", dir.path(), roles);
+        assert!(!take(&restarted, "qc02").granted);
+        assert!(
+            restarted
+                .release_lease(Some("model-rotator-qc00"), "qc00")
+                .unwrap()
+        );
+        assert!(take(&restarted, "n1sdp").granted);
+        assert!(
+            !take(&restarted, "qc00").granted,
+            "advisor with the big advisor"
+        );
+        assert!(
+            take(&restarted, "qc02").granted,
+            "not an advisor, other tier"
+        );
+        // The default allows one host at a time, whatever the tiers.
+        let dir = tempfile::tempdir().unwrap();
+        let single = runtime("http://127.0.0.1:9", dir.path());
+        assert!(take(&single, "qc02").granted);
+        let full = take(&single, "n1sdp");
+        assert!(!full.granted);
+        assert!(full.reason.contains("limit"), "{}", full.reason);
+        // Expired leases are dropped.
+        let expired = RotationLease {
+            host: "qc02".to_string(),
+            tier: "cpu".to_string(),
+            expires_at_unix: 1,
+            ..RotationLease::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("leases.json"),
+            serde_json::to_vec(&BTreeMap::from([("qc02".to_string(), expired)])).unwrap(),
+        )
+        .unwrap();
+        let after_expiry = runtime("http://127.0.0.1:9", dir.path());
+        assert!(take(&after_expiry, "qc00").granted);
     }
 
     #[test]
@@ -1095,13 +1437,22 @@ mod tests {
         let runtime = runtime("http://127.0.0.1:9", dir.path());
         runtime.set_catalog(crate::model_rotation::planner::tests::qwen4_catalog());
         runtime
-            .accept_status(None, reported("qc00", 0.2, 100.0, 30.0))
+            .accept_status(
+                Some("model-rotator-qc00"),
+                reported("qc00", 0.2, 100.0, 30.0),
+            )
             .unwrap();
         runtime
-            .accept_status(None, reported("qc02", 6.0, 20.0, 30.0))
+            .accept_status(
+                Some("model-rotator-qc02"),
+                reported("qc02", 6.0, 20.0, 30.0),
+            )
             .unwrap();
         runtime
-            .accept_status(None, reported("n1sdp", 28.0, 180.0, 30.0))
+            .accept_status(
+                Some("model-rotator-n1sdp"),
+                reported("n1sdp", 28.0, 180.0, 30.0),
+            )
             .unwrap();
         let plan = runtime.replan_and_publish().unwrap();
         assert!(!plan.host("qc00").unwrap().routing.as_ref().unwrap().usable);

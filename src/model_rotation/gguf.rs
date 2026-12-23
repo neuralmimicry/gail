@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 
 const MAX_STRING_BYTES: u64 = 1 << 20;
 const MAX_KV: u64 = 100_000;
+/// Arrays nested deeper than this are rejected (real files nest at most
+/// one level; a crafted header must not exhaust the stack or memory).
+const MAX_ARRAY_DEPTH: usize = 8;
 
 fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
     let mut buffer = [0u8; 4];
@@ -64,28 +67,46 @@ fn scalar_size(value_type: u32) -> Option<u64> {
     }
 }
 
+/// Skip one metadata value without recursion: nested arrays are walked
+/// with an explicit stack of (element type, elements left).
 fn skip_value(reader: &mut impl Read, value_type: u32) -> io::Result<()> {
-    if let Some(size) = scalar_size(value_type) {
-        return skip(reader, size);
-    }
-    match value_type {
-        8 => {
-            let length = read_u64(reader)?;
-            skip(reader, length)
-        }
-        9 => {
-            let element_type = read_u32(reader)?;
-            let count = read_u64(reader)?;
-            if let Some(size) = scalar_size(element_type) {
-                skip(reader, size.saturating_mul(count))
+    let mut stack: Vec<(u32, u64)> = Vec::new();
+    let mut next = Some(value_type);
+    loop {
+        if let Some(value_type) = next.take() {
+            if let Some(size) = scalar_size(value_type) {
+                skip(reader, size)?;
             } else {
-                for _ in 0..count {
-                    skip_value(reader, element_type)?;
+                match value_type {
+                    8 => {
+                        let length = read_u64(reader)?;
+                        skip(reader, length)?;
+                    }
+                    9 => {
+                        let element_type = read_u32(reader)?;
+                        let count = read_u64(reader)?;
+                        if let Some(size) = scalar_size(element_type) {
+                            skip(reader, size.saturating_mul(count))?;
+                        } else if stack.len() >= MAX_ARRAY_DEPTH {
+                            return Err(invalid("GGUF arrays nested too deeply"));
+                        } else {
+                            stack.push((element_type, count));
+                        }
+                    }
+                    _ => return Err(invalid("unknown GGUF value type")),
                 }
-                Ok(())
             }
         }
-        _ => Err(invalid("unknown GGUF value type")),
+        match stack.last_mut() {
+            None => return Ok(()),
+            Some((_, 0)) => {
+                stack.pop();
+            }
+            Some((element_type, left)) => {
+                *left -= 1;
+                next = Some(*element_type);
+            }
+        }
     }
 }
 
@@ -260,41 +281,49 @@ fn integer_value(cursor: &mut Cursor<'_>, value_type: u32) -> Result<Option<i64>
     })
 }
 
+/// [`skip_value`] over a byte prefix (iterative, depth-limited).
 fn skip_cursor_value(cursor: &mut Cursor<'_>, value_type: u32) -> Step<()> {
-    if let Some(size) = scalar_size(value_type) {
-        return match cursor.take(size) {
-            Ok(_) => Step::Value(()),
-            Err(Truncated) => Step::Truncated,
-        };
-    }
-    match value_type {
-        8 => match cursor
-            .u64()
-            .and_then(|length| cursor.take(length).map(|_| ()))
-        {
-            Ok(()) => Step::Value(()),
-            Err(Truncated) => Step::Truncated,
-        },
-        9 => {
-            let (element_type, count) = match cursor.u32().and_then(|t| Ok((t, cursor.u64()?))) {
-                Ok(pair) => pair,
-                Err(Truncated) => return Step::Truncated,
-            };
-            if let Some(size) = scalar_size(element_type) {
-                return match cursor.take(size.saturating_mul(count)) {
-                    Ok(_) => Step::Value(()),
-                    Err(Truncated) => Step::Truncated,
-                };
-            }
-            for _ in 0..count {
-                match skip_cursor_value(cursor, element_type) {
-                    Step::Value(()) => {}
-                    other => return other,
+    let mut stack: Vec<(u32, u64)> = Vec::new();
+    let mut next = Some(value_type);
+    loop {
+        if let Some(value_type) = next.take() {
+            let step = if let Some(size) = scalar_size(value_type) {
+                cursor.take(size).map(|_| ())
+            } else {
+                match value_type {
+                    8 => cursor
+                        .u64()
+                        .and_then(|length| cursor.take(length).map(|_| ())),
+                    9 => match cursor.u32().and_then(|t| Ok((t, cursor.u64()?))) {
+                        Ok((element_type, count)) => {
+                            if let Some(size) = scalar_size(element_type) {
+                                cursor.take(size.saturating_mul(count)).map(|_| ())
+                            } else if stack.len() >= MAX_ARRAY_DEPTH {
+                                return Step::Invalid("GGUF arrays nested too deeply");
+                            } else {
+                                stack.push((element_type, count));
+                                Ok(())
+                            }
+                        }
+                        Err(Truncated) => Err(Truncated),
+                    },
+                    _ => return Step::Invalid("unknown GGUF value type"),
                 }
+            };
+            if step.is_err() {
+                return Step::Truncated;
             }
-            Step::Value(())
         }
-        _ => Step::Invalid("unknown GGUF value type"),
+        match stack.last_mut() {
+            None => return Step::Value(()),
+            Some((_, 0)) => {
+                stack.pop();
+            }
+            Some((element_type, left)) => {
+                *left -= 1;
+                next = Some(*element_type);
+            }
+        }
     }
 }
 
@@ -433,6 +462,109 @@ pub struct TensorClasses {
     pub expert_used_count: Option<u32>,
     /// Rows of the lazy tables read per token (PLE: heads x (n-gram - 1)).
     pub lazy_rows_per_token: Option<u32>,
+    /// KV cache and recurrent-state geometry, when the header gives it.
+    pub kv: Option<KvGeometry>,
+    /// [`CLASSES_VERSION`] of the classifier that produced these classes.
+    pub version: u32,
+}
+
+/// Bump when [`classify`] learns something new, so cached classes are
+/// re-read from the headers.
+pub const CLASSES_VERSION: u32 = 2;
+
+/// What the KV cache and the recurrent state cost per token / sequence.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct KvGeometry {
+    /// Layers with full attention (each holds K and V for every token).
+    pub attention_layers: u32,
+    pub head_count_kv: u32,
+    pub key_length: u32,
+    pub value_length: u32,
+    /// Sparse-attention indexer keys per attention layer and token.
+    pub indexer_key_length: u32,
+    /// Recurrent (linear-attention / SSM) layers and the f32 state each
+    /// holds per sequence.
+    pub recurrent_layers: u32,
+    pub recurrent_state_bytes_per_layer: u64,
+}
+
+/// Bytes per element of a llama.cpp KV cache type (`-ctk` / `-ctv`).
+pub fn cache_type_bytes(cache_type: Option<&str>) -> f64 {
+    match cache_type
+        .unwrap_or("f16")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "f32" => 4.0,
+        "q8_0" => 34.0 / 32.0,
+        "q5_0" => 22.0 / 32.0,
+        "q5_1" => 24.0 / 32.0,
+        "q4_0" | "iq4_nl" => 18.0 / 32.0,
+        "q4_1" => 20.0 / 32.0,
+        _ => 2.0,
+    }
+}
+
+impl KvGeometry {
+    /// KV cache plus recurrent state for `ctx` tokens over `parallel`
+    /// sequences, bytes (llama-server allocates the whole `-c` up front).
+    pub fn bytes(&self, ctx: u32, parallel: u32, k_bytes: f64, v_bytes: f64) -> f64 {
+        let per_token = self.attention_layers as f64
+            * (self.head_count_kv as f64
+                * (self.key_length as f64 * k_bytes + self.value_length as f64 * v_bytes)
+                + self.indexer_key_length as f64 * k_bytes);
+        per_token * ctx as f64
+            + self.recurrent_layers as f64
+                * self.recurrent_state_bytes_per_layer as f64
+                * parallel.max(1) as f64
+    }
+
+    /// From a header's integer metadata (`None` when the attention shape is
+    /// missing, e.g. per-layer arrays this reader does not keep).
+    pub fn from_header(meta: &GgufHeader) -> Option<Self> {
+        let positive = |key: &str| {
+            meta.arch_int(key)
+                .filter(|value| *value > 0)
+                .and_then(|value| u32::try_from(value).ok())
+        };
+        let blocks = positive("block_count")?;
+        let head_count_kv =
+            positive("attention.head_count_kv").or(positive("attention.head_count"))?;
+        let head_dim = positive("embedding_length")
+            .zip(positive("attention.head_count"))
+            .map(|(embedding, heads)| embedding / heads);
+        let key_length = positive("attention.key_length").or(head_dim)?;
+        let value_length = positive("attention.value_length").unwrap_or(key_length);
+        // Hybrid models (Qwen3-Next style): every `full_attention_interval`th
+        // layer attends; the others carry recurrent state.
+        let interval = positive("full_attention_interval").unwrap_or(1).max(1);
+        let attention_layers = if interval > 1 {
+            (blocks / interval).max(1)
+        } else {
+            blocks
+        };
+        let recurrent_layers = blocks - attention_layers;
+        let recurrent_state_bytes_per_layer = if recurrent_layers > 0 {
+            let inner = positive("ssm.inner_size").unwrap_or(0) as u64;
+            let state = positive("ssm.state_size").unwrap_or(0) as u64;
+            let groups = positive("ssm.group_count").unwrap_or(1) as u64;
+            let kernel = positive("ssm.conv_kernel").unwrap_or(4) as u64;
+            (inner * state + kernel.saturating_sub(1) * (inner + 2 * groups * state)) * 4
+        } else {
+            0
+        };
+        Some(Self {
+            attention_layers,
+            head_count_kv,
+            key_length,
+            value_length,
+            indexer_key_length: positive("attention.indexer.key_length").unwrap_or(0),
+            recurrent_layers,
+            recurrent_state_bytes_per_layer,
+        })
+    }
 }
 
 impl TensorClasses {
@@ -487,7 +619,10 @@ pub fn classify(
 ) -> TensorClasses {
     let experts = compile(expert_patterns);
     let lazy = compile(lazy_patterns);
-    let mut classes = TensorClasses::default();
+    let mut classes = TensorClasses {
+        version: CLASSES_VERSION,
+        ..TensorClasses::default()
+    };
     let first_with_arch = headers.iter().find(|header| header.architecture.is_some());
     if let Some(meta) = first_with_arch {
         classes.architecture = meta.architecture.clone();
@@ -505,6 +640,7 @@ pub fn classify(
             classes.lazy_rows_per_token =
                 Some(heads.saturating_mul(ngram.saturating_sub(1).max(1)));
         }
+        classes.kv = KvGeometry::from_header(meta);
     }
     let mut expert_layers = BTreeSet::new();
     for tensor in headers.iter().flat_map(|header| header.tensors.iter()) {
@@ -674,8 +810,20 @@ pub(crate) fn synthetic_gguf_tensors(
 /// 10.7 GiB, dense 1.8 GiB, output and embedding 0.5 GiB each).
 #[cfg(test)]
 pub(crate) fn qwen4_q4km_shard_headers() -> [Vec<u8>; 3] {
+    // Integer keys as in the real header (read 23 December 2026).
     let ints = [
         ("block_count", 40),
+        ("embedding_length", 2048),
+        ("attention.head_count", 16),
+        ("attention.head_count_kv", 2),
+        ("attention.key_length", 256),
+        ("attention.value_length", 256),
+        ("attention.indexer.key_length", 128),
+        ("full_attention_interval", 4),
+        ("ssm.conv_kernel", 4),
+        ("ssm.state_size", 128),
+        ("ssm.group_count", 16),
+        ("ssm.inner_size", 4096),
         ("expert_count", 256),
         ("expert_used_count", 8),
         ("ple.heads_per_ngram", 8),
@@ -810,6 +958,17 @@ mod tests {
         // "3B active": about 3 GiB per token of a 30 GiB file.
         let active = gib(classes.active_bytes_per_token() as u64);
         assert!((2.5..3.5).contains(&active), "{active}");
+        // Hybrid attention: 10 of 40 layers hold KV (2 heads x 256 + 256,
+        // plus the 128-wide indexer key); 30 carry recurrent state.
+        let kv = classes.kv.as_ref().unwrap();
+        assert_eq!(kv.attention_layers, 10);
+        assert_eq!(kv.recurrent_layers, 30);
+        let per_token = kv.bytes(1, 0, 2.0, 2.0) - kv.bytes(0, 0, 2.0, 2.0);
+        assert_eq!(per_token, 10.0 * (2.0 * 512.0 * 2.0 + 128.0 * 2.0));
+        // At -c 32768 the KV cache is about 0.7 GiB, not a fixed 2 GiB.
+        let at_32k = gib(kv.bytes(32768, 1, 2.0, 2.0) as u64);
+        assert!((0.65..0.8).contains(&at_32k), "{at_32k}");
+        assert_eq!(classes.version, CLASSES_VERSION);
     }
 
     #[test]
@@ -831,6 +990,72 @@ mod tests {
         assert!(!header.complete && header.reached_tokenizer && header.sufficient());
         assert_eq!(header.arch_int("expert_count"), Some(256));
         assert!(parse_header(b"NOPE....").is_err());
+    }
+
+    /// `depth` arrays nested in each other (array of array of ... of u8).
+    fn nested_array_value(depth: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for _ in 0..depth {
+            bytes.extend(9u32.to_le_bytes()); // element type: array
+            bytes.extend(1u64.to_le_bytes()); // one element
+        }
+        bytes.extend(0u32.to_le_bytes()); // innermost: u8 elements
+        bytes.extend(0u64.to_le_bytes());
+        bytes
+    }
+
+    fn gguf_with_value(value_type: u32, value: &[u8]) -> Vec<u8> {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(2u64.to_le_bytes());
+        let key = |bytes: &mut Vec<u8>, key: &str| {
+            bytes.extend((key.len() as u64).to_le_bytes());
+            bytes.extend(key.as_bytes());
+        };
+        key(&mut bytes, "x.nested");
+        bytes.extend(value_type.to_le_bytes());
+        bytes.extend(value);
+        key(&mut bytes, "general.architecture");
+        bytes.extend(8u32.to_le_bytes());
+        bytes.extend(4u64.to_le_bytes());
+        bytes.extend(b"test");
+        bytes
+    }
+
+    #[test]
+    fn nested_arrays_are_skipped_without_recursion_and_depth_limited() {
+        // Arrays of arrays of strings (real files nest one level).
+        let mut outer = Vec::new();
+        outer.extend(9u32.to_le_bytes()); // outer elements are arrays
+        outer.extend(2u64.to_le_bytes());
+        for words in [["a", "bc"], ["d", "ef"]] {
+            outer.extend(8u32.to_le_bytes());
+            outer.extend(2u64.to_le_bytes());
+            for word in words {
+                outer.extend((word.len() as u64).to_le_bytes());
+                outer.extend(word.as_bytes());
+            }
+        }
+        let ok = gguf_with_value(9, &outer);
+        assert_eq!(
+            read_architecture_from(&mut ok.as_slice())
+                .unwrap()
+                .as_deref(),
+            Some("test")
+        );
+        assert_eq!(
+            parse_header(&ok).unwrap().architecture.as_deref(),
+            Some("test")
+        );
+        // Shallow nesting is fine; a crafted header nested a million levels
+        // deep (12 bytes a level) is rejected, not a stack overflow.
+        let shallow = gguf_with_value(9, &nested_array_value(MAX_ARRAY_DEPTH - 1));
+        assert!(parse_header(&shallow).is_ok());
+        assert!(read_architecture_from(&mut shallow.as_slice()).is_ok());
+        let deep = gguf_with_value(9, &nested_array_value(1_000_000));
+        assert!(parse_header(&deep).is_err());
+        assert!(read_architecture_from(&mut deep.as_slice()).is_err());
     }
 
     #[test]

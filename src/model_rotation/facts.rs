@@ -122,6 +122,8 @@ pub struct ServedFacts {
     /// Mapped file pages (mmap'd weights resident in page cache).
     pub rss_file_gib: Option<f64>,
     pub vram_gib: Option<f64>,
+    /// `--model` of the running process (never cleaned up).
+    pub model_path: Option<String>,
     /// Lifetime averages from llama-server `/metrics`.
     pub generation_tps: Option<f64>,
     pub prompt_tps: Option<f64>,
@@ -137,6 +139,159 @@ impl ServedFacts {
             (rss, vram) => Some(rss.unwrap_or(0.0) + vram.unwrap_or(0.0)),
         }
     }
+}
+
+/// The production shape the KV cache is sized for (`-c`, `--parallel`,
+/// `-ctk` / `-ctv` of the executor's `serve_args`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ServeShape {
+    pub ctx_size: Option<u32>,
+    pub parallel: Option<u32>,
+    pub cache_type_k: Option<String>,
+    pub cache_type_v: Option<String>,
+}
+
+/// Read the KV-relevant flags from llama-server arguments.
+/// `--model` / `-m` of a llama-server command line.
+pub fn parse_model_arg(args: &[String]) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(value) = arg.strip_prefix("--model=") {
+            return Some(value.to_string());
+        }
+        if arg == "--model" || arg == "-m" {
+            return iter.next().cloned();
+        }
+    }
+    None
+}
+
+/// NUL-separated `/proc/<pid>/cmdline`.
+pub fn parse_cmdline(raw: &[u8]) -> Vec<String> {
+    raw.split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .take(512)
+        .map(|part| String::from_utf8_lossy(part).to_string())
+        .collect()
+}
+
+pub fn parse_serve_shape(args: &[String]) -> ServeShape {
+    let mut shape = ServeShape::default();
+    let mut iter = args.iter().map(String::as_str).peekable();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with('-') => (flag, Some(value)),
+            _ => (arg, None),
+        };
+        let mut value = || {
+            inline
+                .map(str::to_string)
+                .or_else(|| iter.next().map(str::to_string))
+        };
+        match flag {
+            "-c" | "--ctx-size" => {
+                // `-c 0` means "the model's training context": unknown here.
+                shape.ctx_size = value()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .filter(|ctx| *ctx > 0);
+            }
+            "-np" | "--parallel" => {
+                shape.parallel = value()
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .filter(|parallel| *parallel > 0)
+                    .and_then(|parallel| u32::try_from(parallel).ok());
+            }
+            "-ctk" | "--cache-type-k" => shape.cache_type_k = value(),
+            "-ctv" | "--cache-type-v" => shape.cache_type_v = value(),
+            _ => {}
+        }
+    }
+    shape
+}
+
+/// Marker the executor writes into every model directory it manages.
+pub const MANAGED_MARKER: &str = ".gail-model-rotation";
+
+/// One `<models_dir>/<repo>/<revision>` directory of downloaded files.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StoredModel {
+    pub repo: String,
+    pub revision: String,
+    /// Bytes on disk per file (`.part` downloads counted under their final
+    /// name).
+    pub files: BTreeMap<String, u64>,
+    /// Written by the executor (only such directories are ever removed).
+    pub managed: bool,
+    /// When the plan last wanted it (the marker's modification time).
+    pub wanted_unix: Option<u64>,
+}
+
+impl StoredModel {
+    pub fn bytes(&self) -> u64 {
+        self.files.values().sum()
+    }
+}
+
+/// The executor's model directories under `models_dir`.
+pub fn scan_stored(models_dir: &Path) -> Vec<StoredModel> {
+    fn walk(root: &Path, dir: &Path, depth: u32, files: &mut BTreeMap<String, u64>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.is_dir() && depth < 3 {
+                walk(root, &entry.path(), depth + 1, files);
+            } else if meta.is_file() && files.len() < 128 {
+                let Ok(relative) = entry.path().strip_prefix(root).map(Path::to_path_buf) else {
+                    continue;
+                };
+                let name = relative.to_string_lossy().to_string();
+                if name.ends_with(".sha256") || name == MANAGED_MARKER {
+                    continue;
+                }
+                let name = name.strip_suffix(".part").unwrap_or(&name).to_string();
+                *files.entry(name).or_insert(0) += meta.len();
+            }
+        }
+    }
+    let mut stored = Vec::new();
+    let Ok(repos) = fs::read_dir(models_dir) else {
+        return stored;
+    };
+    for repo in repos.flatten() {
+        let repo_name = repo.file_name().to_string_lossy().to_string();
+        if !repo_name.contains("__") || !repo.path().is_dir() {
+            continue;
+        }
+        let Ok(revisions) = fs::read_dir(repo.path()) else {
+            continue;
+        };
+        for revision in revisions.flatten() {
+            if stored.len() >= 64 || !revision.path().is_dir() {
+                continue;
+            }
+            let dir = revision.path();
+            let mut files = BTreeMap::new();
+            walk(&dir, &dir, 0, &mut files);
+            let marker = fs::metadata(dir.join(MANAGED_MARKER)).ok();
+            stored.push(StoredModel {
+                repo: repo_name.replace("__", "/"),
+                revision: revision.file_name().to_string_lossy().to_string(),
+                files,
+                managed: marker.is_some(),
+                wanted_unix: marker
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|elapsed| elapsed.as_secs()),
+            });
+        }
+    }
+    stored
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -155,6 +310,11 @@ pub struct HostFacts {
     pub cpu: CpuFacts,
     pub llama_cpp: LlamaCppFacts,
     pub current: Option<ServedFacts>,
+    /// What production will run with (sizes the KV cache).
+    pub serve: Option<ServeShape>,
+    /// Model files already under `models_dir` (count towards a candidate's
+    /// disk need).
+    pub stored: Vec<StoredModel>,
 }
 
 impl HostFacts {
@@ -185,6 +345,12 @@ impl HostFacts {
         };
         gib(&mut self.mem_total_gib);
         gib(&mut self.mem_available_gib);
+        // Nothing can be more available than installed.
+        if let (Some(total), Some(available)) = (self.mem_total_gib, self.mem_available_gib)
+            && available > total
+        {
+            self.mem_available_gib = Some(total);
+        }
         gib(&mut self.swap_free_gib);
         gib(&mut self.disk_free_gib);
         if let Some(cgroup) = self.cgroup.as_mut() {
@@ -230,6 +396,40 @@ impl HostFacts {
             current.models.truncate(16);
             for model in &mut current.models {
                 truncate(model, 200);
+            }
+            if let Some(path) = current.model_path.as_mut() {
+                truncate(path, 512);
+            }
+            if let Some(total) = self.mem_total_gib {
+                for value in [
+                    &mut current.rss_gib,
+                    &mut current.rss_anon_gib,
+                    &mut current.rss_file_gib,
+                ] {
+                    *value = value.map(|value| value.min(total));
+                }
+            }
+        }
+        if let Some(serve) = self.serve.as_mut() {
+            serve.ctx_size = serve.ctx_size.filter(|ctx| *ctx <= 1 << 24);
+            serve.parallel = serve.parallel.filter(|parallel| *parallel <= 1024);
+            for value in [&mut serve.cache_type_k, &mut serve.cache_type_v]
+                .into_iter()
+                .flatten()
+            {
+                truncate(value, 16);
+            }
+        }
+        self.stored.truncate(64);
+        for stored in &mut self.stored {
+            truncate(&mut stored.repo, 200);
+            truncate(&mut stored.revision, 64);
+            if stored.files.len() > 128 || stored.files.keys().any(|name| name.len() > 256) {
+                stored.files = std::mem::take(&mut stored.files)
+                    .into_iter()
+                    .filter(|(name, _)| name.len() <= 256)
+                    .take(128)
+                    .collect();
             }
         }
     }
@@ -640,6 +840,8 @@ pub struct FactsRequest {
     pub nvidia_smi: String,
     /// Architectures to look up in the llama.cpp build.
     pub architectures: Vec<String>,
+    /// The production `serve_args` (their `-c` / `--parallel` size the KV).
+    pub serve_args: Vec<String>,
 }
 
 /// The unit's cgroup and the tightest memory limits along its ancestry.
@@ -762,6 +964,13 @@ pub fn collect(request: &FactsRequest) -> HostFacts {
                 .map(|known| (arch.clone(), known))
         })
         .collect();
+    // The running unit's own command line is the production shape; the
+    // configured serve_args only stand in while it is down.
+    let cmdline = request
+        .main_pid
+        .and_then(|pid| fs::read(proc_root.join(format!("{pid}/cmdline"))).ok())
+        .map(|raw| parse_cmdline(&raw))
+        .filter(|args| !args.is_empty());
     let current = request.main_pid.map(|pid| {
         let (rss_gib, rss_anon_gib, rss_file_gib) = parse_proc_status(
             &fs::read_to_string(proc_root.join(format!("{pid}/status"))).unwrap_or_default(),
@@ -772,9 +981,14 @@ pub fn collect(request: &FactsRequest) -> HostFacts {
             rss_anon_gib,
             rss_file_gib,
             vram_gib: apps.get(&pid).copied(),
+            model_path: cmdline.as_deref().and_then(parse_model_arg),
             ..ServedFacts::default()
         }
     });
+    let serve = match cmdline.as_deref() {
+        Some(args) => parse_serve_shape(args),
+        None => parse_serve_shape(&request.serve_args),
+    };
     let mut facts = HostFacts {
         measured_at: now_rfc3339(),
         measured_at_unix: now,
@@ -800,6 +1014,8 @@ pub fn collect(request: &FactsRequest) -> HostFacts {
             architectures,
         },
         current,
+        serve: Some(serve),
+        stored: scan_stored(models_dir),
     };
     facts.sanitize();
     facts
@@ -808,6 +1024,80 @@ pub fn collect(request: &FactsRequest) -> HostFacts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_shape_comes_from_the_production_arguments() {
+        let args: Vec<String> = [
+            "--port",
+            "18080",
+            "-c",
+            "32768",
+            "--parallel",
+            "2",
+            "-ctk",
+            "q8_0",
+            "--cache-type-v=q8_0",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        let shape = parse_serve_shape(&args);
+        assert_eq!(shape.ctx_size, Some(32768));
+        assert_eq!(shape.parallel, Some(2));
+        assert_eq!(shape.cache_type_k.as_deref(), Some("q8_0"));
+        assert_eq!(shape.cache_type_v.as_deref(), Some("q8_0"));
+        // `-c 0` (training context) and `--parallel -1` (auto) are unknown.
+        let auto = parse_serve_shape(&["-c".into(), "0".into(), "-np".into(), "-1".into()]);
+        assert_eq!(auto, ServeShape::default());
+        // The running unit's command line (NUL-separated) is the source.
+        let cmdline = parse_cmdline(b"/opt/llama/llama-server\0--model\0/srv/m/a.gguf\0-c\08192\0");
+        assert_eq!(parse_model_arg(&cmdline).as_deref(), Some("/srv/m/a.gguf"));
+        assert_eq!(parse_serve_shape(&cmdline).ctx_size, Some(8192));
+        assert_eq!(
+            parse_model_arg(&["--model=/x.gguf".to_string()]).as_deref(),
+            Some("/x.gguf")
+        );
+    }
+
+    #[test]
+    fn stored_models_count_partial_downloads_and_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let revision = dir.path().join("ggml-org__Qwen4-GGUF/rev1");
+        fs::create_dir_all(revision.join("Q8_0")).unwrap();
+        fs::write(revision.join("Q4-00001-of-00002.gguf"), vec![0u8; 100]).unwrap();
+        fs::write(revision.join("Q4-00002-of-00002.gguf.part"), vec![0u8; 40]).unwrap();
+        fs::write(revision.join("Q4-00001-of-00002.gguf.sha256"), b"ab\n").unwrap();
+        fs::write(revision.join("Q8_0/big.gguf"), vec![0u8; 7]).unwrap();
+        fs::write(revision.join(MANAGED_MARKER), b"{}").unwrap();
+        // Not the executor's layout: ignored.
+        fs::write(dir.path().join("qwen3.5-9b.gguf"), vec![0u8; 9]).unwrap();
+        let stored = scan_stored(dir.path());
+        assert_eq!(stored.len(), 1);
+        let model = &stored[0];
+        assert_eq!(model.repo, "ggml-org/Qwen4-GGUF");
+        assert_eq!(model.revision, "rev1");
+        assert!(model.managed && model.wanted_unix.is_some());
+        assert_eq!(model.files.get("Q4-00001-of-00002.gguf"), Some(&100));
+        assert_eq!(model.files.get("Q4-00002-of-00002.gguf"), Some(&40));
+        assert_eq!(model.files.get("Q8_0/big.gguf"), Some(&7));
+        assert_eq!(model.bytes(), 147);
+    }
+
+    #[test]
+    fn sanitize_never_reports_more_available_than_installed() {
+        let mut facts = HostFacts {
+            mem_total_gib: Some(64.0),
+            mem_available_gib: Some(65_000.0),
+            current: Some(ServedFacts {
+                rss_anon_gib: Some(60_000.0),
+                ..ServedFacts::default()
+            }),
+            ..HostFacts::default()
+        };
+        facts.sanitize();
+        assert_eq!(facts.mem_available_gib, Some(64.0));
+        assert_eq!(facts.current.unwrap().rss_anon_gib, Some(64.0));
+    }
 
     #[test]
     fn parses_proc_and_cgroup_text() {

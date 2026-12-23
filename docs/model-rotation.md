@@ -64,6 +64,7 @@ performant choice. In practice:
 | Planner | `serve` role, `planner.rs` | Builds each endpoint's capacity from fresh facts, falling back to configuration. It picks the newest-generation candidate that fits, records the placement, speed, intelligence, routing hint, build requirement and cross-family comparison, and labels where each figure came from. |
 | Plan | `plan_path` and `GET /v1/model-rotation/plan` | A versioned JSON contract, rewritten whenever its content changes. |
 | Gate | `GET /v1/model-rotation/gate?host=H` | Reports whether H's endpoint is idle and covered by a healthy peer in the same `tier`. |
+| Lease | `POST`/`DELETE /v1/model-rotation/lease` | Serialises canaries, swaps and incumbent evals across hosts (see [Leases](#leases)). |
 | Alias | `/v1/chat/completions` with model `qwen-latest` or `qwen` | Routes to the newest generation served by a healthy endpoint. See [Routing](#routing). |
 | Executor | each host, `gail --role model-rotator` (oneshot, systemd timer), `executor.rs` | Moves the local unit toward the plan, as far as the mode allows. |
 | Status | `<status_dir>/<host>.json` on the host, and `POST /v1/model-rotation/status` | Each run's state, facts, canary, eval baselines and failed candidates. Gail persists the reports to its own `status_dir` and replans from them. |
@@ -79,13 +80,25 @@ item.
 
 - **RAM budget.** Measured `MemAvailable`, plus the incumbent's anonymous RSS
   (freed by the swap; its page cache already counts as available), minus
-  `memory_headroom_gib`. A configured `ram_budget_gib` is a cap: a live report
-  can lower the budget but never raise it. The unit's cgroup limit caps it
-  too (page cache is charged to the cgroup).
+  `memory_headroom_gib`. When the unit is not running (no MainPID when the
+  facts were gathered), nothing is added: `MemAvailable` already holds that
+  memory. A configured `ram_budget_gib` is a cap: a live report can lower the
+  budget but never raise it. Without one, the budget never exceeds installed
+  memory minus the headroom, nor `policy.max_ram_budget_gib` (384). The
+  unit's cgroup limit caps it too (page cache is charged to the cgroup).
 - **VRAM budget.** Measured free VRAM, plus what the incumbent holds, minus
   `vram_reserve_gib` (0.5 by default; set more where the display or other jobs
   use the GPU, e.g. sm00 ≥ 4, sm01 ≥ 6). Capped by `vram_budget_gib`.
-- **Disk, storage, PCIe, CPU, llama.cpp build.** Measured; configuration is
+- **Disk.** Measured free space. Bytes of the candidate already on the host
+  (complete or `.part`, at the same repo and revision) count as allotted to
+  it, so a deferred swap does not turn the plan into a permanent Keep.
+- **KV cache.** Sized from the production context and sequences (the running
+  unit's own `-c` and `--parallel`, else `serve_args`, else the endpoint's
+  `ctx_size`/`parallel`, else `tiering.default_ctx_size` 16384 and
+  `default_parallel` 4) and the model's KV geometry from the GGUF header (see
+  [MoE-aware fit](#moe-aware-fit)). `-ctk`/`-ctv` cache types are honoured.
+  Without a header the `kv_cache_gib` allowance applies.
+- **Storage, PCIe, CPU, llama.cpp build.** Measured; configuration is
   the fallback (`storage`, `pcie_gbps`, `llama_cpp_build`, bandwidth and FLOP
   overrides on the endpoint).
 
@@ -128,6 +141,14 @@ The planner places them per tier:
    On a CPU host with a 30 GiB budget, Q4_K_M fits from NVMe (about 21 GiB
    resident, 12 GiB paged) but not from an HDD (33 GiB resident).
 
+The header also gives the KV geometry. Qwen4-35B-A3B has 40 blocks with
+full attention every 4th layer: 10 attention layers with 2 KV heads of 256
+(key and value) plus a 128-wide sparse-attention indexer key, and 30
+recurrent layers whose state is about 2.1 MiB per sequence. At f16 that is
+23 040 bytes per token, about 0.7 GiB at `-c 32768`, and 5.9 GiB at
+`-c 262144 --parallel 4`. Dense models without recurrent layers use
+`head_count_kv × (key_length + value_length)` on every layer.
+
 Speed estimates use the same placement:
 
 - **Generation:** the active bytes per token over the bandwidth of the tier
@@ -154,7 +175,9 @@ Estimates steer routing and arguments only; they never block an upgrade.
 Measurements replace the estimate's fit decision:
 
 - **A canary on this host:** its RSS and VRAM decide whether the model fits
-  here.
+  here. The canary runs at `-c 4096 --parallel 1`, so the planner adds the
+  production shape's extra KV cache (to VRAM when the dense tensors sit on
+  the GPU, else RAM).
 - **A `--no-mmap` canary on any host:** holds every weight, so its total
   stands in for the whole file on every host.
 - **Storage that does not page well:** the planner takes the larger of the
@@ -316,8 +339,8 @@ either side can hold rotation back.
 | Mode | Executor does |
 |---|---|
 | `plan_only` (default) | Measures and reports the host (facts), and reports `planned`. No downloads, no processes, no restarts, no requests to the production unit. |
-| `canary` | 1. Refreshes the incumbent's eval baseline if it is missing or stale (7 requests to the production unit).<br>2. Refuses a llama.cpp build that does not know the GGUF architecture, before downloading.<br>3. Checks disk space, including `disk_margin_gib`.<br>4. Downloads from a LAN mirror (`mirror_dirs/<repo>/<file>`) or the Hub. Downloads resume, are pinned to the revision and are sha256-verified.<br>5. Checks the downloaded file's architecture against the build again.<br>6. Starts a canary `llama-server` on `canary_port` with the plan's placement arguments. mmap is on where storage pages well; `--no-mmap` is used elsewhere. If production holds the VRAM the canary needs, it runs on the CPU (`-ngl 0`) as a functional check only.<br>7. Puts the canary through the eval set. A functional failure fails it; speed does not.<br>8. Records RSS (anonymous and file), VRAM, speeds, the eval and the routing usability. The production unit is never touched. |
-| `rotate` | Everything in `canary`, then:<br>1. Takes the shared service-hook lock (`/run/lock/swarmhpc-service-hook.lock`, non-blocking).<br>2. Requires Gail's gate to be open.<br>3. Writes the drop-in `/etc/systemd/system/<unit>.service.d/60-gail-model-rotation.conf`, which replaces `ExecStart` with the model, alias, `serve_args` and the plan's arguments.<br>4. Runs `daemon-reload` and `try-restart`.<br>5. Waits for `/health` and requires `/v1/models` to list the new alias.<br>6. Repeats the JSON check, or runs the full eval when there was no GPU-placed side-by-side canary.<br>7. On a functional failure, restores the previous drop-in, restarts and re-checks health (`rolled_back`). A slow but working model stays, with `usable: false`. |
+| `canary` | 0. Removes stranded downloads (see [Stranded downloads](#stranded-downloads)).<br>1. Refreshes the incumbent's eval baseline if it is missing or stale (7 requests to the production unit), only under the lease and while the endpoint is idle.<br>2. Refuses a llama.cpp build that does not know the GGUF architecture, before downloading.<br>3. Checks disk space, including `disk_margin_gib`.<br>4. Downloads from a LAN mirror (`mirror_dirs/<repo>/<file>`) or the Hub. Downloads resume, are pinned to the revision and are sha256-verified.<br>5. Checks the downloaded file's architecture against the build again.<br>6. Takes the rotation lease, then starts a canary `llama-server` on `canary_port` with the plan's placement arguments, only when `MemAvailable` minus production's file-backed resident set (its mmap'd weights) covers the estimate plus headroom. mmap is on where storage pages well; `--no-mmap` is used elsewhere. If production holds the VRAM the canary needs, it runs on the CPU as a functional check only: `-ngl 0`, `--device none` (builds that know it) and no visible CUDA/HIP devices, so it never creates a GPU context.<br>7. Puts the canary through the eval set. A functional failure fails it; speed does not. Requests that time out or fail in transport are unanswered, not wrong: a verdict that depends on them is `canary_inconclusive` (retried, never a failure record).<br>8. Records RSS (anonymous and file), VRAM, speeds, the eval and the routing usability. The production unit is never touched. |
+| `rotate` | Everything in `canary`, then:<br>1. Takes the shared service-hook lock (`/run/lock/swarmhpc-service-hook.lock`, non-blocking).<br>2. Requires Gail's gate to be open and the rotation lease.<br>2a. Re-measures memory and VRAM right before the restart; if the model no longer fits (with what the incumbent gives back), the swap is deferred (`swap_deferred_memory`).<br>3. Writes the drop-in `/etc/systemd/system/<unit>.service.d/60-gail-model-rotation.conf`, which replaces `ExecStart` with the model, alias, `serve_args` and the plan's arguments.<br>4. Runs `daemon-reload` and `try-restart`.<br>5. Waits for `/health` and requires `/v1/models` to list the new alias. A unit that fails or stops while loading is rolled back at once, not after the start timeout.<br>6. Repeats the JSON check, or runs the full eval when there was no GPU-placed side-by-side canary.<br>7. On a functional failure, restores the previous drop-in, restarts and re-checks health (`rolled_back`). A slow but working model stays, with `usable: false`; so does one whose in-place check went unanswered (noted, re-checked later). |
 
 If the host does not have enough free memory for a side-by-side canary:
 
@@ -331,6 +354,51 @@ If the host does not have enough free memory for a side-by-side canary:
 Deleting the drop-in and restarting the unit returns the host to the model
 Ansible rendered.
 
+Every status the executor writes or posts carries the previous run's
+`failed_candidates` and `incumbent_eval` forward, including the early
+returns (`plan_unavailable`, `no_plan_entry`), so a candidate that just
+failed is never picked again before `retry_failed_after_seconds`. Gail reads
+the status files before it serves or makes its first plan after a restart.
+
+### Functional failure versus speed
+
+| Outcome | Counts as |
+|---|---|
+| Process or unit exits while loading, or not healthy within `canary_start_timeout_seconds` | `load` failure (it is not serving at all) |
+| JSON task answered and wrong | `json` failure |
+| Best-case score (unanswered tasks counted as passed) below `min_quality_score` | `eval_floor` failure |
+| Best-case score more than `max_quality_regression` below a fully answered incumbent baseline | `eval_regression` failure |
+| A request timed out (`eval_request_timeout_seconds`, 900), failed to connect, was cut off, or got 408/429/502/503/504 | Unanswered: no verdict, retried; the incumbent and the candidate are treated alike |
+| Slow generation or prompts | Routing only (`usable`, `weight_hint`) |
+
+### Leases
+
+Each canary, swap and incumbent eval runs under Gail's rotation lease
+(`POST /v1/model-rotation/lease {host, purpose}`, released with `DELETE
+?host=H`, expiring after `policy.lease.ttl_seconds`, 4 h). Gail grants it
+only when:
+
+- fewer than `policy.lease.max_concurrent` (1) other hosts hold one;
+- no other holder is in the same `tier`;
+- it would not put the big advisor's host (`advisor: primary`) together with
+  any other advisor host (`advisor: member` or `primary`).
+
+Leases persist in `lease_path`, so a Gail restart does not forget them. A
+host without the lease reports `busy_lease` (exit 10) and retries.
+
+### Stranded downloads
+
+Every model directory the executor downloads into carries a
+`.gail-model-rotation` marker, touched whenever the plan wants it. In canary
+and rotate modes each run removes marked directories the plan no longer wants
+once the marker is older than `executor.stranded_grace_seconds` (2 days), or
+at once when disk free is below `disk_margin_gib`. In the wanted directory it
+removes other quants' files and partial downloads on the same terms. It never
+touches an unmarked directory (the Ansible-rendered model), what the plan
+wants, the file the unit is running or anything the drop-in names. Removed
+paths are listed in the status (`cleaned_up`). `cleanup_stranded: false`
+turns this off.
+
 ### Exit codes
 
 These are the same codes the quiet-restart hooks use.
@@ -338,11 +406,11 @@ These are the same codes the quiet-restart hooks use.
 | Code | Meaning |
 |---|---|
 | 0 | Done or nothing to do: `keep`, `active`, `planned`, `canary_passed` or `rotated` (including a slow but working rotation). |
-| 10 | Busy: the lock is held, or Gail has requests in flight. |
+| 10 | Busy: the lock is held, Gail has requests in flight, or another host holds a conflicting lease. |
 | 11 | No failover: no healthy peer covers the tier. |
-| 12 | Refused: disk, a llama.cpp build without the architecture, a missing gate URL, lock or drop-in errors. |
+| 12 | Refused: disk, a llama.cpp build without the architecture, a missing gate or lease URL, lock or drop-in errors. |
 | 13 | Unhealthy: the canary failed functionally (incumbent untouched) or the unit was rolled back. |
-| 14 | Pending: the plan is unavailable, a download is incomplete or failed its checksum, or the canary is deferred for memory. Retried on the next timer tick. |
+| 14 | Pending: the plan is unavailable, a download is incomplete or failed its checksum, the canary or swap is deferred for memory, the canary was inconclusive, or Gail's lease endpoint is unreachable. Retried on the next timer tick. |
 
 ## Runbook: promoting hosts
 
@@ -351,8 +419,9 @@ Promote one host at a time, ordinary hosts before unique-tier ones.
 1. **Install the executor** (swarmhpc): the `gail --role model-rotator` timer
    with `executor.mode: plan_only`, `collect_facts: true` and
    `report_to_gail: true`. Give it a token with scopes
-   `[status, model_rotation]`, one per host, with client id
-   `model-rotator-<host>`. Within a timer period:
+   `[status, model_rotation]` listed explicitly (an unscoped or `*` token is
+   refused), one per host, with client id `model-rotator-<host>` (a shared
+   token is refused). Within a timer period:
    - `GET /v1/model-rotation` shows the host's facts;
    - the plan's `budget.basis` says `measured`;
    - the `facts_missing` action item goes.
@@ -397,8 +466,9 @@ model_rotation:
   plan_path: /srv/gail-training/model-rotation/plan.json
   status_dir: /srv/gail-training/model-rotation/status
   catalog_cache_path: /srv/gail-training/model-rotation/catalog.json
+  lease_path: /srv/gail-training/model-rotation/leases.json
   memory_headroom_gib: 4
-  kv_cache_gib: 2
+  kv_cache_gib: 2               # KV allowance only when the GGUF header is unknown
   disk_margin_gib: 10
   families:                     # default: one Qwen family as below
     - name: qwen
@@ -417,6 +487,8 @@ model_rotation:
     max_quality_regression: 0.15
     retry_failed_after_seconds: 604800
     facts_max_age_seconds: 21600
+    max_ram_budget_gib: 384     # ceiling for endpoints without ram_budget_gib
+    lease: {max_concurrent: 1, ttl_seconds: 14400}
     performance_weight: 0.25
     target_tokens_per_second: 10
     cross_family: {switch: false, min_score_margin: 0.05, families: []}
@@ -428,7 +500,8 @@ model_rotation:
     lazy_table_patterns: ['^per_layer_token_embd\.', 'engram']
     cold_expert_fraction: 0.15  # on storage that pages well
     lazy_hot_fraction: 0.1
-  llama_cpp:
+    default_ctx_size: 16384     # KV sizing when nothing reports -c
+    default_parallel: 4
     min_builds: {qwen4exp: 13141, qwen4_moe: 13141}
     fit_min_build: 13141
   endpoints:
@@ -439,6 +512,8 @@ model_rotation:
       disk_free_gib: 84
       storage: ssd              # nvme | ssd | hdd | network | ram | unknown
       current_model: "qwen3.5:9b"
+      advisor: none             # none | member (in the advisor pool) | primary (the big advisor)
+      # ctx_size, parallel (KV sizing when serve_args lack -c / --parallel)
       # gpu, vram_gib, vram_budget_gib, vram_reserve_gib, ram_budget_gib (a cap),
       # llama_cpp_build, pcie_gbps, memory_bandwidth_gbps, vram_bandwidth_gbps,
       # cpu_gflops, gpu_tflops, unique_tier, allow_unique_tier_swap
@@ -458,6 +533,9 @@ model_rotation:
     quality_eval: true
     eval_max_tokens: 192
     incumbent_eval_max_age_seconds: 604800
+    eval_request_timeout_seconds: 900   # per request, incumbent and candidate alike
+    cleanup_stranded: true
+    stranded_grace_seconds: 172800
     collect_facts: true
     report_to_gail: true
     nvidia_smi_bin: nvidia-smi
@@ -478,11 +556,14 @@ JSON. It does not need `enabled` and publishes nothing.
   observations and host statuses.
 - `GET /v1/model-rotation/plan` (scope `status`): the plan contract.
 - `GET /v1/model-rotation/gate?host=H` (scope `status`): the gate decision.
-- `POST /v1/model-rotation/status` (scope `model_rotation`): an executor's
-  status. Gail checks the schema, the host (it must be a configured endpoint)
-  and the token (a `model-rotator-<host>` client id may report only for its
-  host). It bounds the sizes, persists the report to `status_dir` and
+- `POST /v1/model-rotation/status`: an executor's status. The token must
+  list the `model_rotation` scope itself (not unscoped, not `*`) and have
+  client id `model-rotator-<host>` for the reported host; shared tokens are
+  refused. Gail also checks the schema and the host (it must be a configured
+  endpoint), bounds the sizes, persists the report to `status_dir` and
   replans.
+- `POST /v1/model-rotation/lease` and `DELETE /v1/model-rotation/lease?host=H`:
+  take, renew or release the rotation lease (same token rules).
 
 Prometheus series:
 
@@ -506,8 +587,10 @@ Prometheus series:
   only the family aliases. The eval set's trading task checks that a new
   model still produces the advisor schema before it serves.
 - **Quiet restarts.** Swaps happen only behind the shared service-hook lock,
-  only when Gail reports the endpoint idle and covered by a healthy peer, one
-  host at a time.
+  only when Gail reports the endpoint idle and covered by a healthy peer, and
+  only under the rotation lease: one host per tier at a time, and never the
+  big advisor's host with another advisor host, so the advisor pool keeps
+  its quorum.
 - **No builds.** The executor never compiles anything. llama.cpp arrives as a
   prebuilt artefact.
 - **Secrets.** Hub access is unauthenticated, and no token is sent to the

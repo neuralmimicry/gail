@@ -268,6 +268,10 @@ pub fn build_router_with_alexa(service: GailService, alexa: Arc<AlexaRuntime>) -
         .route("/v1/model-rotation/plan", get(model_rotation_plan))
         .route("/v1/model-rotation/gate", get(model_rotation_gate))
         .route("/v1/model-rotation/status", post(model_rotation_report))
+        .route(
+            "/v1/model-rotation/lease",
+            post(model_rotation_lease).delete(model_rotation_lease_release),
+        )
         .route("/v1/status/api-schema", get(adaptive_api_schema_status))
         .route("/v1/status/api-issues", get(api_issues_status))
         .route("/v1/elm/status", get(elm_status))
@@ -1205,15 +1209,16 @@ async fn model_rotation_plan(
 }
 
 /// An executor's status report: host facts, canary, eval and failures. The
-/// planner uses fresh reports instead of the configured capacities. Needs
-/// the `model_rotation` scope; a `model-rotator-<host>` token may report only
-/// for its host.
+/// planner uses fresh reports instead of the configured capacities. Needs a
+/// token that lists the `model_rotation` scope itself (not `*`, not
+/// unscoped) with client id `model-rotator-<host>`, and reports only for
+/// that host.
 async fn model_rotation_report(
     State(service): State<GailService>,
     headers: HeaderMap,
     Json(status): Json<crate::model_rotation::executor::HostStatus>,
 ) -> Result<Json<Value>> {
-    let auth = service.authorize(&headers, "model_rotation")?;
+    let auth = service.authorize_explicit(&headers, "model_rotation")?;
     let runtime = service
         .model_rotation()
         .ok_or_else(model_rotation_disabled)?;
@@ -1226,6 +1231,48 @@ async fn model_rotation_report(
         "host": host,
         "plan_id": plan.map(|plan| plan.plan_id),
     })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelRotationLeaseRequest {
+    host: String,
+    #[serde(default)]
+    purpose: String,
+}
+
+/// Take or renew the rotation lease for a canary, swap or incumbent eval
+/// (same token rules as the status report). `granted: false` names the
+/// holders.
+async fn model_rotation_lease(
+    State(service): State<GailService>,
+    headers: HeaderMap,
+    Json(request): Json<ModelRotationLeaseRequest>,
+) -> Result<Json<Value>> {
+    let auth = service.authorize_explicit(&headers, "model_rotation")?;
+    let runtime = service
+        .model_rotation()
+        .ok_or_else(model_rotation_disabled)?;
+    let decision = runtime
+        .acquire_lease(auth.client_id.as_deref(), &request.host, &request.purpose)
+        .map_err(GailError::bad_request)?;
+    Ok(Json(serde_json::to_value(decision)?))
+}
+
+async fn model_rotation_lease_release(
+    State(service): State<GailService>,
+    headers: HeaderMap,
+    Query(query): Query<ModelRotationGateQuery>,
+) -> Result<Json<Value>> {
+    let auth = service.authorize_explicit(&headers, "model_rotation")?;
+    let runtime = service
+        .model_rotation()
+        .ok_or_else(model_rotation_disabled)?;
+    let released = runtime
+        .release_lease(auth.client_id.as_deref(), &query.host)
+        .map_err(GailError::bad_request)?;
+    Ok(Json(
+        json!({"released": released, "host": query.host.trim()}),
+    ))
 }
 
 /// May this host's endpoint restart now? Idle (no Gail request in flight or
@@ -10006,6 +10053,7 @@ mod tests {
             plan_path: state.path().join("plan.json").display().to_string(),
             status_dir: state.path().join("status").display().to_string(),
             catalog_cache_path: state.path().join("catalog.json").display().to_string(),
+            lease_path: state.path().join("leases.json").display().to_string(),
             ..Default::default()
         };
         for host in ["qc00", "qc02"] {
@@ -10042,11 +10090,24 @@ mod tests {
                 ..ProviderProfile::default()
             },
         ];
-        let config = GailConfig {
+        let mut config = GailConfig {
             providers,
             model_rotation: rotation,
             ..GailConfig::default()
         };
+        // Per-host executor tokens list the scope themselves; a shared
+        // token with the scope is not bound to a host.
+        for (client_id, token) in [
+            ("model-rotator-qc02", "qc02-token"),
+            ("model-rotator-qc00", "qc00-token"),
+            ("rotation-shared", "shared-token"),
+        ] {
+            config.security.api_tokens.push(ApiTokenConfig {
+                client_id: client_id.to_string(),
+                token: token.to_string(),
+                scopes: vec!["model_rotation".to_string()],
+            });
+        }
         let service = test_service_with_config(config).await;
         service.model_rotation().expect("runtime").tick().await;
         let app = build_router(service);
@@ -10111,12 +10172,14 @@ mod tests {
             status["catalog_error"].is_string(),
             "hub mock has no catalog"
         );
-        // Executors report their facts; unknown hosts are refused.
-        let report = |host: &str| {
+        // Executors report their facts with their own host's token; the
+        // wildcard (`*`) token, a shared token and another host's token are
+        // refused, as are unknown hosts.
+        let report_as = |token: &str, host: &str| {
             Request::builder()
                 .method("POST")
                 .uri("/v1/model-rotation/status")
-                .header("authorization", "Bearer secret")
+                .header("authorization", format!("Bearer {token}"))
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(
                     json!({
@@ -10129,12 +10192,92 @@ mod tests {
                 ))
                 .unwrap()
         };
-        let stored = app.clone().oneshot(report("QC02")).await.unwrap();
+        let wildcard = app
+            .clone()
+            .oneshot(report_as("secret", "qc02"))
+            .await
+            .unwrap();
+        assert_eq!(wildcard.status(), StatusCode::UNAUTHORIZED);
+        let shared = app
+            .clone()
+            .oneshot(report_as("shared-token", "qc02"))
+            .await
+            .unwrap();
+        assert_eq!(shared.status(), StatusCode::BAD_REQUEST);
+        let other_host = app
+            .clone()
+            .oneshot(report_as("qc00-token", "qc02"))
+            .await
+            .unwrap();
+        assert_eq!(other_host.status(), StatusCode::BAD_REQUEST);
+        assert!(!state.path().join("status/qc02.json").exists());
+        let stored = app
+            .clone()
+            .oneshot(report_as("qc02-token", "QC02"))
+            .await
+            .unwrap();
         assert_eq!(stored.status(), StatusCode::OK);
         let stored = read_json(stored).await;
         assert_eq!(stored["host"], "qc02");
         assert!(state.path().join("status/qc02.json").exists());
-        let refused = app.clone().oneshot(report("qc09")).await.unwrap();
+        let refused = app
+            .clone()
+            .oneshot(report_as("qc02-token", "qc09"))
+            .await
+            .unwrap();
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        // The lease: qc02 takes it, qc00 (same tier) waits, qc02 gives it
+        // back, then qc00 gets it.
+        let lease = |token: &str, host: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/v1/model-rotation/lease")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({"host": host, "purpose": "canary"}).to_string(),
+                ))
+                .unwrap()
+        };
+        let granted = read_json(
+            app.clone()
+                .oneshot(lease("qc02-token", "qc02"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(granted["granted"], true, "{granted}");
+        let waiting = read_json(
+            app.clone()
+                .oneshot(lease("qc00-token", "qc00"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(waiting["granted"], false, "{waiting}");
+        assert_eq!(waiting["holders"], json!(["qc02"]));
+        let wildcard = app.clone().oneshot(lease("secret", "qc00")).await.unwrap();
+        assert_eq!(wildcard.status(), StatusCode::UNAUTHORIZED);
+        let released = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/model-rotation/lease?host=qc02")
+                    .header("authorization", "Bearer qc02-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_json(released).await["released"], true);
+        let granted = read_json(
+            app.clone()
+                .oneshot(lease("qc00-token", "qc00"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(granted["granted"], true, "{granted}");
     }
 }

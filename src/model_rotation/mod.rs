@@ -398,6 +398,32 @@ pub struct RotationPolicyConfig {
     /// failed the chat/JSON check or the eval) is not planned there again
     /// at the same revision until this long has passed.
     pub retry_failed_after_seconds: u64,
+    /// Upper bound on any endpoint's RAM budget when no `ram_budget_gib` is
+    /// configured (reported facts can never raise a budget past it).
+    pub max_ram_budget_gib: f64,
+    /// Who may be mid-canary, mid-swap or mid-eval at the same time.
+    pub lease: LeasePolicy,
+}
+
+/// Rotation work (side-by-side canaries, swaps and incumbent evals) runs
+/// under a lease from Gail. At most `max_concurrent` hosts hold one, never
+/// two hosts of the same tier, and never the primary advisor's host together
+/// with another advisor host, so the trading advisor pool keeps its quorum.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LeasePolicy {
+    pub max_concurrent: u32,
+    /// A lease the executor never released (crash, reboot) expires.
+    pub ttl_seconds: u64,
+}
+
+impl Default for LeasePolicy {
+    fn default() -> Self {
+        Self {
+            max_concurrent: 1,
+            ttl_seconds: 4 * 3600,
+        }
+    }
 }
 
 impl Default for RotationPolicyConfig {
@@ -419,6 +445,8 @@ impl Default for RotationPolicyConfig {
                 .collect(),
             trust_unverified_public_evals: false,
             retry_failed_after_seconds: 7 * 24 * 3600,
+            max_ram_budget_gib: 384.0,
+            lease: LeasePolicy::default(),
         }
     }
 }
@@ -474,6 +502,12 @@ pub struct TieringConfig {
     pub moe_efficiency: f64,
     /// Share of the bandwidth bound a dense model reaches.
     pub dense_efficiency: f64,
+    /// Production context (`-c`) assumed for the KV cache when neither the
+    /// executor's report nor the endpoint says.
+    pub default_ctx_size: u32,
+    /// Production sequences (`--parallel`) assumed likewise (recurrent
+    /// state is per sequence).
+    pub default_parallel: u32,
 }
 
 impl Default for TieringConfig {
@@ -491,6 +525,8 @@ impl Default for TieringConfig {
             cpu_overhead_gib: 0.5,
             moe_efficiency: 0.6,
             dense_efficiency: 0.8,
+            default_ctx_size: 16384,
+            default_parallel: 4,
         }
     }
 }
@@ -588,7 +624,24 @@ pub struct RotationEndpointConfig {
     pub gpu_tflops: Option<f64>,
     /// The alias the endpoint serves today (`qwen3.5:9b`).
     pub current_model: Option<String>,
+    /// Production context and sequences, when no executor report says
+    /// (they size the KV cache).
+    pub ctx_size: Option<u32>,
+    pub parallel: Option<u32>,
+    /// Role in the trading advisor pool, for the lease rules.
+    pub advisor: AdvisorRole,
     pub notes: Option<String>,
+}
+
+/// An endpoint's place in the trading advisor pool.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvisorRole {
+    #[default]
+    None,
+    Member,
+    /// The big advisor (quorum must never lose it together with another).
+    Primary,
 }
 
 /// Host-side settings for `gail --role model-rotator`.
@@ -647,6 +700,14 @@ pub struct RotationExecutorConfig {
     pub status_dir: Option<String>,
     /// Hub base URL for downloads (tests point this at a mock).
     pub hf_base: Option<String>,
+    /// Per-request timeout of the eval set (the same for the incumbent and
+    /// the candidate). A timeout is inconclusive, never a failure.
+    pub eval_request_timeout_seconds: u64,
+    /// Remove downloaded candidates the plan no longer wants.
+    pub cleanup_stranded: bool,
+    /// ... once they have not been wanted for this long (sooner when disk
+    /// is below the margin).
+    pub stranded_grace_seconds: u64,
 }
 
 impl Default for RotationExecutorConfig {
@@ -681,6 +742,9 @@ impl Default for RotationExecutorConfig {
             download_timeout_seconds: 6 * 3600,
             status_dir: None,
             hf_base: None,
+            eval_request_timeout_seconds: 900,
+            cleanup_stranded: true,
+            stranded_grace_seconds: 2 * 24 * 3600,
         }
     }
 }
@@ -702,6 +766,8 @@ pub struct ModelRotationConfig {
     pub plan_path: String,
     pub status_dir: String,
     pub catalog_cache_path: String,
+    /// Active rotation leases (survive a Gail restart).
+    pub lease_path: String,
     pub memory_headroom_gib: f64,
     pub kv_cache_gib: f64,
     pub disk_margin_gib: f64,
@@ -727,6 +793,7 @@ impl Default for ModelRotationConfig {
             plan_path: "/srv/gail-training/model-rotation/plan.json".to_string(),
             status_dir: "/srv/gail-training/model-rotation/status".to_string(),
             catalog_cache_path: "/srv/gail-training/model-rotation/catalog.json".to_string(),
+            lease_path: "/srv/gail-training/model-rotation/leases.json".to_string(),
             memory_headroom_gib: 4.0,
             kv_cache_gib: 2.0,
             disk_margin_gib: 10.0,
@@ -774,6 +841,9 @@ impl ModelRotationConfig {
             .retry_failed_after_seconds
             .clamp(3600, 365 * 24 * 3600);
         policy.performance_weight = finite_or(policy.performance_weight, 0.25).clamp(0.0, 1.0);
+        policy.max_ram_budget_gib = finite_or(policy.max_ram_budget_gib, 384.0).clamp(1.0, 16384.0);
+        policy.lease.max_concurrent = policy.lease.max_concurrent.clamp(1, 64);
+        policy.lease.ttl_seconds = policy.lease.ttl_seconds.clamp(300, 24 * 3600);
         policy.target_tokens_per_second =
             finite_or(policy.target_tokens_per_second, 10.0).clamp(0.1, 1e4);
         policy.cross_family.min_score_margin =
@@ -793,6 +863,8 @@ impl ModelRotationConfig {
         tiering.cpu_overhead_gib = finite_or(tiering.cpu_overhead_gib, 0.5).clamp(0.0, 16.0);
         tiering.moe_efficiency = finite_or(tiering.moe_efficiency, 0.6).clamp(0.05, 1.0);
         tiering.dense_efficiency = finite_or(tiering.dense_efficiency, 0.8).clamp(0.05, 1.0);
+        tiering.default_ctx_size = tiering.default_ctx_size.clamp(512, 1 << 21);
+        tiering.default_parallel = tiering.default_parallel.clamp(1, 256);
         for pattern in tiering
             .expert_patterns
             .iter()
@@ -873,6 +945,9 @@ impl ModelRotationConfig {
         executor.incumbent_eval_max_age_seconds = executor
             .incumbent_eval_max_age_seconds
             .clamp(3600, 90 * 24 * 3600);
+        executor.eval_request_timeout_seconds =
+            executor.eval_request_timeout_seconds.clamp(30, 3600);
+        executor.stranded_grace_seconds = executor.stranded_grace_seconds.clamp(0, 90 * 24 * 3600);
         if executor.canary_port == executor.service_port {
             return Err(GailError::invalid_config(
                 "model_rotation.executor.canary_port must differ from service_port",

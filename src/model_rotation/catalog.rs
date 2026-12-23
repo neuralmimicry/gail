@@ -749,7 +749,8 @@ impl HubClient {
 }
 
 /// Tensor classes the last catalog read for the same repo, revision and
-/// shard list.
+/// shard list, by the current classifier (older classes are re-read, so
+/// new facts such as the KV geometry reach cached revisions).
 fn previous_tensors<'a>(
     previous: &'a FamilyCatalog,
     repo: &str,
@@ -764,6 +765,7 @@ fn previous_tensors<'a>(
         .flat_map(|gguf| gguf.quants.iter())
         .find(|old| old.quant == quant.quant && old.files == quant.files)
         .and_then(|old| old.tensors.as_ref())
+        .filter(|classes| classes.version == gguf::CLASSES_VERSION)
 }
 
 /// Fetch the catalog for every configured family.
@@ -1131,6 +1133,25 @@ pub(crate) mod tests {
                 .clone()
         };
         assert_eq!(tensors(&first), tensors(&second));
+        // Classes from an older classifier (no KV geometry) are re-read.
+        let mut stale = first.clone();
+        for model in &mut stale.families[0].models {
+            for quant in model
+                .gguf
+                .iter_mut()
+                .flat_map(|gguf| gguf.quants.iter_mut())
+            {
+                if let Some(classes) = quant.tensors.as_mut() {
+                    classes.version = 1;
+                }
+            }
+        }
+        let third = fetch_catalog_with(&hub, &config, Some(&stale))
+            .await
+            .unwrap();
+        let after_third = header_reads(&server.received_requests().await.unwrap());
+        assert_eq!(after_third - after_second, after_first);
+        assert_eq!(tensors(&third), tensors(&first));
     }
 
     #[test]

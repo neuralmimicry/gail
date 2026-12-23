@@ -828,3 +828,252 @@ fn a_candidate_that_failed_here_waits_for_a_new_revision() {
     let plan_new = plan(&config, Some(&newer), &observations);
     assert_eq!(desired(&plan_new, "big").quant, "Q8_0");
 }
+
+/// Qwen4-35B-A3B's KV geometry as read from the real header.
+fn qwen4_kv() -> crate::model_rotation::gguf::KvGeometry {
+    crate::model_rotation::gguf::KvGeometry {
+        attention_layers: 10,
+        head_count_kv: 2,
+        key_length: 256,
+        value_length: 256,
+        indexer_key_length: 128,
+        recurrent_layers: 30,
+        recurrent_state_bytes_per_layer: 2_195_456,
+    }
+}
+
+fn qwen4_catalog_with_kv() -> Catalog {
+    let mut catalog = qwen4_tiered_catalog();
+    let q4 = catalog.families[0].models[0]
+        .gguf
+        .as_mut()
+        .unwrap()
+        .quants
+        .iter_mut()
+        .find(|quant| quant.quant == "Q4_K_M")
+        .unwrap();
+    q4.tensors.as_mut().unwrap().kv = Some(qwen4_kv());
+    catalog
+}
+
+fn serving(ctx: u32, parallel: u32) -> crate::model_rotation::facts::ServeShape {
+    crate::model_rotation::facts::ServeShape {
+        ctx_size: Some(ctx),
+        parallel: Some(parallel),
+        ..Default::default()
+    }
+}
+
+/// Finding 1: bytes already downloaded for the candidate are allotted to
+/// it, so a deferred swap does not flip the plan to Keep and strand them.
+#[test]
+fn a_partly_downloaded_candidate_does_not_count_against_its_own_disk() {
+    let config = config_with(vec![endpoint("qc02", 60.0, "qwen3.5:9b")]);
+    let mut host_facts = facts(60, 125.7, 100.0);
+    host_facts.disk_free_gib = Some(14.0);
+    let without = plan(
+        &config,
+        Some(&qwen4_catalog()),
+        &with_facts("qc02", host_facts.clone()),
+    );
+    assert_eq!(
+        without.host("qc02").unwrap().action,
+        PlanAction::Keep,
+        "14 GiB free holds no candidate from scratch"
+    );
+    let size = (30.6 * GIB as f64) as u64;
+    host_facts.stored = vec![crate::model_rotation::facts::StoredModel {
+        repo: "ggml-org/Qwen4-35B-A3B-GGUF".to_string(),
+        revision: "rev".to_string(),
+        files: [("M-Q4_K_M.gguf".to_string(), size - 3 * GIB)].into(),
+        managed: true,
+        wanted_unix: Some(NOW),
+    }];
+    let with = plan(
+        &config,
+        Some(&qwen4_catalog()),
+        &with_facts("qc02", host_facts.clone()),
+    );
+    let desired = desired(&with, "qc02");
+    assert_eq!(desired.quant, "Q4_K_M", "3 GiB to go + 10 GiB margin fits");
+    // Another revision's bytes are not this candidate's.
+    host_facts.stored[0].revision = "old".to_string();
+    let other = plan(
+        &config,
+        Some(&qwen4_catalog()),
+        &with_facts("qc02", host_facts),
+    );
+    assert_eq!(other.host("qc02").unwrap().action, PlanAction::Keep);
+}
+
+/// Finding 5: with the unit down (no MainPID) MemAvailable already holds
+/// its memory; the configured resident figure is not added again.
+#[test]
+fn a_stopped_unit_releases_nothing_on_top_of_mem_available() {
+    let mut config = config_with(vec![RotationEndpointConfig {
+        ram_budget_gib: None,
+        current_resident_gib: 6.0,
+        ..endpoint("qc02", 0.0, "qwen3.5:9b")
+    }]);
+    config.normalize().unwrap();
+    let headroom = config.memory_headroom_gib;
+    let mut stopped = facts(60, 125.7, 30.0);
+    stopped.current = None;
+    let plan_stopped = plan(
+        &config,
+        Some(&qwen4_catalog()),
+        &with_facts("qc02", stopped),
+    );
+    assert_eq!(
+        plan_stopped.host("qc02").unwrap().budget.ram_gib,
+        round1(30.0 - headroom)
+    );
+    // A running unit gives back its anonymous memory (6.0 GiB here).
+    let running = plan(
+        &config,
+        Some(&qwen4_catalog()),
+        &with_facts("qc02", facts(60, 125.7, 30.0)),
+    );
+    assert_eq!(
+        running.host("qc02").unwrap().budget.ram_gib,
+        round1(30.0 + 6.0 - headroom)
+    );
+}
+
+/// Endpoint review: without a configured budget the budget never exceeds
+/// installed memory less headroom, nor the policy ceiling.
+#[test]
+fn unbudgeted_endpoints_are_capped_by_installed_memory_and_policy() {
+    let config = config_with(vec![RotationEndpointConfig {
+        ram_budget_gib: None,
+        ..endpoint("qc02", 0.0, "qwen3.5:9b")
+    }]);
+    let headroom = config.memory_headroom_gib;
+    // available + released (64 + 6) would exceed installed (64).
+    let full = plan(
+        &config,
+        Some(&qwen4_catalog()),
+        &with_facts("qc02", facts(60, 64.0, 64.0)),
+    );
+    assert_eq!(
+        full.host("qc02").unwrap().budget.ram_gib,
+        round1(64.0 - headroom)
+    );
+    // A report claiming 64 TiB is held to the policy ceiling.
+    let huge = plan(
+        &config,
+        Some(&qwen4_catalog()),
+        &with_facts("qc02", facts(60, 65_536.0, 65_536.0)),
+    );
+    assert_eq!(
+        huge.host("qc02").unwrap().budget.ram_gib,
+        config.policy.max_ram_budget_gib
+    );
+}
+
+/// Finding 6: the KV cache comes from the production context, sequences
+/// and the model's KV geometry, not a fixed 2 GiB.
+#[test]
+fn kv_cache_follows_the_production_context_and_geometry() {
+    let config = config_with(vec![endpoint("qc02", 40.0, "qwen3.5:9b")]);
+    let catalog = qwen4_catalog_with_kv();
+    let estimate_at = |ctx: u32, parallel: u32| {
+        let mut host_facts = facts(60, 125.7, 100.0);
+        host_facts.serve = Some(serving(ctx, parallel));
+        let plan = plan(&config, Some(&catalog), &with_facts("qc02", host_facts));
+        let desired = desired(&plan, "qc02").clone();
+        assert_eq!(desired.quant, "Q4_K_M");
+        desired.estimate
+    };
+    let small = estimate_at(4096, 1);
+    let large = estimate_at(262_144, 4);
+    // 23 040 B/token at f16 over 262 144 tokens, plus 30 recurrent layers
+    // of ~2.1 MiB for each of 4 sequences: ~5.9 GiB.
+    assert!(
+        (5.7..6.1).contains(&large.kv_cache_gib),
+        "{}",
+        large.kv_cache_gib
+    );
+    assert!(small.kv_cache_gib < 0.3, "{}", small.kv_cache_gib);
+    assert!(
+        large.ram_gib - small.ram_gib > 5.0,
+        "{} vs {}",
+        large.ram_gib,
+        small.ram_gib
+    );
+    // The shape is reported in the capacity.
+    let mut host_facts = facts(60, 125.7, 100.0);
+    host_facts.serve = Some(serving(32_768, 2));
+    let plan = plan(&config, Some(&catalog), &with_facts("qc02", host_facts));
+    let capacity = plan.host("qc02").unwrap().capacity.clone().unwrap();
+    assert_eq!((capacity.ctx_size, capacity.parallel), (32_768, 2));
+    assert_eq!(capacity.basis.kv, Basis::Measured);
+}
+
+/// Finding 6: a canary measured at `-c 4096 --parallel 1` is not the
+/// production footprint: the production KV difference is added.
+#[test]
+fn a_canary_measurement_gets_the_production_kv_added() {
+    let config = config_with(vec![endpoint("qc02", 40.0, "qwen3.5:9b")]);
+    let catalog = qwen4_catalog_with_kv();
+    let status = HostStatus {
+        host: "qc02".to_string(),
+        desired_alias: Some("qwen4:35b-a3b".to_string()),
+        desired_repo: Some("ggml-org/Qwen4-35B-A3B-GGUF".to_string()),
+        desired_quant: Some("Q4_K_M".to_string()),
+        canary: Some(CanaryReport {
+            passed: true,
+            mmap: true,
+            resident_gib: Some(20.0),
+            ctx_size: Some(4096),
+            parallel: Some(1),
+            ..CanaryReport::default()
+        }),
+        facts: Some({
+            let mut host_facts = facts(60, 125.7, 100.0);
+            host_facts.serve = Some(serving(262_144, 4));
+            host_facts
+        }),
+        ..HostStatus::default()
+    };
+    let mut observations = Observations::from_statuses([&status], NOW);
+    observations.now_unix = NOW;
+    let plan = plan(&config, Some(&catalog), &observations);
+    let desired = desired(&plan, "qc02");
+    assert_eq!(desired.estimate.basis, EstimateBasis::Measured);
+    assert!(
+        (25.4..26.2).contains(&desired.estimate.ram_gib),
+        "20 GiB measured + ~5.75 GiB more KV: {}",
+        desired.estimate.ram_gib
+    );
+}
+
+/// Finding 8: an incumbent of unknown generation is never replaced (it
+/// may be newer or bigger than anything planned); only reported.
+#[test]
+fn an_unknown_current_generation_is_kept_and_reported() {
+    let mut unknown = endpoint("qc02", 60.0, "my-finetune");
+    unknown.current_model = Some("my-finetune".to_string());
+    let mut unset = endpoint("qc03", 60.0, "x");
+    unset.current_model = None;
+    let config = config_with(vec![unknown, unset]);
+    let unknown_plan = plan(&config, Some(&qwen4_catalog()), &none());
+    for host in ["qc02", "qc03"] {
+        let entry = unknown_plan.host(host).unwrap();
+        assert_eq!(entry.action, PlanAction::Keep, "{host}: {}", entry.reason);
+        assert!(entry.desired.is_none(), "{host}");
+        assert!(
+            entry
+                .action_items
+                .iter()
+                .any(|item| item.kind == "current_model_unknown"),
+            "{host}: {:?}",
+            entry.action_items
+        );
+    }
+    // A served alias with a known generation is enough.
+    let mut served = facts(60, 125.7, 100.0);
+    served.current.as_mut().unwrap().models = vec!["qwen3.5:9b".to_string()];
+    let plan = plan(&config, Some(&qwen4_catalog()), &with_facts("qc03", served));
+    assert_eq!(plan.host("qc03").unwrap().action, PlanAction::Rotate);
+}

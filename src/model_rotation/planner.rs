@@ -32,7 +32,8 @@ use super::{
     catalog::{Catalog, CatalogModel, FamilyCatalog, GgufFile, GgufQuant},
     eval::EvalSummary,
     executor::{FailedCandidate, HostStatus},
-    facts::HostFacts,
+    facts::{HostFacts, StoredModel},
+    gguf::{KvGeometry, TensorClasses, cache_type_bytes},
     now_rfc3339, parse_parameter_counts,
     tiering::{self, HostResources, Placement, SpeedBasis, SpeedEstimate, round1},
 };
@@ -142,6 +143,8 @@ pub struct BudgetBasis {
     pub disk: Basis,
     pub storage: Basis,
     pub llama_cpp: Basis,
+    /// Production context and sequences (they size the KV cache).
+    pub kv: Basis,
     /// Age of the executor report used, if any.
     pub facts_age_seconds: Option<u64>,
 }
@@ -181,6 +184,14 @@ pub struct Capacity {
     pub served_prompt_tps: Option<f64>,
     /// What the unit reported serving (overrides a stale `current_model`).
     pub served_models: Vec<String>,
+    /// Production context, sequences and KV cache types.
+    pub ctx_size: u32,
+    pub parallel: u32,
+    pub cache_type_k: Option<String>,
+    pub cache_type_v: Option<String>,
+    /// Model files already on the host (from the executor's report).
+    #[serde(skip)]
+    pub stored: Vec<StoredModel>,
     pub basis: BudgetBasis,
 }
 
@@ -286,6 +297,16 @@ impl RotationPlan {
     }
 }
 
+/// A measured resident set and the KV shape it ran with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeasuredFootprint {
+    pub ram_gib: f64,
+    pub vram_gib: f64,
+    /// `(ctx, parallel)` of a canary (f16 KV); `None` for the production
+    /// unit, whose footprint already holds the production KV cache.
+    pub canary_shape: Option<(u32, u32)>,
+}
+
 /// What the executors have measured, gathered from their status reports.
 #[derive(Clone, Debug, Default)]
 pub struct Observations {
@@ -294,8 +315,8 @@ pub struct Observations {
     pub facts: BTreeMap<String, HostFacts>,
     /// Largest measured resident total (RAM + VRAM) per (repo, quant).
     pub measured: BTreeMap<(String, String), f64>,
-    /// Measured (RAM, VRAM) per (host, repo, quant) on that host.
-    pub measured_on_host: BTreeMap<(String, String, String), (f64, f64)>,
+    /// Measured footprint per (host, repo, quant) on that host.
+    pub measured_on_host: BTreeMap<(String, String, String), MeasuredFootprint>,
     /// Own-eval score sum and sample count per model alias (lower-case).
     pub evals: BTreeMap<String, (f64, u32)>,
     pub failures: BTreeMap<String, Vec<FailedCandidate>>,
@@ -376,7 +397,14 @@ impl Observations {
                                 repo.to_ascii_lowercase(),
                                 quant.to_ascii_uppercase(),
                             ),
-                            (ram, vram),
+                            MeasuredFootprint {
+                                ram_gib: ram,
+                                vram_gib: vram,
+                                canary_shape: Some((
+                                    canary.ctx_size.unwrap_or(4096),
+                                    canary.parallel.unwrap_or(1),
+                                )),
+                            },
                         );
                     }
                 }
@@ -399,7 +427,11 @@ impl Observations {
                 let vram = current.vram_gib.unwrap_or(0.0);
                 observations.measured_on_host.insert(
                     (host, repo.to_ascii_lowercase(), quant.to_ascii_uppercase()),
-                    (ram, vram),
+                    MeasuredFootprint {
+                        ram_gib: ram,
+                        vram_gib: vram,
+                        canary_shape: None,
+                    },
                 );
             }
         }
@@ -446,9 +478,12 @@ pub fn capacity_for(
     let (ram_available, current_resident) = match facts.and_then(|facts| facts.mem_available_gib) {
         Some(available) => {
             basis.ram = Basis::Measured;
+            // Only a running unit releases memory. With no unit (no MainPID
+            // at gathering) MemAvailable already holds everything, and the
+            // configured figure would be counted twice.
             let released = current
                 .and_then(|current| current.rss_anon_gib.or(current.rss_gib))
-                .unwrap_or(endpoint.current_resident_gib);
+                .unwrap_or(0.0);
             (available, released)
         }
         None => {
@@ -509,6 +544,16 @@ pub fn capacity_for(
             .llama_cpp_build
             .inspect(|_| basis.llama_cpp = Basis::Config),
     };
+    let serve = facts
+        .and_then(|facts| facts.serve.clone())
+        .unwrap_or_default();
+    basis.kv = if serve.ctx_size.is_some() {
+        Basis::Measured
+    } else if endpoint.ctx_size.is_some() {
+        Basis::Config
+    } else {
+        Basis::Conservative
+    };
     Capacity {
         ram_total_gib: facts
             .and_then(|facts| facts.mem_total_gib)
@@ -536,6 +581,19 @@ pub fn capacity_for(
         served_models: current
             .map(|current| current.models.clone())
             .unwrap_or_default(),
+        ctx_size: serve
+            .ctx_size
+            .or(endpoint.ctx_size)
+            .unwrap_or(config.tiering.default_ctx_size)
+            .max(1),
+        parallel: serve
+            .parallel
+            .or(endpoint.parallel)
+            .unwrap_or(config.tiering.default_parallel)
+            .max(1),
+        cache_type_k: serve.cache_type_k,
+        cache_type_v: serve.cache_type_v,
+        stored: facts.map(|facts| facts.stored.clone()).unwrap_or_default(),
         basis,
     }
 }
@@ -549,11 +607,18 @@ pub fn budget_from(
 ) -> Budget {
     let derived =
         capacity.ram_available_gib + capacity.current_resident_gib - config.memory_headroom_gib;
+    // Without a configured cap, never more than installed memory less the
+    // headroom, nor than the policy's ceiling (reports cannot raise it).
+    let sane = capacity
+        .ram_total_gib
+        .map(|total| total - config.memory_headroom_gib)
+        .unwrap_or(f64::MAX)
+        .min(config.policy.max_ram_budget_gib);
     let mut ram = match endpoint.ram_budget_gib {
         // A configured budget is a cap; measured availability may tighten it.
         Some(cap) if capacity.basis.ram == Basis::Measured => cap.min(derived),
         Some(cap) => cap,
-        None => derived,
+        None => derived.min(sane),
     };
     if let Some(cgroup) = capacity.cgroup_cap_gib {
         ram = ram.min(cgroup - 0.25);
@@ -683,12 +748,64 @@ struct FitContext<'a> {
     host: &'a str,
     budget: &'a Budget,
     resources: &'a HostResources,
+    capacity: &'a Capacity,
+}
+
+/// Bytes of `quant` already on the host (complete or partial downloads), so
+/// a deferred candidate does not count against itself.
+pub fn stored_bytes(
+    stored: &[StoredModel],
+    repo: &str,
+    revision: Option<&str>,
+    quant: &GgufQuant,
+) -> u64 {
+    let revision = revision.unwrap_or("main");
+    stored
+        .iter()
+        .filter(|model| model.repo.eq_ignore_ascii_case(repo) && model.revision == revision)
+        .map(|model| {
+            quant
+                .files
+                .iter()
+                .map(|file| {
+                    model
+                        .files
+                        .get(&file.name)
+                        .copied()
+                        .unwrap_or(0)
+                        .min(file.size)
+                })
+                .sum::<u64>()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// KV cache (and recurrent state) for the production shape, GiB: from the
+/// GGUF geometry when known, else the configured allowance.
+fn kv_gib(config: &ModelRotationConfig, capacity: &Capacity, geometry: Option<&KvGeometry>) -> f64 {
+    match geometry {
+        Some(geometry) => round_up1(
+            geometry.bytes(
+                capacity.ctx_size,
+                capacity.parallel,
+                cache_type_bytes(capacity.cache_type_k.as_deref()),
+                cache_type_bytes(capacity.cache_type_v.as_deref()),
+            ) / super::GIB,
+        ),
+        None => config.kv_cache_gib,
+    }
+}
+
+fn round_up1(value: f64) -> f64 {
+    (value * 10.0).ceil() / 10.0
 }
 
 fn fit_quant(
     context: &FitContext<'_>,
     model: &CatalogModel,
     repo: &str,
+    revision: Option<&str>,
     quant: &GgufQuant,
 ) -> std::result::Result<QuantFit, String> {
     let FitContext {
@@ -697,15 +814,33 @@ fn fit_quant(
         host,
         budget,
         resources,
+        capacity,
     } = context;
-    let disk_need = bytes_to_gib(quant.total_bytes) + config.disk_margin_gib;
+    let already = stored_bytes(&capacity.stored, repo, revision, quant);
+    let disk_need =
+        bytes_to_gib(quant.total_bytes.saturating_sub(already)) + config.disk_margin_gib;
     if disk_need > budget.disk_free_gib {
         return Err(format!(
-            "{} needs {disk_need:.1} GiB disk incl. margin, {:.1} GiB free",
-            quant.quant, budget.disk_free_gib
+            "{} needs {disk_need:.1} GiB disk incl. margin{}, {:.1} GiB free",
+            quant.quant,
+            if already > 0 {
+                format!(" ({:.1} GiB already downloaded)", bytes_to_gib(already))
+            } else {
+                String::new()
+            },
+            budget.disk_free_gib
         ));
     }
-    let kv = config.kv_cache_gib;
+    let geometry = quant
+        .tensors
+        .as_ref()
+        .and_then(|classes: &TensorClasses| classes.kv.as_ref());
+    let kv = kv_gib(config, capacity, geometry);
+    let with_kv = HostResources {
+        kv_cache_gib: kv,
+        ..(*resources).clone()
+    };
+    let resources = &with_kv;
     let on_host = observations
         .measured_on_host
         .get(&(
@@ -715,7 +850,7 @@ fn fit_quant(
         ))
         .copied();
     if let Some(classes) = &quant.tensors {
-        if let Some((measured_ram, vram)) = on_host {
+        if let Some(measured) = on_host {
             // Measured here: the fit decision is the measurement; the tier
             // model still chooses the arguments and estimates speed.
             let relaxed = HostResources {
@@ -729,6 +864,20 @@ fn fit_quant(
                 &relaxed,
                 &config.tiering,
             )?;
+            // A canary ran with a small context and f16 KV: add what the
+            // production context needs beyond it, where the KV lives.
+            let kv_extra = match (measured.canary_shape, geometry) {
+                (Some((ctx, parallel)), Some(geometry)) => {
+                    (kv - geometry.bytes(ctx, parallel, 2.0, 2.0) / super::GIB).max(0.0)
+                }
+                (Some(_), None) => kv,
+                (None, _) => 0.0,
+            };
+            let (measured_ram, vram) = if tier.placement.gpu_dense {
+                (measured.ram_gib, measured.vram_gib + kv_extra)
+            } else {
+                (measured.ram_gib + kv_extra, measured.vram_gib)
+            };
             // Storage that does not page well must eventually hold every
             // byte the model touches, more than a short run shows.
             let ram = if resources.storage.pages_well() {
@@ -1011,7 +1160,7 @@ fn pick_in_family(
                     ));
                     continue;
                 }
-                match fit_quant(context, model, &gguf.repo, quant) {
+                match fit_quant(context, model, &gguf.repo, gguf.revision.as_deref(), quant) {
                     Ok(fit) => {
                         pick.reason = format!(
                             "{} {} fits ({:.1} GiB RAM, {:.1} GiB VRAM{}, {:?} estimate); newer than {}",
@@ -1446,12 +1595,36 @@ fn plan_endpoint(
         host.capacity = Some(capacity);
         return host;
     };
+    // An incumbent of unknown generation (unparsable alias, no
+    // current_model and nothing reported) may be newer, bigger or a
+    // fine-tune: never replace it, only report.
+    if current_generation.is_none() {
+        host.reason = format!(
+            "cannot tell which {} generation the unit serves ({}); nothing is planned until it is known",
+            endpoint.family,
+            endpoint
+                .current_model
+                .as_deref()
+                .unwrap_or("no current_model and no served model reported")
+        );
+        host.action_items.push(ActionItem {
+            kind: "current_model_unknown".to_string(),
+            detail: format!(
+                "set model_rotation.endpoints[].current_model for {}, or let the executor report what the unit serves",
+                endpoint.host
+            ),
+        });
+        host.routing = Some(routing_hint(config, &capacity, None));
+        host.capacity = Some(capacity);
+        return host;
+    }
     let context = FitContext {
         config,
         observations,
         host: &endpoint.host,
         budget: &budget,
         resources: &resources,
+        capacity: &capacity,
     };
     let own = match catalog.family(&endpoint.family) {
         Some(family_catalog) => pick_in_family(
