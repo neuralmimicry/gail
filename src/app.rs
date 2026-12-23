@@ -1222,9 +1222,15 @@ async fn model_rotation_report(
     let runtime = service
         .model_rotation()
         .ok_or_else(model_rotation_disabled)?;
-    let host = runtime
-        .accept_status(auth.client_id.as_deref(), status)
-        .map_err(GailError::bad_request)?;
+    // The lease file is read and written under a file lock: off the async
+    // workers.
+    let blocking = runtime.clone();
+    let host = tokio::task::spawn_blocking(move || {
+        blocking.accept_status(auth.client_id.as_deref(), status)
+    })
+    .await
+    .map_err(|error| GailError::Io(std::io::Error::other(error)))?
+    .map_err(GailError::bad_request)?;
     let plan = runtime.replan_and_publish();
     Ok(Json(json!({
         "stored": true,
@@ -1252,9 +1258,13 @@ async fn model_rotation_lease(
     let runtime = service
         .model_rotation()
         .ok_or_else(model_rotation_disabled)?;
-    let decision = runtime
-        .acquire_lease(auth.client_id.as_deref(), &request.host, &request.purpose)
-        .map_err(GailError::bad_request)?;
+    let runtime = runtime.clone();
+    let decision = tokio::task::spawn_blocking(move || {
+        runtime.acquire_lease(auth.client_id.as_deref(), &request.host, &request.purpose)
+    })
+    .await
+    .map_err(|error| GailError::Io(std::io::Error::other(error)))?
+    .map_err(GailError::bad_request)?;
     Ok(Json(serde_json::to_value(decision)?))
 }
 
@@ -1267,9 +1277,14 @@ async fn model_rotation_lease_release(
     let runtime = service
         .model_rotation()
         .ok_or_else(model_rotation_disabled)?;
-    let released = runtime
-        .release_lease(auth.client_id.as_deref(), &query.host)
-        .map_err(GailError::bad_request)?;
+    let runtime = runtime.clone();
+    let host = query.host.clone();
+    let released = tokio::task::spawn_blocking(move || {
+        runtime.release_lease(auth.client_id.as_deref(), &host)
+    })
+    .await
+    .map_err(|error| GailError::Io(std::io::Error::other(error)))?
+    .map_err(GailError::bad_request)?;
     Ok(Json(
         json!({"released": released, "host": query.host.trim()}),
     ))

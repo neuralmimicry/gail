@@ -755,7 +755,8 @@ fn a_llama_cpp_upgrade_tells_the_build_scheduler_what_and_where() {
     assert_eq!(build.never_on, vec!["qc*".to_string()]);
     assert!(item.detail.contains("never on qc*"), "{}", item.detail);
     // Only n1sdp may build it natively (never a qc host, never x86_64):
-    // 12 GiB available - 4 page cache - 4 headroom = 4 GiB spare, 3 jobs.
+    // 12 GiB available - 4 page cache - 4 headroom = 4 GiB spare (3 jobs),
+    // but it serves the big advisor: at most half its 4 cores, 2 jobs.
     let builders: Vec<&str> = build
         .native_builders
         .iter()
@@ -765,13 +766,13 @@ fn a_llama_cpp_upgrade_tells_the_build_scheduler_what_and_where() {
     let n1sdp = &build.native_builders[0];
     assert_eq!(
         (n1sdp.spare_ram_gib, n1sdp.jobs, n1sdp.fits_now),
-        (4.0, 3, true)
+        (4.0, 2, true)
     );
     assert_eq!(n1sdp.basis, Basis::Measured);
     // Round 2: spare CPU counts too (4 threads, load 1.0: 3 spare).
     assert_eq!(
         (n1sdp.cores, n1sdp.spare_cores, n1sdp.advisor),
-        (Some(4), Some(3), true)
+        (Some(4), Some(2), true)
     );
     let builders_with = |load_5m: Option<f64>, role: AdvisorRole| {
         let mut config = config.clone();
@@ -787,6 +788,9 @@ fn a_llama_cpp_upgrade_tells_the_build_scheduler_what_and_where() {
             .unwrap()
             .native_builders
     };
+    // Not an advisor: every measured spare core (4 threads, load 1.0).
+    let other = builders_with(Some(1.0), AdvisorRole::NotAdvisor);
+    assert_eq!((other[0].spare_cores, other[0].jobs), (Some(3), 3));
     // A busy host gets fewer jobs, never all its cores.
     let busy = builders_with(Some(2.6), AdvisorRole::Primary);
     assert_eq!((busy[0].spare_cores, busy[0].jobs), (Some(1), 1));

@@ -581,6 +581,10 @@ pub struct LlamaCppPolicy {
     /// Hosts that never build (`qc*`: heavy aarch64 builds crashed qc01 and
     /// qc00). A trailing `*` matches a prefix.
     pub never_build_on: Vec<String>,
+    /// An advisor host builds on at most this share of its cores, however
+    /// idle its load average looks: the advisor needs them the moment a
+    /// request arrives.
+    pub advisor_build_core_fraction: f64,
 }
 
 impl Default for LlamaCppPolicy {
@@ -602,6 +606,7 @@ impl Default for LlamaCppPolicy {
                 ram_per_job_gib: 3.0,
             },
             never_build_on: vec!["qc*".to_string()],
+            advisor_build_core_fraction: 0.5,
         }
     }
 }
@@ -802,6 +807,9 @@ pub struct RotationExecutorConfig {
     pub report_to_gail: bool,
     pub nvidia_smi_bin: String,
     pub lock_path: String,
+    /// Held (flock) for the whole executor run: a second run on the host
+    /// exits at once as busy, touching and reporting nothing.
+    pub run_lock_path: String,
     pub download_timeout_seconds: u64,
     pub status_dir: Option<String>,
     /// Hub base URL for downloads (tests point this at a mock).
@@ -854,6 +862,7 @@ impl Default for RotationExecutorConfig {
             report_to_gail: true,
             nvidia_smi_bin: "nvidia-smi".to_string(),
             lock_path: "/run/lock/swarmhpc-service-hook.lock".to_string(),
+            run_lock_path: "/run/gail-model-rotator.lock".to_string(),
             download_timeout_seconds: 6 * 3600,
             status_dir: None,
             hf_base: None,
@@ -956,6 +965,8 @@ impl ModelRotationConfig {
             cost.base_ram_gib = cost.base_ram_gib.clamp(0.0, 1024.0);
             cost.ram_per_job_gib = cost.ram_per_job_gib.clamp(0.0, 64.0);
         }
+        self.llama_cpp.advisor_build_core_fraction =
+            finite_or(self.llama_cpp.advisor_build_core_fraction, 0.5).clamp(0.0, 1.0);
         if self.enabled {
             let parsed = url::Url::parse(&self.hf_api_base).map_err(|_| {
                 GailError::invalid_config("model_rotation.hf_api_base must be a URL")
@@ -1205,23 +1216,72 @@ pub(crate) fn format_unix_rfc3339(seconds: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-/// Write `bytes` to `path` atomically (temp file + rename in the same dir).
+/// Write `bytes` to `path` atomically and durably: a temp file in the same
+/// directory, fsynced, renamed over `path`, then the directory fsynced so
+/// the rename survives a crash. Without the syncs a node crash can leave a
+/// zero-filled file, and an unreadable lease file stops every rotation.
 pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".to_string());
-    let temp = path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(&temp, path)
+    // Unique per writer, so two threads never share a temp file.
+    let temp = path.with_file_name(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        std::fs::File::open(parent)?.sync_all()
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Final round, item 1: concurrent atomic writes never share a temp file
+    /// or leave one behind, and the result is always a whole value.
+    #[test]
+    fn atomic_writes_are_whole_and_leave_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("leases.json");
+        std::thread::scope(|scope| {
+            for writer in 0..4u8 {
+                let path = path.clone();
+                scope.spawn(move || {
+                    for _ in 0..25 {
+                        write_atomic(&path, &[b'a' + writer; 4096]).unwrap();
+                    }
+                });
+            }
+        });
+        let written = std::fs::read(&path).unwrap();
+        assert_eq!(written.len(), 4096);
+        assert!(written.iter().all(|byte| *byte == written[0]));
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["leases.json".to_string()]);
+    }
 
     #[test]
     fn generations_parse_and_order() {

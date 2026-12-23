@@ -1675,18 +1675,29 @@ fn survey_builders(config: &ModelRotationConfig, hosts: &mut [HostPlan]) -> Vec<
             let spare_ram =
                 (capacity.ram_available_gib - capacity.current_file_gib - headroom).max(0.0);
             let measured = capacity.basis.facts_age_seconds.is_some();
-            let spare_cores = match (capacity.cpu_threads, capacity.cpu_load) {
-                (Some(cores), Some(load)) if measured => {
-                    Some((f64::from(cores) - load).floor().max(0.0) as u32)
-                }
-                _ => None,
-            };
             // An unset role may be an advisor: treat it as one.
             let advisor = config
                 .endpoints
                 .iter()
                 .find(|endpoint| endpoint.host.eq_ignore_ascii_case(&host.host))
                 .is_none_or(|endpoint| endpoint.advisor != Some(AdvisorRole::NotAdvisor));
+            let spare_cores = match (capacity.cpu_threads, capacity.cpu_load) {
+                (Some(cores), Some(load)) if measured => {
+                    let spare = (f64::from(cores) - load).floor().max(0.0) as u32;
+                    // A quiet 5-minute load says little about the next
+                    // advisor request: an advisor host lends at most a
+                    // share of its cores.
+                    Some(if advisor {
+                        spare.min(
+                            (f64::from(cores) * config.llama_cpp.advisor_build_core_fraction)
+                                .floor() as u32,
+                        )
+                    } else {
+                        spare
+                    })
+                }
+                _ => None,
+            };
             // An advisor host builds only on CPU it measurably has spare.
             if advisor && spare_cores.is_none_or(|spare| spare == 0) {
                 return None;

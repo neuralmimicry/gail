@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -642,6 +642,46 @@ impl ModelRotationRuntime {
         Some(leases)
     }
 
+    /// An unreadable lease file (a crash mid-write on a filesystem that
+    /// lost the data) grants nothing while it may still hold a live lease.
+    /// Once it is older than the lease TTL every lease in it has expired
+    /// (a held lease is rewritten at least every TTL), so it is moved aside
+    /// and treated as empty, loudly.
+    fn recover_unreadable_leases(
+        &self,
+        path: &Path,
+        error: &str,
+    ) -> std::result::Result<BTreeMap<String, RotationLease>, String> {
+        let ttl = self.config.policy.lease.ttl_seconds;
+        let age = fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .map(|age| age.as_secs());
+        if !age.is_some_and(|age| age > ttl) {
+            return Err(format!(
+                "lease file {} unreadable: {error} (no lease is granted until it is older than the {ttl} s lease TTL)",
+                path.display()
+            ));
+        }
+        let mut aside = path.as_os_str().to_owned();
+        aside.push(format!(".unreadable-{}", unix_now()));
+        let aside = PathBuf::from(aside);
+        fs::rename(path, &aside).map_err(|rename| {
+            format!(
+                "lease file {} unreadable ({error}) and not moved aside: {rename}",
+                path.display()
+            )
+        })?;
+        tracing::error!(
+            path = %path.display(),
+            moved_to = %aside.display(),
+            %error,
+            "model rotation: the lease file was unreadable and older than the lease TTL; moved aside and treated as empty"
+        );
+        Ok(BTreeMap::new())
+    }
+
     fn update_leases<T>(
         &self,
         change: impl FnOnce(&mut BTreeMap<String, RotationLease>) -> (T, bool),
@@ -675,8 +715,10 @@ impl ModelRotationRuntime {
         }
         let mut leases: BTreeMap<String, RotationLease> = match fs::read(path) {
             Ok(raw) if raw.iter().all(u8::is_ascii_whitespace) => BTreeMap::new(),
-            Ok(raw) => serde_json::from_slice(&raw)
-                .map_err(|error| format!("lease file {} unreadable: {error}", path.display()))?,
+            Ok(raw) => match serde_json::from_slice(&raw) {
+                Ok(leases) => leases,
+                Err(error) => self.recover_unreadable_leases(path, &error.to_string())?,
+            },
             Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(error) => return Err(format!("lease file {}: {error}", path.display())),
         };
@@ -1902,6 +1944,48 @@ mod tests {
             fs::read(dir.path().join("leases.json")).unwrap(),
             b"{ truncated"
         );
+    }
+
+    /// Final round, item 1: an unreadable lease file (NUL bytes after a
+    /// crash) grants nothing while it may hold a live lease; once it is
+    /// older than the TTL it is moved aside and treated as empty.
+    #[test]
+    fn an_old_unreadable_lease_file_is_moved_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("leases.json");
+        fs::write(&path, [0u8; 64]).unwrap();
+        let runtime = runtime("http://127.0.0.1:9", dir.path());
+        let fresh = take(&runtime, "qc00");
+        assert!(!fresh.granted, "it may still hold a live lease");
+        assert!(fresh.reason.contains("unreadable"), "{}", fresh.reason);
+        let ttl = runtime.config.policy.lease.ttl_seconds;
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(ttl + 60))
+            .unwrap();
+        let decision = take(&runtime, "qc00");
+        assert!(decision.granted, "{}", decision.reason);
+        let aside: Vec<PathBuf> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("leases.json.unreadable-")
+            })
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(
+            fs::read(&aside[0]).unwrap(),
+            vec![0u8; 64],
+            "kept for a look"
+        );
+        let now: BTreeMap<String, RotationLease> =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(now.contains_key("qc00"));
     }
 
     /// Round 2, item 5: an endpoint without an `advisor` role refuses every

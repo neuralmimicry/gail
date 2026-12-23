@@ -220,8 +220,15 @@ impl VendorReport {
     /// current configuration (licences, allow-lists, exclusions, limits,
     /// configured families). A cached report never carries a nomination
     /// the configuration no longer allows.
+    /// A stale ranking (older than `stale_after_days`) nominates nothing:
+    /// its counts may no longer say which families are worth a canary.
     pub fn renominate(&mut self, config: &ModelRotationConfig, now_unix: u64) {
         renominate_families(&mut self.families, config, now_unix);
+        if self.is_stale(&config.vendor_discovery, now_unix) {
+            for family in &mut self.families {
+                family.nominated = false;
+            }
+        }
     }
 }
 
@@ -1260,10 +1267,15 @@ pub(crate) mod tests {
         let mut old: VendorReport = serde_json::from_value(old).unwrap();
         old.renominate(&ModelRotationConfig::default(), now);
         assert!(nominated(&old).is_empty());
-        // Staleness.
+        // Staleness: a stale ranking nominates nothing.
         let discovery = VendorDiscoveryConfig::default();
         assert!(!report.is_stale(&discovery, now + 6 * 86_400));
         assert!(report.is_stale(&discovery, now + 8 * 86_400));
+        let mut stale = report.clone();
+        stale.renominate(&ModelRotationConfig::default(), now + 6 * 86_400);
+        assert_eq!(nominated(&stale), vec!["gpt-oss", "mistral"]);
+        stale.renominate(&ModelRotationConfig::default(), now + 8 * 86_400);
+        assert!(nominated(&stale).is_empty());
     }
 
     #[test]

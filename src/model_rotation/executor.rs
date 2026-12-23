@@ -841,6 +841,16 @@ pub struct Executor {
     /// Renews the lease while it is held (a short TTL frees it soon after a
     /// crash; renewals keep it through a long canary or eval).
     pub lease_renewal: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// What the renewals last heard: until when the lease is known to be
+    /// held, and whether Gail refused a renewal.
+    pub lease_state: Arc<LeaseState>,
+}
+
+/// Shared between the run and its renewal task.
+#[derive(Debug, Default)]
+pub struct LeaseState {
+    pub valid_until_unix: std::sync::atomic::AtomicU64,
+    pub refused: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for Executor {
@@ -881,6 +891,7 @@ impl Executor {
             health_poll: Duration::from_secs(2),
             lease_held: Default::default(),
             lease_renewal: Default::default(),
+            lease_state: Default::default(),
             config: rotation,
         })
     }
@@ -1323,6 +1334,10 @@ impl Executor {
             .map_err(|error| format!("lease body: {error}"))?;
         if decision.granted {
             self.lease_held.store(true, Ordering::SeqCst);
+            self.lease_state
+                .valid_until_unix
+                .store(decision.expires_at_unix, Ordering::SeqCst);
+            self.lease_state.refused.store(false, Ordering::SeqCst);
             self.renew_lease_while_held(&base, purpose, decision.expires_at_unix);
         }
         Ok(decision)
@@ -1342,6 +1357,7 @@ impl Executor {
             Duration::from_secs((expires_at_unix.saturating_sub(now_unix()) / 3).clamp(1, 3600))
         };
         let mut wait = every(expires_at_unix);
+        let state = self.lease_state.clone();
         let request = self
             .authed(
                 self.client
@@ -1350,6 +1366,7 @@ impl Executor {
             )
             .json(&json!({"host": self.exec().host_id, "purpose": purpose}));
         *renewal = Some(tokio::spawn(async move {
+            use std::sync::atomic::Ordering;
             loop {
                 tokio::time::sleep(wait).await;
                 let Some(request) = request.try_clone() else {
@@ -1359,10 +1376,18 @@ impl Executor {
                     Ok(response) if response.status().is_success() => {
                         match response.json::<LeaseDecision>().await {
                             Ok(decision) if decision.granted => {
+                                state
+                                    .valid_until_unix
+                                    .store(decision.expires_at_unix, Ordering::SeqCst);
                                 wait = every(decision.expires_at_unix);
+                                continue;
                             }
                             Ok(decision) => {
-                                tracing::warn!(reason = %decision.reason, "model rotation: lease renewal refused")
+                                // Someone else may hold it now: the run
+                                // stops before its next production step.
+                                tracing::warn!(reason = %decision.reason, "model rotation: lease renewal refused; the lease is lost");
+                                state.refused.store(true, Ordering::SeqCst);
+                                return;
                             }
                             Err(error) => {
                                 tracing::warn!(%error, "model rotation: lease renewal unreadable")
@@ -1370,12 +1395,30 @@ impl Executor {
                         }
                     }
                     Ok(response) => {
-                        tracing::warn!(status = %response.status(), "model rotation: lease renewal refused");
+                        tracing::warn!(status = %response.status(), "model rotation: lease renewal failed");
                     }
                     Err(error) => tracing::warn!(%error, "model rotation: lease renewal failed"),
                 }
+                // Not renewed: try again soon, while the lease still runs
+                // (it is lost once `valid_until_unix` passes).
+                wait = every(state.valid_until_unix.load(Ordering::SeqCst))
+                    .min(Duration::from_secs(15));
             }
         }));
+    }
+
+    /// Why the lease this run took is no longer held (a renewal was
+    /// refused, or it ran out without one), if it is not.
+    pub fn lease_lost(&self) -> Option<String> {
+        use std::sync::atomic::Ordering;
+        if !self.lease_held.load(Ordering::SeqCst) {
+            return Some("no rotation lease is held".to_string());
+        }
+        if self.lease_state.refused.load(Ordering::SeqCst) {
+            return Some("Gail refused the lease renewal".to_string());
+        }
+        let until = self.lease_state.valid_until_unix.load(Ordering::SeqCst);
+        (now_unix() >= until).then(|| format!("the lease ran out at {until} without a renewal"))
     }
 
     /// Give the lease back (it also expires on its own).
@@ -1386,6 +1429,8 @@ impl Executor {
         {
             task.abort();
         }
+        self.lease_state.valid_until_unix.store(0, Ordering::SeqCst);
+        self.lease_state.refused.store(false, Ordering::SeqCst);
         if !self.lease_held.swap(false, Ordering::SeqCst) {
             return;
         }
@@ -1931,6 +1976,14 @@ impl Executor {
 
     /// One pass. Always writes a status file.
     pub async fn run_once(&self) -> (Outcome, HostStatus) {
+        // One run per host: a second one (a timer overlap, a manual run)
+        // would fight over the canary port and the unit. It exits at once
+        // and writes and reports nothing, because a report ends the host's
+        // lease, which the running one holds.
+        let _run_lock = match self.lock_run() {
+            Ok(lock) => lock,
+            Err(early) => return *early,
+        };
         let (outcome, mut status) = self.run_inner().await;
         self.release_lease().await;
         tracing::info!(
@@ -1943,6 +1996,53 @@ impl Executor {
         self.write_status(&mut status);
         self.report(&status).await;
         (outcome, status)
+    }
+
+    /// The host-local run lock (`executor.run_lock_path`), held until the
+    /// returned file is dropped.
+    fn lock_run(&self) -> std::result::Result<File, Box<(Outcome, HostStatus)>> {
+        let path = Path::new(&self.exec().run_lock_path);
+        let early = |outcome, state: &str, detail: String| {
+            Box::new((
+                outcome,
+                HostStatus {
+                    schema: STATUS_SCHEMA.to_string(),
+                    host: self.exec().host_id.clone(),
+                    state: state.to_string(),
+                    detail,
+                    ..HostStatus::default()
+                },
+            ))
+        };
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .map_err(|error| {
+                early(
+                    Outcome::Refused,
+                    "run_lock_unavailable",
+                    format!("cannot open {}: {error}", path.display()),
+                )
+            })?;
+        if file.try_lock_exclusive().is_err() {
+            return Err(early(
+                Outcome::Busy,
+                "busy_run",
+                format!(
+                    "another model-rotator run holds {}; this one exits without touching anything",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(file)
     }
 
     /// Refresh the incumbent's eval baseline when it is missing, stale or
@@ -2422,6 +2522,13 @@ impl Executor {
                 return (Outcome::Refused, status);
             }
         };
+        // The last check before production is touched: never restart
+        // without the lease (the renewals may have failed or been refused).
+        if let Some(reason) = self.lease_lost() {
+            status.state = "lease_lost".to_string();
+            status.detail = format!("{reason}: the swap is not started (retried later)");
+            return (Outcome::Pending, status);
+        }
         let dropin = render_dropin(self.exec(), &plan.plan_id, &desired);
         // A swap without a full (GPU-placed) side-by-side eval runs the eval
         // in place.
@@ -2522,6 +2629,12 @@ impl Executor {
                 (Outcome::Done, status)
             }
             Err((error, failure)) => {
+                // A rollback to the incumbent is always allowed, lease or
+                // not; nothing else runs after it.
+                let lease_note = self
+                    .lease_lost()
+                    .map(|reason| format!("; {reason} (the rollback to the incumbent still ran)"))
+                    .unwrap_or_default();
                 let rollback = self
                     .service
                     .write_dropin(previous.as_deref())
@@ -2537,7 +2650,7 @@ impl Executor {
                         .is_ok();
                 status.state = "rolled_back".to_string();
                 status.detail = format!(
-                    "{error}; rollback {}",
+                    "{error}; rollback {}{lease_note}",
                     if healthy_again {
                         "healthy"
                     } else {

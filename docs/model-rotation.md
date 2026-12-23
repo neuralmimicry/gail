@@ -298,7 +298,8 @@ under the current configuration (`exclude_families`, `eligible_licences`,
 `family_orgs`, `trusted_gguf_publishers`, `max_challengers`). A cache from
 before `gguf_seen` existed trusts nobody until the next refresh. A ranking
 older than `stale_after_days` (7), because refreshes keep failing, sets
-`vendors_stale` in the plan and adds a note.
+`vendors_stale` in the plan, adds a note, and nominates nothing until a
+refresh succeeds.
 
 Every Hub and ollama.com response body is read with a cap of 8 MiB (checked
 against `Content-Length`, then while streaming). A larger body fails that
@@ -431,7 +432,10 @@ only (`spare_cores`). `jobs` is the smallest of the cost's `jobs`, the jobs
 that fit in spare RAM, and `spare_cores`, so a build never defaults to all
 cores. A host whose spare CPU is unknown gets 0 jobs (`note` says why). A
 host that serves an advisor (`advisor: member` or `primary`, or no role set)
-is not listed at all unless it has at least one measured spare core.
+is not listed at all unless it has at least one measured spare core, and it
+lends at most `llama_cpp.advisor_build_core_fraction` (0.5) of its cores,
+however idle the 5-minute load looks: the advisor needs them the moment a
+request arrives.
 
 **The scheduling rule** (owner, 23 December 2026). ARM64 builds can run on
 n1sdp, but n1sdp has only 32 GB and 4 cores and serves Qwen4.
@@ -542,23 +546,47 @@ Each canary, swap and incumbent eval runs under Gail's rotation lease
 A lease expires after `policy.lease.ttl_seconds` (20 minutes). The executor
 renews it every third of its remaining life while it works (a long canary
 keeps it), and stops renewing when it releases it or exits. A dead executor
-or a reboot therefore frees it within the TTL. A status report from a host
+or a reboot therefore frees it within the TTL. A renewal that fails is
+retried within 15 s. The lease counts as lost once Gail refuses a renewal
+or it runs out without one. A lost lease never restarts production: the
+swap is not started (`lease_lost`, exit 14). A rollback to the incumbent
+always runs, lease or not, and its detail notes the loss. A canary carries on
+to its verdict (it never touches production), and the swap that may follow
+asks for the lease again. A status report from a host
 also ends that host's lease, since the executor reports only after its run
 is over: a later run that finds `keep` or `active` frees a lease a crashed run
 left behind.
 
 `lease_path` is the source of truth. Every grant, renewal and release reads
-it, applies the change and writes it back atomically under an exclusive
-lock on `<lease_path>.lock`, so Gail processes that share the file never
-grant conflicting leases. A lease that cannot be written is not granted
-(`lease not recorded`; the executor reports `lease_unavailable`, exit 14),
-and an unreadable file grants nothing and is never overwritten. Every
-replica must see the same `lease_path` on a filesystem with working `flock`.
-The live deployment runs one replica with the Recreate strategy and keeps
-`/app/data` on a hostPath, so this holds. `lease_path` and
+it, applies the change and writes it back under an exclusive lock on
+`<lease_path>.lock` (on a blocking thread, never an async worker), so Gail
+processes that share the file never grant conflicting leases. Writes are
+atomic and durable: a temp file, fsynced, renamed, then the directory
+fsynced. A lease that cannot be written is not granted (`lease not
+recorded`; the executor reports `lease_unavailable`, exit 14). An unreadable
+file grants nothing while it is younger than the TTL, because it may still
+hold a live lease. Once it is older, every lease it held has expired, so it
+is moved aside to `<lease_path>.unreadable-<unix>`, logged as an error and
+treated as empty.
+
+**Leases need one Gail replica, or a shared filesystem with working
+`flock`.** A hostPath is per node: replicas on two nodes would each lock and
+read their own file and could grant conflicting leases. The live deployment
+runs one replica with the Recreate strategy and keeps `/app/data` on a
+hostPath on qc01, so this holds. Before scaling Gail out, move `lease_path`
+to shared storage that supports `flock` (not every NFS setup does). `lease_path` and
 `vendor_discovery.cache_path` default to `leases.json` and `vendors.json`
 next to `status_dir`, the persistent volume, unless set. A host without the
 lease reports `busy_lease` (exit 10) and retries.
+
+### One run per host
+
+Each executor run holds `executor.run_lock_path`
+(`/run/gail-model-rotator.lock`) with `flock` from start to finish. A second
+run on the host, from a timer overlap or a manual start, exits at once as
+`busy_run` (exit 10). It downloads, launches, writes and reports nothing,
+since a report would end the lease the running one holds. It is never
+recorded as a `load` failure from the shared canary port.
 
 ### Stranded downloads
 
@@ -580,11 +608,11 @@ These are the same codes the quiet-restart hooks use.
 | Code | Meaning |
 |---|---|
 | 0 | Done or nothing to do: `keep`, `active`, `planned`, `canary_passed` or `rotated` (including a slow but working rotation). |
-| 10 | Busy: the lock is held, Gail has requests in flight, or another host holds a conflicting lease. |
+| 10 | Busy: the lock is held, another run on the host holds the run lock (`busy_run`), Gail has requests in flight, or another host holds a conflicting lease. |
 | 11 | No failover: no healthy peer covers the tier. |
-| 12 | Refused: disk, a llama.cpp build without the architecture, a missing gate or lease URL, unset advisor roles (`refused_lease`), lock or drop-in errors. |
+| 12 | Refused: disk, a llama.cpp build without the architecture, a missing gate or lease URL, unset advisor roles (`refused_lease`), the run lock cannot be opened (`run_lock_unavailable`), lock or drop-in errors. |
 | 13 | Unhealthy: the canary failed functionally (incumbent untouched) or the unit was rolled back. |
-| 14 | Pending: the plan is unavailable, a download is incomplete or failed its checksum, the canary or swap is deferred for memory, the canary was inconclusive or the in-place check went unanswered (then `inconclusive_backoff` until its retry time), or Gail's lease endpoint is unreachable or could not record the lease. Retried on the next timer tick. |
+| 14 | Pending: the plan is unavailable, a download is incomplete or failed its checksum, the canary or swap is deferred for memory, the canary was inconclusive or the in-place check went unanswered (then `inconclusive_backoff` until its retry time), Gail's lease endpoint is unreachable or could not record the lease, or the lease was lost before the swap (`lease_lost`). Retried on the next timer tick. |
 
 ## Runbook: promoting hosts
 
@@ -640,7 +668,7 @@ model_rotation:
   plan_path: /srv/gail-training/model-rotation/plan.json
   status_dir: /srv/gail-training/model-rotation/status
   catalog_cache_path: /srv/gail-training/model-rotation/catalog.json
-  # lease_path: default leases.json next to status_dir (shared by every replica)
+  # lease_path: default leases.json next to status_dir (one Gail replica, or shared storage with flock)
   memory_headroom_gib: 4
   kv_cache_gib: 2               # KV allowance only when the GGUF header is unknown
   disk_margin_gib: 10
@@ -702,6 +730,7 @@ model_rotation:
     build_cpu: {jobs: 4, base_ram_gib: 1, ram_per_job_gib: 1}    # ~5 GiB at 4 jobs
     build_cuda: {jobs: 4, base_ram_gib: 2, ram_per_job_gib: 3}   # ~14 GiB at 4 jobs
     never_build_on: ["qc*"]
+    advisor_build_core_fraction: 0.5   # most an advisor host lends to a build
   endpoints:
     - host: qc00                # matches executor.host_id
       tier: cpu-overflow        # failover peers share a tier
@@ -735,6 +764,7 @@ model_rotation:
     inconclusive_retry_base_seconds: 21600   # doubled per consecutive unanswered run
     inconclusive_retry_max_seconds: 604800
     in_place_min_answered_fraction: 0.5      # below: roll back, no failure
+    run_lock_path: /run/gail-model-rotator.lock   # one run per host
     cleanup_stranded: true
     stranded_grace_seconds: 172800
     collect_facts: true

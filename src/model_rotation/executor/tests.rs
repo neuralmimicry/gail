@@ -352,6 +352,7 @@ impl Fixture {
                 llama_server_bin: self.root.join("llama-server").display().to_string(),
                 serve_args: vec!["--port".to_string(), "18080".to_string()],
                 lock_path: self.root.join("hook.lock").display().to_string(),
+                run_lock_path: self.root.join("run.lock").display().to_string(),
                 canary_start_timeout_seconds: 30,
                 hf_base: Some(self.hub.uri()),
                 ..RotationExecutorConfig::default()
@@ -374,6 +375,7 @@ impl Fixture {
             health_poll: Duration::from_millis(20),
             lease_held: Default::default(),
             lease_renewal: Default::default(),
+            lease_state: Default::default(),
         }
     }
 
@@ -1700,4 +1702,121 @@ async fn a_held_lease_is_renewed_until_released() {
     assert!(released.contains(&"DELETE".to_string()));
     tokio::time::sleep(Duration::from_millis(1600)).await;
     assert_eq!(posts(fixture.lease_requests().await), posts(released));
+}
+
+/// Final round, item 2: a refused renewal loses the lease, and so does
+/// running out without one.
+#[tokio::test]
+async fn a_refused_renewal_loses_the_lease() {
+    let fixture = Fixture::new().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/model-rotation/lease"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "host": "qc00",
+            "granted": true,
+            "expires_at_unix": now_unix() + 3,
+            "reason": "granted",
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&fixture.gail)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/model-rotation/lease"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "host": "qc00",
+            "granted": false,
+            "holders": ["qc02"],
+            "reason": "conflicts with qc02 (same tier `cpu`)",
+        })))
+        .with_priority(2)
+        .mount(&fixture.gail)
+        .await;
+    let executor = fixture.executor(RotationMode::Rotate, 100.0);
+    assert!(executor.lease_lost().is_some(), "nothing held yet");
+    assert!(executor.acquire_lease("swap").await.unwrap().granted);
+    assert_eq!(executor.lease_lost(), None);
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    let lost = executor.lease_lost().expect("the renewal was refused");
+    assert!(lost.contains("refused"), "{lost}");
+    // A lease that runs out without a renewal is lost too.
+    executor.release_lease().await;
+    executor
+        .lease_held
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    executor
+        .lease_state
+        .valid_until_unix
+        .store(now_unix() - 1, std::sync::atomic::Ordering::SeqCst);
+    assert!(executor.lease_lost().unwrap().contains("ran out"));
+}
+
+/// Final round, item 2: the swap never restarts production without the
+/// lease, even when it was granted earlier in the run.
+#[tokio::test]
+async fn the_swap_never_starts_without_the_lease() {
+    let fixture = Fixture::new().await;
+    fixture.write_plan(RotationMode::Rotate, false);
+    fixture.production_serves(&["qwen3.5:9b"]).await;
+    fixture.gate(true, true).await;
+    // Granted, but already over (as after renewals that kept failing).
+    Mock::given(method("POST"))
+        .and(path("/v1/model-rotation/lease"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "host": "qc00",
+            "granted": true,
+            "expires_at_unix": now_unix() - 1,
+            "reason": "granted",
+        })))
+        .with_priority(1)
+        .mount(&fixture.gail)
+        .await;
+    let (outcome, status) = fixture.executor(RotationMode::Rotate, 4.0).run_once().await;
+    assert_eq!(outcome, Outcome::Pending, "{status:?}");
+    assert_eq!(status.state, "lease_lost");
+    assert!(status.detail.contains("not started"), "{}", status.detail);
+    assert_eq!(*fixture.service.restarts.lock().unwrap(), 0);
+    assert!(fixture.service.writes.lock().unwrap().is_empty());
+    assert!(status.failed_candidates.is_empty());
+}
+
+/// Final round, item 3: a second run on the host exits as busy without
+/// touching anything, and never reports (a report ends the first run's
+/// lease).
+#[tokio::test]
+async fn a_second_run_on_the_host_exits_busy() {
+    use fs2::FileExt;
+    let fixture = Fixture::new().await;
+    fixture.write_plan(RotationMode::Canary, false);
+    fixture.production_serves(&["qwen3.5:9b"]).await;
+    let mut previous = failed_before(&fixture.desired());
+    previous.state = "running".to_string();
+    fixture.previous(previous.clone());
+    let held = fs::File::create(fixture.root.join("run.lock")).unwrap();
+    held.lock_exclusive().unwrap();
+    let (outcome, status) = fixture
+        .executor(RotationMode::Canary, 100.0)
+        .run_once()
+        .await;
+    assert_eq!(outcome, Outcome::Busy);
+    assert_eq!(status.state, "busy_run");
+    assert!(fixture.launches.lock().unwrap().is_empty());
+    assert!(fixture.lease_purposes().await.is_empty());
+    assert_eq!(fixture.status().state, "running", "status file untouched");
+    let reports = fixture
+        .gail
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path() == "/v1/model-rotation/status")
+        .count();
+    assert_eq!(reports, 0);
+    // Once the first run ends, the next one runs normally.
+    FileExt::unlock(&held).unwrap();
+    let (_, status) = fixture
+        .executor(RotationMode::Canary, 100.0)
+        .run_once()
+        .await;
+    assert_ne!(status.state, "busy_run");
 }
