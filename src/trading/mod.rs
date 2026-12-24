@@ -7098,8 +7098,11 @@ fn compute_fuzzy_inputs(
 
     let ai_consensus = consensus.signal.clamp(-1.0, 1.0);
 
-    // Rough research sentiment from match scores.
-    let mut research_sentiment = if research.is_empty() {
+    // Rough research sentiment from match scores. No match is no evidence:
+    // the merged Refiner context always carries header lines, so an index
+    // that returned nothing used to score 0 here and read as -0.2 (bearish)
+    // on every evaluation.
+    let mut research_sentiment = if research.is_empty() || research.matches.is_empty() {
         0.0
     } else {
         let avg_score: f64 = research.matches.iter().map(|m| m.score).sum::<f64>()
