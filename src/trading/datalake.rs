@@ -1346,35 +1346,13 @@ async fn load_samples_from_file(
             loaded.push(sample);
         }
     }
-    Ok(dedupe_samples(loaded))
+    // One reload reads every target symbol, and a cycle's symbols share a
+    // minute bucket: deduplicating by bucket alone kept one symbol a minute.
+    Ok(dedupe_samples_by_symbol(loaded))
 }
 
-fn dedupe_samples(samples: Vec<MarketSample>) -> Vec<MarketSample> {
-    if samples.is_empty() {
-        return samples;
-    }
-    let mut by_bucket: HashMap<i64, MarketSample> = HashMap::new();
-    for sample in samples {
-        match by_bucket.get(&sample.captured_bucket) {
-            Some(previous) if !sample.supersedes(previous) => {}
-            _ => {
-                by_bucket.insert(sample.captured_bucket, sample);
-            }
-        }
-    }
-    let mut deduped = by_bucket.into_values().collect::<Vec<_>>();
-    deduped.sort_by(|left, right| {
-        left.captured_bucket
-            .cmp(&right.captured_bucket)
-            .then_with(|| {
-                left.captured_ts
-                    .partial_cmp(&right.captured_ts)
-                    .unwrap_or(Ordering::Equal)
-            })
-    });
-    deduped
-}
-
+/// One sample per exchange, symbol (base and quote) and bucket: a full
+/// observation over a price-only one, then the latest.
 fn dedupe_samples_by_symbol(samples: Vec<MarketSample>) -> Vec<MarketSample> {
     if samples.is_empty() {
         return samples;
@@ -2286,8 +2264,7 @@ mod tests {
         assert_eq!(full.captured_bucket, later_price_only.captured_bucket);
 
         for kept in [
-            dedupe_samples(vec![full.clone(), later_price_only.clone()]),
-            dedupe_samples(vec![later_price_only.clone(), full.clone()]),
+            dedupe_samples_by_symbol(vec![full.clone(), later_price_only.clone()]),
             dedupe_samples_by_symbol(vec![later_price_only.clone(), full.clone()]),
         ] {
             assert_eq!(kept.len(), 1);
@@ -2533,6 +2510,68 @@ mod tests {
         );
         assert!(long.momentum_mid_pct.is_some());
         assert!(long.drawdown_pct.is_some_and(|drawdown| drawdown < -30.0));
+    }
+
+    /// Regression: the file reload deduplicated by minute bucket alone, so
+    /// the ~20 symbols an evaluation cycle stores in the same minute came
+    /// back as one. That is all the history a restart has while the
+    /// Postgres mirror is not ready (24 Dec 2026, 02:46 UTC).
+    #[tokio::test]
+    async fn a_file_reload_keeps_every_symbol_sampled_in_the_same_minute() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("history.jsonl");
+        let bucket_start = 1_798_080_000.0;
+        let row = |exchange: &str, symbol: &str, offset: f64, price: f64| MarketSample {
+            observation_time_contract: MARKET_DATALAKE_SCHEMA_VERSION as i32,
+            exchange: exchange.into(),
+            symbol: symbol.into(),
+            captured_ts: bucket_start + offset,
+            captured_bucket: ((bucket_start + offset) / 60.0).floor() as i64,
+            price,
+            ..Default::default()
+        };
+        let mut rows = (0..20)
+            .map(|index| row("bitget", &format!("COIN{index}/USDT"), index as f64, 1.0))
+            .collect::<Vec<_>>();
+        // The same base on another quote and on another venue is a different
+        // market; a repeat of a market in the same minute keeps the latest.
+        rows.push(row("bitget", "COIN0/USDC", 30.0, 2.0));
+        rows.push(row("binance", "COIN0/USDT", 31.0, 3.0));
+        rows.push(row("bitget", "COIN0/USDT", 40.0, 4.0));
+        rows.push(row("bitget", "COIN1/USDT", 0.5, 5.0));
+        assert!(
+            rows.iter()
+                .all(|row| row.captured_bucket == rows[0].captured_bucket)
+        );
+        append_samples_to_file(&path, &rows).await.unwrap();
+
+        let targets = rows
+            .iter()
+            .map(|row| market_feature_key(&row.exchange, &row.symbol))
+            .collect::<HashSet<_>>();
+        let loaded = load_samples_from_file(&path, &targets, 0.0).await.unwrap();
+        let prices = loaded
+            .iter()
+            .map(|sample| {
+                (
+                    market_feature_key(&sample.exchange, &sample.symbol),
+                    sample.price,
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        assert_eq!(loaded.len(), 22, "one row per market");
+        assert_eq!(prices.len(), 22);
+        assert_eq!(prices[&market_feature_key("bitget", "COIN0/USDT")], 4.0);
+        assert_eq!(prices[&market_feature_key("bitget", "COIN0/USDC")], 2.0);
+        assert_eq!(prices[&market_feature_key("binance", "COIN0/USDT")], 3.0);
+        // The earlier repeat (0.5 s) does not replace the 1 s row.
+        assert_eq!(prices[&market_feature_key("bitget", "COIN1/USDT")], 1.0);
+        for index in 2..20 {
+            assert_eq!(
+                prices[&market_feature_key("bitget", &format!("COIN{index}/USDT"))],
+                1.0
+            );
+        }
     }
 
     #[tokio::test]
