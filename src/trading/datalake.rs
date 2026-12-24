@@ -2512,6 +2512,67 @@ mod tests {
         assert!(long.drawdown_pct.is_some_and(|drawdown| drawdown < -30.0));
     }
 
+    #[tokio::test]
+    async fn bootstrap_is_required_when_metadata_is_missing() {
+        let temp = tempdir().expect("temp dir");
+        let mut config = TradingConfig {
+            market_datalake_file_path: temp.path().join("lake.jsonl").to_string_lossy().to_string(),
+            ..TradingConfig::default()
+        };
+        config.normalize();
+        let lake = MarketDataLake::new(&config, None, SharedTradingState::new(100, 100)).await;
+        let reason = lake.bootstrap_required_reason().await;
+        assert_eq!(reason.as_deref(), Some("initial_startup"));
+    }
+
+    #[tokio::test]
+    async fn restart_recovers_market_history_from_the_file_lake() {
+        let temp = tempdir().expect("temp dir");
+        let mut config = TradingConfig {
+            market_datalake_file_path: temp.path().join("lake.jsonl").to_string_lossy().to_string(),
+            market_datalake_bucket_seconds: 60,
+            market_datalake_short_window_minutes: 30,
+            market_datalake_mid_window_hours: 2,
+            market_datalake_long_window_days: 1,
+            market_datalake_min_samples: 4,
+            ..TradingConfig::default()
+        };
+        config.normalize();
+        let first = MarketDataLake::new(&config, None, SharedTradingState::new(100, 100)).await;
+        let base_ts = now_ts() - 3_600.0;
+        let snapshots = (0..12)
+            .map(|idx| {
+                let price = 600.0 + idx as f64 * 2.0;
+                MarketSnapshot {
+                    exchange: "binance".to_string(),
+                    symbol: "BNB/USDT".to_string(),
+                    price,
+                    price_change_pct_1h: None,
+                    price_change_pct_24h: Some((price - 600.0) / 600.0 * 100.0),
+                    volume_24h: Some(1_000_000.0),
+                    volume_change_pct: None,
+                    high_24h: Some(price + 1.0),
+                    low_24h: Some(price - 1.0),
+                    fetched_at: base_ts + idx as f64 * 300.0,
+                    microstructure: Default::default(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let summary = first.ingest_snapshots(&snapshots).await;
+        assert_eq!(summary.persisted, snapshots.len());
+        drop(first);
+
+        let restarted = MarketDataLake::new(&config, None, SharedTradingState::new(100, 100)).await;
+        let features = restarted
+            .features_for_symbol("binance", "BNB/USDT")
+            .await
+            .expect("file-backed history should be recovered after restart");
+        assert!(features.samples >= 4);
+        // 55 minutes of recovered samples cover the 30-minute window only.
+        assert!(features.momentum_short_pct.unwrap_or_default() > 0.0);
+        assert_eq!(features.momentum_mid_pct, None);
+    }
+
     /// Regression: the file reload deduplicated by minute bucket alone, so
     /// the ~20 symbols an evaluation cycle stores in the same minute came
     /// back as one. That is all the history a restart has while the
@@ -2572,67 +2633,6 @@ mod tests {
                 1.0
             );
         }
-    }
-
-    #[tokio::test]
-    async fn bootstrap_is_required_when_metadata_is_missing() {
-        let temp = tempdir().expect("temp dir");
-        let mut config = TradingConfig {
-            market_datalake_file_path: temp.path().join("lake.jsonl").to_string_lossy().to_string(),
-            ..TradingConfig::default()
-        };
-        config.normalize();
-        let lake = MarketDataLake::new(&config, None, SharedTradingState::new(100, 100)).await;
-        let reason = lake.bootstrap_required_reason().await;
-        assert_eq!(reason.as_deref(), Some("initial_startup"));
-    }
-
-    #[tokio::test]
-    async fn restart_recovers_market_history_from_the_file_lake() {
-        let temp = tempdir().expect("temp dir");
-        let mut config = TradingConfig {
-            market_datalake_file_path: temp.path().join("lake.jsonl").to_string_lossy().to_string(),
-            market_datalake_bucket_seconds: 60,
-            market_datalake_short_window_minutes: 30,
-            market_datalake_mid_window_hours: 2,
-            market_datalake_long_window_days: 1,
-            market_datalake_min_samples: 4,
-            ..TradingConfig::default()
-        };
-        config.normalize();
-        let first = MarketDataLake::new(&config, None, SharedTradingState::new(100, 100)).await;
-        let base_ts = now_ts() - 3_600.0;
-        let snapshots = (0..12)
-            .map(|idx| {
-                let price = 600.0 + idx as f64 * 2.0;
-                MarketSnapshot {
-                    exchange: "binance".to_string(),
-                    symbol: "BNB/USDT".to_string(),
-                    price,
-                    price_change_pct_1h: None,
-                    price_change_pct_24h: Some((price - 600.0) / 600.0 * 100.0),
-                    volume_24h: Some(1_000_000.0),
-                    volume_change_pct: None,
-                    high_24h: Some(price + 1.0),
-                    low_24h: Some(price - 1.0),
-                    fetched_at: base_ts + idx as f64 * 300.0,
-                    microstructure: Default::default(),
-                }
-            })
-            .collect::<Vec<_>>();
-        let summary = first.ingest_snapshots(&snapshots).await;
-        assert_eq!(summary.persisted, snapshots.len());
-        drop(first);
-
-        let restarted = MarketDataLake::new(&config, None, SharedTradingState::new(100, 100)).await;
-        let features = restarted
-            .features_for_symbol("binance", "BNB/USDT")
-            .await
-            .expect("file-backed history should be recovered after restart");
-        assert!(features.samples >= 4);
-        // 55 minutes of recovered samples cover the 30-minute window only.
-        assert!(features.momentum_short_pct.unwrap_or_default() > 0.0);
-        assert_eq!(features.momentum_mid_pct, None);
     }
 
     #[tokio::test]
