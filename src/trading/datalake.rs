@@ -33,8 +33,18 @@ use super::{
 const POSTGRES_PRUNE_INTERVAL_SECONDS: f64 = 3_600.0;
 // v4: every `*_24h` field is a trailing-day aggregate. v3 live rows summed the
 // dashboard's whole candle series (weeks of candles) and v3 bootstrap rows held
-// one candle's volume and range, so neither may feed v4 features or replay.
+// one candle's volume and range, so neither may feed v4 statistics or replay;
+// their price and time still feed price history (see below).
 const MARKET_DATALAKE_SCHEMA_VERSION: u32 = 4;
+/// The oldest observation contract whose price and observation time are
+/// sound. v3 fixed observation times; only its `*_24h` aggregates were wrong.
+/// Rows from this contract up to the current one feed price history only:
+/// their `*_24h` fields and microstructure are dropped when they are loaded,
+/// they never become native replay frames, and realised volatility ignores
+/// them. Excluding them outright left every symbol with history only from
+/// the v4 cut-over (30 Nov 2026), so no 60-day momentum or drawdown existed
+/// for any live-sampled symbol.
+const MARKET_DATALAKE_PRICE_ONLY_MIN_CONTRACT: i32 = 3;
 // Postgres is an optional mirror for the append-only file lake. Database
 // startup, reads and writes all run outside evaluation and decision tasks.
 const MARKET_DATALAKE_POSTGRES_OPERATION_TIMEOUT_SECONDS: u64 = 30;
@@ -64,8 +74,9 @@ pub struct MarketSample {
     /// Version of the observation contract. Pre-v3 history could stamp a
     /// candle close at its open or fabricate a missing time. Pre-v4 rows
     /// labelled whole-series or single-candle aggregates as 24h statistics.
-    /// Retain those rows for audit, but never reload them into decisions or
-    /// native validation.
+    /// Retain those rows for audit. Pre-v3 rows never reload; v3 rows reload
+    /// as price-only history ([`MARKET_DATALAKE_PRICE_ONLY_MIN_CONTRACT`])
+    /// and never as native validation frames.
     pub observation_time_contract: i32,
     pub exchange: String,
     pub symbol: String,
@@ -98,6 +109,43 @@ impl Default for MarketSample {
             microstructure: MarketMicrostructure::default(),
         }
     }
+}
+
+impl MarketSample {
+    /// A sample whose contract vouches for its price and time only.
+    fn is_price_only(&self) -> bool {
+        self.observation_time_contract < MARKET_DATALAKE_SCHEMA_VERSION as i32
+    }
+
+    /// Whether this sample should hold its bucket in place of `current`: a
+    /// newer contract first, then the later observation.
+    fn supersedes(&self, current: &MarketSample) -> bool {
+        (self.observation_time_contract, self.captured_ts)
+            > (current.observation_time_contract, current.captured_ts)
+    }
+}
+
+/// A stored row as decision history, or `None` when its contract is too old
+/// to trust even its price. Price-only rows keep their contract number, so
+/// they stay recognisable, and lose every field their contract got wrong.
+fn history_sample(sample: MarketSample) -> Option<MarketSample> {
+    let contract = sample.observation_time_contract;
+    if contract == MARKET_DATALAKE_SCHEMA_VERSION as i32 {
+        return Some(sample);
+    }
+    if !(MARKET_DATALAKE_PRICE_ONLY_MIN_CONTRACT..MARKET_DATALAKE_SCHEMA_VERSION as i32)
+        .contains(&contract)
+    {
+        return None;
+    }
+    Some(MarketSample {
+        price_change_pct_24h: None,
+        volume_24h: None,
+        high_24h: None,
+        low_24h: None,
+        microstructure: MarketMicrostructure::default(),
+        ..sample
+    })
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -796,7 +844,16 @@ impl MarketDataLake {
                 .iter_mut()
                 .find(|item| item.captured_bucket == sample.captured_bucket)
             {
-                if replace_existing_bucket && sample.captured_ts >= existing.captured_ts {
+                // A price-only row never displaces a full observation.
+                let replaces = match sample
+                    .observation_time_contract
+                    .cmp(&existing.observation_time_contract)
+                {
+                    Ordering::Greater => true,
+                    Ordering::Equal => sample.captured_ts >= existing.captured_ts,
+                    Ordering::Less => false,
+                };
+                if replace_existing_bucket && replaces {
                     *existing = sample.clone();
                 }
             } else if deque
@@ -900,6 +957,11 @@ fn build_native_backtest_frames(
             let mut rows = Vec::new();
             let mut previous_interval = None;
             for (index, sample) in samples.iter().enumerate() {
+                // Price-only rows are history for later frames, never a
+                // frame: their 24h statistics and microstructure are unknown.
+                if sample.is_price_only() {
+                    continue;
+                }
                 let interval_bucket = (sample.captured_ts / interval as f64).floor() as i64;
                 if previous_interval == Some(interval_bucket) {
                     continue;
@@ -1012,6 +1074,8 @@ fn compute_features(
     let long_momentum = window_change_pct(long_window).filter(|_| long_covered);
     // Return dispersion between consecutive samples does not depend on how
     // far back the series reaches, so it is reported for any long window.
+    // Price-only rows are left out so that their sparser cadence does not
+    // change the dispersion measured on full observations.
     let volatility_pct = realized_volatility_pct(long_window);
     let drawdown_pct = drawdown_from_peak_pct(long_window).filter(|_| long_covered);
     let short_volume_avg = average_volume(short_window);
@@ -1071,13 +1135,18 @@ fn window_change_pct(samples: &[MarketSample]) -> Option<f64> {
 }
 
 fn realized_volatility_pct(samples: &[MarketSample]) -> Option<f64> {
-    if samples.len() < 3 {
+    let prices = samples
+        .iter()
+        .filter(|sample| !sample.is_price_only())
+        .map(|sample| sample.price)
+        .collect::<Vec<_>>();
+    if prices.len() < 3 {
         return None;
     }
     let mut returns = Vec::new();
-    for window in samples.windows(2) {
-        let prev = window[0].price;
-        let next = window[1].price;
+    for window in prices.windows(2) {
+        let prev = window[0];
+        let next = window[1];
         if prev > 0.0 && next > 0.0 {
             returns.push((next / prev).ln());
         }
@@ -1239,7 +1308,7 @@ async fn load_samples_from_file(
         let Ok(mut sample) = serde_json::from_str::<MarketSample>(&line) else {
             continue;
         };
-        if sample.observation_time_contract != MARKET_DATALAKE_SCHEMA_VERSION as i32 {
+        if sample.observation_time_contract < MARKET_DATALAKE_PRICE_ONLY_MIN_CONTRACT {
             continue;
         }
         sample.exchange = normalize_exchange(&sample.exchange);
@@ -1247,7 +1316,9 @@ async fn load_samples_from_file(
         if sample.captured_ts + f64::EPSILON < since_ts {
             continue;
         }
-        if target_keys.contains(&market_feature_key(&sample.exchange, &sample.symbol)) {
+        if target_keys.contains(&market_feature_key(&sample.exchange, &sample.symbol))
+            && let Some(sample) = history_sample(sample)
+        {
             loaded.push(sample);
         }
     }
@@ -1261,7 +1332,7 @@ fn dedupe_samples(samples: Vec<MarketSample>) -> Vec<MarketSample> {
     let mut by_bucket: HashMap<i64, MarketSample> = HashMap::new();
     for sample in samples {
         match by_bucket.get(&sample.captured_bucket) {
-            Some(previous) if previous.captured_ts >= sample.captured_ts => {}
+            Some(previous) if !sample.supersedes(previous) => {}
             _ => {
                 by_bucket.insert(sample.captured_bucket, sample);
             }
@@ -1291,7 +1362,7 @@ fn dedupe_samples_by_symbol(samples: Vec<MarketSample>) -> Vec<MarketSample> {
             sample.captured_bucket,
         );
         match by_symbol_bucket.get(&key) {
-            Some(previous) if previous.captured_ts >= sample.captured_ts => {}
+            Some(previous) if !sample.supersedes(previous) => {}
             _ => {
                 by_symbol_bucket.insert(key, sample);
             }
@@ -1451,13 +1522,13 @@ async fn load_samples_from_postgres(
             FROM gail_market_snapshots
             WHERE symbol = $1
               AND captured_ts >= $2
-              AND observation_time_contract = $3
+              AND observation_time_contract >= $3
             ORDER BY captured_bucket ASC
             "#,
             &[
                 &normalize_symbol(symbol),
                 &since_ts,
-                &(MARKET_DATALAKE_SCHEMA_VERSION as i32),
+                &MARKET_DATALAKE_PRICE_ONLY_MIN_CONTRACT,
             ],
         )
         .await
@@ -1479,6 +1550,7 @@ async fn load_samples_from_postgres(
             microstructure: serde_json::from_value(row.get("microstructure")).unwrap_or_default(),
         })
         .filter(|sample| sample.exchange == target_exchange)
+        .filter_map(history_sample)
         .collect::<Vec<_>>())
 }
 
@@ -1783,6 +1855,214 @@ mod tests {
             .unwrap()
             .get(0);
         assert_eq!(total, 2, "migration preserves the original observation");
+    }
+
+    /// A stored v3 row as the live lake holds it: sound price and time, but
+    /// 24h fields and microstructure that must never be read.
+    fn stored_v3_row(symbol: &str, captured_ts: f64, price: f64) -> MarketSample {
+        MarketSample {
+            observation_time_contract: 3,
+            exchange: "bitget".into(),
+            symbol: symbol.into(),
+            captured_ts,
+            captured_bucket: (captured_ts / 60.0).floor() as i64,
+            price,
+            price_change_pct_24h: Some(500.0),
+            volume_24h: Some(1.0e12),
+            high_24h: Some(1.0e9),
+            low_24h: Some(0.0),
+            microstructure: MarketMicrostructure {
+                quote_volume_24h: Some(1.0e15),
+                best_bid: Some(price * 0.5),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn v4_row(symbol: &str, captured_ts: f64, price: f64, volume: f64) -> MarketSample {
+        MarketSample {
+            observation_time_contract: MARKET_DATALAKE_SCHEMA_VERSION as i32,
+            exchange: "bitget".into(),
+            symbol: symbol.into(),
+            captured_ts,
+            captured_bucket: (captured_ts / 60.0).floor() as i64,
+            price,
+            price_change_pct_24h: Some(1.0),
+            volume_24h: Some(volume),
+            high_24h: Some(price + 0.001),
+            low_24h: Some(price - 0.001),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn v3_rows_reload_as_price_only_history() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("history.jsonl");
+        let pre_v3 = MarketSample {
+            observation_time_contract: 2,
+            ..stored_v3_row("ETH/USDT", 1_790_000_000.0, 90.0)
+        };
+        let v3 = stored_v3_row("ETH/USDT", 1_790_003_600.0, 100.0);
+        let v4 = v4_row("ETH/USDT", 1_790_007_200.0, 101.0, 5_000.0);
+        append_samples_to_file(&path, &[pre_v3, v3.clone(), v4.clone()])
+            .await
+            .unwrap();
+        let loaded = load_samples_from_file(
+            &path,
+            &HashSet::from([market_feature_key("bitget", "ETH/USDT")]),
+            0.0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(loaded.len(), 2, "pre-v3 rows still never reload");
+
+        let price_only = &loaded[0];
+        assert!(price_only.is_price_only());
+        assert_eq!(price_only.observation_time_contract, 3);
+        assert_eq!(price_only.captured_ts, v3.captured_ts);
+        assert_eq!(price_only.captured_bucket, v3.captured_bucket);
+        assert_eq!(price_only.price, 100.0);
+        assert_eq!(price_only.price_change_pct_24h, None);
+        assert_eq!(price_only.volume_24h, None);
+        assert_eq!(price_only.high_24h, None);
+        assert_eq!(price_only.low_24h, None);
+        assert_eq!(
+            serde_json::to_value(&price_only.microstructure).unwrap(),
+            serde_json::to_value(MarketMicrostructure::default()).unwrap()
+        );
+
+        let full = &loaded[1];
+        assert!(!full.is_price_only());
+        assert_eq!(full.volume_24h, Some(5_000.0));
+        assert_eq!(full.high_24h, v4.high_24h);
+        assert_eq!(full.price_change_pct_24h, Some(1.0));
+    }
+
+    /// 38 days of hourly v3 history before 23 days of 15-minute v4 samples,
+    /// as on 24 Dec 2026. The v3 rows supply the 60-day momentum and drawdown
+    /// from their prices; every other feature equals the v4-only value.
+    #[test]
+    fn price_only_history_feeds_long_momentum_and_drawdown_only() {
+        let config = MarketDataLakeConfig::from_trading_config(&TradingConfig::default(), None);
+        let now = 1_798_080_000.0;
+        let v4 = (0..=23 * 96)
+            .map(|index| {
+                let age = (23 * 96 - index) as f64 * 900.0;
+                let price = 1.0 + 0.2 * index as f64 / (23.0 * 96.0);
+                v4_row("SOL/USDT", now - age, price, 1_000.0 + index as f64)
+            })
+            .collect::<Vec<_>>();
+        // Flat at 1.5 with one 2.0 peak 40 days back; one sample sits exactly
+        // at the 60-day window start.
+        let v3 = (24 * 24..=61 * 24)
+            .rev()
+            .map(|hours_back| {
+                let price = if hours_back == 40 * 24 { 2.0 } else { 1.5 };
+                stored_v3_row("SOL/USDT", now - hours_back as f64 * 3_600.0, price)
+            })
+            .filter_map(history_sample)
+            .collect::<Vec<_>>();
+        let combined = v3.iter().chain(v4.iter()).cloned().collect::<Vec<_>>();
+
+        let without = compute_features(&v4, now, &config).expect("v4 features");
+        let with = compute_features(&combined, now, &config).expect("combined features");
+
+        assert_eq!(without.momentum_long_pct, None, "23 days is not 60");
+        assert_eq!(without.drawdown_pct, None);
+        let long = with.momentum_long_pct.expect("60 days are covered");
+        assert!((long - (1.2 / 1.5 - 1.0) * 100.0).abs() < 1e-9, "{long}");
+        let drawdown = with.drawdown_pct.expect("a 60-day peak is known");
+        // The v3 price peak, not its stored 1e9 "high_24h".
+        assert!(
+            (drawdown - (1.2 / 2.0 - 1.0) * 100.0).abs() < 1e-9,
+            "{drawdown}"
+        );
+
+        assert_eq!(with.momentum_short_pct, without.momentum_short_pct);
+        assert_eq!(with.momentum_mid_pct, without.momentum_mid_pct);
+        assert_eq!(with.volatility_pct, without.volatility_pct);
+        assert_eq!(
+            with.volume_ratio_short_long,
+            without.volume_ratio_short_long
+        );
+        assert!(with.samples > without.samples);
+    }
+
+    #[test]
+    fn price_only_rows_never_become_replay_frames_but_feed_their_history() {
+        let config = MarketDataLakeConfig::from_trading_config(&TradingConfig::default(), None);
+        let replay = NativeBacktestConfig {
+            frame_interval_seconds: 3_600,
+            symbol_limit: 2,
+            ..Default::default()
+        };
+        let now = 1_798_080_000.0;
+        let first_v4 = now - 10.0 * 3_600.0;
+        let mut samples = (11..=61 * 24)
+            .rev()
+            .map(|hours_back| {
+                stored_v3_row("BTC/USDT", now - hours_back as f64 * 3_600.0, 80_000.0)
+            })
+            .filter_map(history_sample)
+            .collect::<Vec<_>>();
+        samples.extend(
+            (0..=10)
+                .map(|index| v4_row("BTC/USDT", first_v4 + index as f64 * 3_600.0, 81_000.0, 9.0)),
+        );
+        let frames = build_native_backtest_frames(
+            HashMap::from([(market_feature_key("bitget", "BTC/USDT"), samples)]),
+            &config,
+            &replay,
+        );
+        assert_eq!(frames.len(), 11, "one frame per v4 sample, none for v3");
+        assert!(
+            frames
+                .iter()
+                .flat_map(|frame| frame.snapshots.iter())
+                .all(|snapshot| snapshot.fetched_at >= first_v4
+                    && snapshot.volume_24h == Some(9.0))
+        );
+        let latest = frames.last().unwrap();
+        let features = &latest.historical_features[&market_feature_key("bitget", "BTC/USDT")];
+        assert!(features.momentum_long_pct.is_some_and(|pct| pct > 1.2));
+    }
+
+    #[tokio::test]
+    async fn a_price_only_row_never_displaces_a_full_observation() {
+        let full = v4_row("XRP/USDT", 1_798_080_000.0, 2.0, 7.0);
+        let later_price_only = history_sample(MarketSample {
+            captured_ts: full.captured_ts + 10.0,
+            ..stored_v3_row("XRP/USDT", full.captured_ts, 1.0)
+        })
+        .unwrap();
+        assert_eq!(full.captured_bucket, later_price_only.captured_bucket);
+
+        for kept in [
+            dedupe_samples(vec![full.clone(), later_price_only.clone()]),
+            dedupe_samples(vec![later_price_only.clone(), full.clone()]),
+            dedupe_samples_by_symbol(vec![later_price_only.clone(), full.clone()]),
+        ] {
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].price, 2.0);
+            assert!(!kept[0].is_price_only());
+        }
+
+        let temp = tempdir().unwrap();
+        let mut trading = TradingConfig {
+            market_datalake_file_path: temp.path().join("lake.jsonl").to_string_lossy().to_string(),
+            ..TradingConfig::default()
+        };
+        trading.normalize();
+        let lake = MarketDataLake::new(&trading, None, SharedTradingState::new(10, 10)).await;
+        lake.merge_samples_into_cache(std::slice::from_ref(&full))
+            .await;
+        lake.merge_samples_into_cache(std::slice::from_ref(&later_price_only))
+            .await;
+        let state = lake.state.lock().await;
+        let cached = &state.samples_by_symbol[&market_feature_key("bitget", "XRP/USDT")];
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].price, 2.0);
     }
 
     #[tokio::test]
