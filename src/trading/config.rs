@@ -65,6 +65,21 @@ pub struct TradingConfig {
     /// highest-quality candidates.
     pub advisory_candidate_limit: usize,
 
+    /// System prompt the trading advisors receive. "v1" (the default) is the
+    /// prompt in use since before this setting existed. "v2" adds the markout
+    /// horizon, the round-trip cost and net-edge hurdle computed from this
+    /// configuration's fee, slippage and edge settings, and how to read "n/a"
+    /// fields and missing research. An unknown value is logged and read as
+    /// "v1". The JSON schema and safety rules are the same in every variant.
+    pub advisor_prompt_variant: String,
+
+    /// Per-advisor exceptions to `advisor_prompt_variant`, so one advisor can
+    /// test a variant while the others keep the default. `provider` is the
+    /// provider profile `name` (case-insensitive), which names one host even
+    /// when several profiles serve the same model. Entries with an empty
+    /// name or an unknown variant are logged and ignored.
+    pub advisor_prompt_variant_overrides: Vec<AdvisorPromptVariantOverride>,
+
     /// Maximum USD value per micro-trade.
     pub micro_trade_max_usd: f64,
 
@@ -478,6 +493,10 @@ impl Default for TradingConfig {
             advisor_round_timeout_seconds: 900.0,
             advisor_early_quorum: 1,
             advisory_candidate_limit: 8,
+            advisor_prompt_variant: super::advisor::AdvisorPromptVariant::default()
+                .as_str()
+                .to_string(),
+            advisor_prompt_variant_overrides: Vec::new(),
             micro_trade_max_usd: 25.0,
             micro_trade_min_usd: 1.0,
             max_open_positions: 40,
@@ -691,6 +710,7 @@ impl TradingConfig {
             .advisor_early_quorum
             .clamp(1, self.max_parallel_advisors.max(1));
         self.advisory_candidate_limit = self.advisory_candidate_limit.clamp(1, 20);
+        self.normalize_advisor_prompt_variants();
         self.market_snapshot_ttl_seconds = self.market_snapshot_ttl_seconds.clamp(1.0, 900.0);
         self.advisory_ttl_seconds = self.advisory_ttl_seconds.clamp(1.0, 900.0);
         self.max_reprice_drift_bps = self.max_reprice_drift_bps.clamp(1.0, 2_500.0);
@@ -843,6 +863,65 @@ impl TradingConfig {
         self.paper_qualification_validity_seconds = self
             .paper_qualification_validity_seconds
             .clamp(300, 90 * 24 * 60 * 60);
+    }
+}
+
+/// One advisor's exception to `trading.advisor_prompt_variant`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AdvisorPromptVariantOverride {
+    /// Provider profile `name`, matched case-insensitively.
+    pub provider: String,
+    /// Prompt variant for that advisor, for example "v2".
+    pub variant: String,
+}
+
+impl TradingConfig {
+    /// Read the variant names as lower-case known variants. A typo must not
+    /// stop the bridge or put an advisor on an unintended prompt, so unknown
+    /// values fall back to the default prompt and are logged.
+    fn normalize_advisor_prompt_variants(&mut self) {
+        use super::advisor::AdvisorPromptVariant;
+        self.advisor_prompt_variant =
+            match AdvisorPromptVariant::parse(&self.advisor_prompt_variant) {
+                Some(variant) => variant.as_str().to_string(),
+                None => {
+                    warn!(
+                        variant = %self.advisor_prompt_variant,
+                        "trading.advisor_prompt_variant: unknown variant, using v1"
+                    );
+                    AdvisorPromptVariant::default().as_str().to_string()
+                }
+            };
+        let mut seen = HashSet::new();
+        let mut overrides = Vec::new();
+        for entry in std::mem::take(&mut self.advisor_prompt_variant_overrides) {
+            let provider = entry.provider.trim().to_string();
+            let Some(variant) = AdvisorPromptVariant::parse(&entry.variant) else {
+                warn!(
+                    provider = %provider,
+                    variant = %entry.variant,
+                    "trading.advisor_prompt_variant_overrides: unknown variant, entry ignored"
+                );
+                continue;
+            };
+            if provider.is_empty() {
+                warn!("trading.advisor_prompt_variant_overrides: entry without a provider ignored");
+                continue;
+            }
+            if !seen.insert(provider.to_ascii_lowercase()) {
+                warn!(
+                    provider = %provider,
+                    "trading.advisor_prompt_variant_overrides: repeated provider, first entry kept"
+                );
+                continue;
+            }
+            overrides.push(AdvisorPromptVariantOverride {
+                provider,
+                variant: variant.as_str().to_string(),
+            });
+        }
+        self.advisor_prompt_variant_overrides = overrides;
     }
 }
 

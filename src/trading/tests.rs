@@ -225,6 +225,8 @@ mod tests {
             ),
             parsed_ok: true,
             weight,
+            prompt_variant: "v1".to_string(),
+            prompt_hash: String::new(),
         }
     }
 
@@ -242,6 +244,8 @@ mod tests {
             raw_response: String::new(),
             parsed_ok: false,
             weight,
+            prompt_variant: "v1".to_string(),
+            prompt_hash: String::new(),
         }
     }
 
@@ -9320,6 +9324,61 @@ mod tests {
         let (features, _) = crate::trading::quant_net_edge_features(&btc, None);
         assert!((features[index] - (4_868.0_f64 * 60_280.0).ln_1p()).abs() < 1e-9);
         assert_eq!(features[index + 1], 0.0, "volume is present");
+    }
+
+    /// Every live advisory from 8 to 24 Dec 2026 had zero research matches,
+    /// yet the merged Refiner context still held its header lines, so the
+    /// context was not empty and the missing evidence scored as bearish.
+    #[test]
+    fn research_with_no_matches_is_neutral_not_bearish() {
+        let consensus = AiConsensus::uncertain();
+        let portfolio = make_portfolio(186.0);
+        let config = default_config();
+        let snapshot = make_snapshot("bitget", "ETH/USDT", 2_950.0, 1.0, 9_000_000.0);
+        let sentiment = |research: &crate::trading::refiner::ResearchContext| {
+            crate::trading::compute_fuzzy_inputs(
+                Some(&snapshot),
+                None,
+                &consensus,
+                research,
+                &portfolio,
+                None,
+                &config,
+            )
+            .research_sentiment
+        };
+        let header_only = crate::trading::refiner::ResearchContext {
+            query: "cryptocurrency market sentiment ETH bitget".to_string(),
+            context: "Preferred sites: bloomberg.com\n\
+                      Time relevance policy: newest timestamped evidence ranks above older or undated matches.\n\
+                      Reference date (UTC): 2026-12-24\n\
+                      Timestamp coverage: 0/0 matches carried parseable dates.\n\n"
+                .to_string(),
+            matches: Vec::new(),
+            source: "refiner/crypto".to_string(),
+        };
+        assert!(
+            !header_only.is_empty(),
+            "the header makes the context non-empty"
+        );
+        assert_eq!(sentiment(&header_only), 0.0);
+        assert_eq!(
+            sentiment(&crate::trading::refiner::ResearchContext::empty("crypto")),
+            0.0
+        );
+
+        let matched = crate::trading::refiner::ResearchContext {
+            matches: vec![crate::trading::refiner::RagMatch {
+                id: "news-1".to_string(),
+                score: 0.9,
+                content: "ETH demand rises".to_string(),
+                source: Some("bloomberg.com".to_string()),
+                citation: None,
+                published_at_unix: None,
+            }],
+            ..header_only.clone()
+        };
+        assert!((sentiment(&matched) - 0.16).abs() < 1e-9);
     }
 
     /// The fuzzy volume input means relative volume (1.0 = usual). Absolute

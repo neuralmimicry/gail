@@ -314,6 +314,89 @@ async fn teacher_requests_carry_the_configured_model_and_bounds() {
     );
 }
 
+/// A row as the ledger records it: `prompt_text` is the flattened request,
+/// so it starts with the trimmed system prompt and a newline.
+fn ledger_shaped_entry(id: i64, system: &str, user: &str) -> LedgerInteraction {
+    let mut row = entry(id, &format!("{}\n{user}", system.trim()), Some(GOOD));
+    row.system_prompt = Some(system.to_string());
+    row
+}
+
+#[test]
+fn dataset_lines_carry_the_system_prompt_once() {
+    let system = "You are a trading advisor.\nReturn JSON only.";
+    let user = "MARKET DATA:\n  rank=1: bitget/BTC/USDT: price=1.0";
+    let row = ledger_shaped_entry(21, system, user);
+    let example = DatasetExample {
+        entry_index: 0,
+        assistant: GOOD.to_string(),
+        source: ExampleSource::Original,
+    };
+    let line = dataset_line(&row, &example);
+    let messages = line["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[0]["content"], system);
+    assert_eq!(messages[1]["role"], "user");
+    assert_eq!(messages[1]["content"], user);
+    let copies = messages
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .map(|content| content.matches("You are a trading advisor.").count())
+        .sum::<usize>();
+    assert_eq!(copies, 1);
+}
+
+#[test]
+fn prompts_that_do_not_start_with_the_system_prompt_are_unchanged() {
+    // Legacy rows and rows whose user text merely begins with the same words.
+    let mut legacy = entry(22, "Explain the plan.", Some(GOOD));
+    legacy.system_prompt = Some("You are Gail.".to_string());
+    assert_eq!(user_prompt_text(&legacy), "Explain the plan.");
+
+    let mut no_separator = entry(23, "You are Gail.Really?", Some(GOOD));
+    no_separator.system_prompt = Some("You are Gail.".to_string());
+    assert_eq!(user_prompt_text(&no_separator), "You are Gail.Really?");
+
+    let mut no_system = entry(24, "You are Gail.\nHello", Some(GOOD));
+    no_system.system_prompt = None;
+    assert_eq!(user_prompt_text(&no_system), "You are Gail.\nHello");
+
+    // A padded system prompt is trimmed before flattening.
+    let padded = ledger_shaped_entry(25, "  You are Gail.  ", "Hello");
+    assert_eq!(user_prompt_text(&padded), "Hello");
+}
+
+#[tokio::test(start_paused = true)]
+async fn teacher_requests_carry_the_system_prompt_once() {
+    let config = enabled_config();
+    let backend = ScriptedTeacher::default();
+    let mut row = ledger_shaped_entry(26, "You are Gail.", "Explain the plan.");
+    row.response_text = Some(SHORT_ORIGINAL.to_string());
+    let _ = run_teacher_stage(&config, &backend, &[row]).await;
+    let requests = backend.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].system.as_deref(), Some("You are Gail."));
+    assert_eq!(requests[0].prompt, "Explain the plan.");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_prompt_length_limit_counts_the_system_prompt_once() {
+    let system = "S".repeat(600);
+    let user = "U".repeat(300);
+    let config = TrainerTeacherConfig {
+        max_prompt_chars: 1_000,
+        ..enabled_config()
+    };
+    let backend = ScriptedTeacher::default();
+    let mut row = ledger_shaped_entry(27, &system, &user);
+    row.response_text = Some(SHORT_ORIGINAL.to_string());
+    // 900 characters of real prompt: counted twice it was 1,501 and refused.
+    let (_, report) = run_teacher_stage(&config, &backend, &[row]).await;
+    assert_eq!(kept(&report, KeptOriginal::PromptTooLong), 0);
+    assert_eq!(report.eligible, 1);
+}
+
 // ------------------------------------------------------------- provenance
 
 #[test]

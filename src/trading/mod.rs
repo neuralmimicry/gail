@@ -390,6 +390,8 @@ async fn run_evaluation_loop(
     );
     let fuzzy_engine = FuzzyEngine::new();
     let postgres_dsn = service.config().storage.postgres_dsn.clone();
+    let advisor_prompts = advisor::AdvisorPromptSettings::from_config(&config);
+    advisor_prompts.log_configuration(&service.config().providers);
     let advisor = TradingAdvisor::new(
         service,
         config.advisor_timeout_seconds,
@@ -397,7 +399,8 @@ async fn run_evaluation_loop(
         config.advisor_early_quorum,
         config.advisory_candidate_limit,
     )
-    .with_min_buy_usd(config.micro_trade_min_usd);
+    .with_min_buy_usd(config.micro_trade_min_usd)
+    .with_prompt_settings(advisor_prompts);
     let decision_engine = DecisionEngine::new(config.fuzzy_weight);
     let data_path = PathBuf::from(&config.data_path);
     let market_data_lake = if config.market_datalake_enabled {
@@ -7098,8 +7101,11 @@ fn compute_fuzzy_inputs(
 
     let ai_consensus = consensus.signal.clamp(-1.0, 1.0);
 
-    // Rough research sentiment from match scores.
-    let mut research_sentiment = if research.is_empty() {
+    // Rough research sentiment from match scores. No match is no evidence:
+    // the merged Refiner context always carries header lines, so an index
+    // that returned nothing used to score 0 here and read as -0.2 (bearish)
+    // on every evaluation.
+    let mut research_sentiment = if research.is_empty() || research.matches.is_empty() {
         0.0
     } else {
         let avg_score: f64 = research.matches.iter().map(|m| m.score).sum::<f64>()

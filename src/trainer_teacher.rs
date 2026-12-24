@@ -253,6 +253,30 @@ pub fn original_examples(entries: &[LedgerInteraction]) -> Vec<DatasetExample> {
         .collect()
 }
 
+/// The user turn of a ledger exchange, without its system prompt.
+///
+/// The ledger's `prompt_text` is the flattened request: the trimmed system
+/// prompt, a newline, then the message texts (`flatten_prompt_text`). Paired
+/// with `system_prompt` as it stands, every training row and teacher request
+/// carried the system prompt twice. A prompt that does not start with the
+/// system prompt followed by a newline is returned unchanged.
+fn user_prompt_text(entry: &LedgerInteraction) -> &str {
+    let prompt = entry.prompt_text.as_str();
+    let Some(system) = entry
+        .system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|system| !system.is_empty())
+    else {
+        return prompt;
+    };
+    match prompt.strip_prefix(system) {
+        Some("") => "",
+        Some(rest) => rest.strip_prefix('\n').unwrap_or(prompt),
+        None => prompt,
+    }
+}
+
 /// One dataset line. `messages` is what the trainers read; `metadata`
 /// carries the ledger context and the example's provenance.
 pub fn dataset_line(entry: &LedgerInteraction, example: &DatasetExample) -> Value {
@@ -262,7 +286,7 @@ pub fn dataset_line(entry: &LedgerInteraction, example: &DatasetExample) -> Valu
     {
         messages.push(json!({"role": "system", "content": system}));
     }
-    messages.push(json!({"role": "user", "content": entry.prompt_text}));
+    messages.push(json!({"role": "user", "content": user_prompt_text(entry)}));
     messages.push(json!({"role": "assistant", "content": example.assistant}));
     let mut metadata = json!({
         "request_id": entry.request_id,
@@ -549,13 +573,15 @@ pub async fn run_teacher_stage<B: TeacherBackend>(
     for (example_index, example) in originals.iter().enumerate() {
         let entry = &entries[example.entry_index];
         if is_redacted(entry.prompt_text.as_str())
-            || entry.prompt_text.trim().is_empty()
+            || user_prompt_text(entry).trim().is_empty()
             || is_redacted(example.assistant.as_str())
         {
             report.keep(KeptOriginal::Redacted);
             continue;
         }
-        let prompt_chars = entry.prompt_text.chars().count()
+        // The system prompt is counted once: `prompt_text` already held it,
+        // so rows were refused as too long at about half the real limit.
+        let prompt_chars = user_prompt_text(entry).chars().count()
             + entry
                 .system_prompt
                 .as_deref()
@@ -674,7 +700,7 @@ async fn teacher_worker<B: TeacherBackend>(
                 .system_prompt
                 .clone()
                 .filter(|system| !system.trim().is_empty()),
-            prompt: entry.prompt_text.clone(),
+            prompt: user_prompt_text(entry).to_string(),
             request_category: entry.request_category.clone(),
             max_tokens: Some(config.max_tokens),
             temperature: Some(config.temperature),

@@ -988,25 +988,7 @@ fn build_native_backtest_frames(
                 else {
                     continue;
                 };
-                rows.push((
-                    interval_bucket,
-                    MarketSnapshot {
-                        exchange: sample.exchange.clone(),
-                        symbol: sample.symbol.clone(),
-                        price: sample.price,
-                        price_change_pct_1h: features.momentum_short_pct,
-                        price_change_pct_24h: sample.price_change_pct_24h,
-                        volume_24h: sample.volume_24h,
-                        volume_change_pct: features
-                            .volume_ratio_short_long
-                            .map(|ratio| (ratio - 1.0) * 100.0),
-                        high_24h: sample.high_24h,
-                        low_24h: sample.low_24h,
-                        fetched_at: sample.captured_ts,
-                        microstructure: sample.microstructure.clone(),
-                    },
-                    features,
-                ));
+                rows.push((interval_bucket, replay_snapshot(sample), features));
             }
             rows
         })
@@ -1036,6 +1018,28 @@ fn build_native_backtest_frames(
         frames.drain(..frames.len() - backtest_config.maximum_frames);
     }
     frames
+}
+
+/// The market snapshot a replay frame presents for `sample`: exactly the
+/// fields the live snapshot carried, as the lake stored them. The lake does
+/// not store the 1 h change or the volume change, and the live graph feed
+/// never sets them, so replay leaves both `None`, as live does. Filling them
+/// from the history features counted the 1 h momentum twice in the quant
+/// signal and dropped the 24 h change it falls back to live.
+fn replay_snapshot(sample: &MarketSample) -> MarketSnapshot {
+    MarketSnapshot {
+        exchange: sample.exchange.clone(),
+        symbol: sample.symbol.clone(),
+        price: sample.price,
+        price_change_pct_1h: None,
+        price_change_pct_24h: sample.price_change_pct_24h,
+        volume_24h: sample.volume_24h,
+        volume_change_pct: None,
+        high_24h: sample.high_24h,
+        low_24h: sample.low_24h,
+        fetched_at: sample.captured_ts,
+        microstructure: sample.microstructure.clone(),
+    }
 }
 
 fn sample_from_snapshot(snapshot: &MarketSnapshot, bucket_seconds: u64) -> Option<MarketSample> {
@@ -1072,9 +1076,9 @@ fn compute_features(
     }
     let latest = samples.last()?;
     let anchor_ts = latest.captured_ts;
-    let short_window = window_slice(samples, anchor_ts - config.short_window_seconds as f64);
-    let mid_window = window_slice(samples, anchor_ts - config.mid_window_seconds as f64);
-    let long_window = window_slice(samples, anchor_ts - config.long_window_seconds as f64);
+    let short_window = window_slice(samples, anchor_ts, config.short_window_seconds as f64);
+    let mid_window = window_slice(samples, anchor_ts, config.mid_window_seconds as f64);
+    let long_window = window_slice(samples, anchor_ts, config.long_window_seconds as f64);
     if long_window.len() < config.min_samples {
         return None;
     }
@@ -1129,14 +1133,35 @@ fn compute_features(
     })
 }
 
-fn window_slice(samples: &[MarketSample], since_ts: f64) -> &[MarketSample] {
+/// The samples of the `window_seconds` ending at `anchor_ts`, starting from
+/// the sample nearest the window start.
+///
+/// The window starts at the first sample inside it, unless the sample just
+/// before the start is nearer to it and no further outside than the
+/// coverage slack (`1 - HISTORY_WINDOW_MIN_COVERAGE` of the window). Without
+/// that edge sample a series sampled every 15 minutes covered its 60-minute
+/// window only when the sample four cycles back was at most exactly 3,600 s
+/// old: cycle jitter put it at 3,601-3,616 s about half the time, the first
+/// sample inside was then 2,700 s old (75 %), and the short momentum was
+/// "n/a" in about three quarters of live advisory rows (8-24 Dec 2026). A
+/// series sampled every 30 minutes had the same problem with the sample two
+/// cycles back.
+fn window_slice(samples: &[MarketSample], anchor_ts: f64, window_seconds: f64) -> &[MarketSample] {
     if samples.is_empty() {
         return samples;
     }
-    let idx = samples
+    let since_ts = anchor_ts - window_seconds;
+    let mut idx = samples
         .iter()
         .position(|sample| sample.captured_ts + f64::EPSILON >= since_ts)
         .unwrap_or(samples.len().saturating_sub(1));
+    if let Some(previous) = idx.checked_sub(1) {
+        let outside = since_ts - samples[previous].captured_ts;
+        let inside = samples[idx].captured_ts - since_ts;
+        if outside <= window_seconds * (1.0 - HISTORY_WINDOW_MIN_COVERAGE) && outside < inside {
+            idx = previous;
+        }
+    }
     &samples[idx..]
 }
 
@@ -2525,6 +2550,227 @@ mod tests {
         );
         assert!(long.momentum_mid_pct.is_some());
         assert!(long.drawdown_pct.is_some_and(|drawdown| drawdown < -30.0));
+    }
+
+    fn samples_every(
+        symbol: &str,
+        interval_seconds: f64,
+        count: usize,
+        end_ts: f64,
+    ) -> Vec<MarketSample> {
+        (0..count)
+            .map(|index| {
+                let age = (count - 1 - index) as f64 * interval_seconds;
+                MarketSample {
+                    observation_time_contract: MARKET_DATALAKE_SCHEMA_VERSION as i32,
+                    exchange: "bitget".to_string(),
+                    symbol: symbol.to_string(),
+                    captured_ts: end_ts - age,
+                    // Rising by 0.01 a sample from 1.00.
+                    price: 1.0 + 0.01 * index as f64,
+                    ..MarketSample::default()
+                }
+            })
+            .collect()
+    }
+
+    /// Regression for the 24 Dec finding: live 900 s evaluation cycles ran a
+    /// few seconds long, the sample four cycles back fell just outside the
+    /// 60-minute window, and the short momentum was "n/a" for most rows.
+    #[test]
+    fn a_sample_just_outside_the_window_start_anchors_the_window() {
+        let config = MarketDataLakeConfig::from_trading_config(&TradingConfig::default(), None);
+        let now = 1_798_080_000.0;
+        // A 904 s cadence: the sample four cycles back is 3,616 s old.
+        let samples = samples_every("ETH/USDT", 904.0, 120, now);
+        let features = compute_features(&samples, now, &config).expect("features");
+        let short = features
+            .momentum_short_pct
+            .expect("a 60-minute window sampled every 15 minutes is covered");
+        let expected = (samples[119].price / samples[115].price - 1.0) * 100.0;
+        assert!((short - expected).abs() < 1e-9, "{short} vs {expected}");
+
+        // A 30-minute cadence, two cycles back at 3,610 s.
+        let samples = samples_every("TRX/USDT", 1_805.0, 60, now);
+        let features = compute_features(&samples, now, &config).expect("features");
+        assert!(features.momentum_short_pct.is_some());
+    }
+
+    #[test]
+    fn a_sample_far_outside_the_window_start_is_not_used() {
+        let config = MarketDataLakeConfig::from_trading_config(&TradingConfig::default(), None);
+        let now = 1_798_080_000.0;
+        // A 50-minute cadence: the first sample inside the 60-minute window
+        // is 3,000 s old (83 %) and the one before is 2,400 s outside it,
+        // beyond the 360 s slack, so the short momentum stays unknown.
+        let samples = samples_every("ENA/USDT", 3_000.0, 40, now);
+        let features = compute_features(&samples, now, &config).expect("features");
+        assert_eq!(features.momentum_short_pct, None);
+
+        // A sample exactly at the window start is used as it is, and the one
+        // before it is not preferred.
+        let samples = samples_every("BTC/USDT", 900.0, 120, now);
+        let features = compute_features(&samples, now, &config).expect("features");
+        let expected = (samples[119].price / samples[115].price - 1.0) * 100.0;
+        assert!((features.momentum_short_pct.unwrap() - expected).abs() < 1e-9);
+    }
+
+    /// Samples at the given ages before `anchor_ts`, oldest first, priced
+    /// 1.00, 1.01, 1.02, ... so a window's momentum names its first sample.
+    fn samples_at_ages(symbol: &str, ages: &[f64], anchor_ts: f64) -> Vec<MarketSample> {
+        let mut ages = ages.to_vec();
+        ages.sort_by(|left, right| right.total_cmp(left));
+        ages.iter()
+            .enumerate()
+            .map(|(index, age)| MarketSample {
+                observation_time_contract: MARKET_DATALAKE_SCHEMA_VERSION as i32,
+                exchange: "bitget".to_string(),
+                symbol: symbol.to_string(),
+                captured_ts: anchor_ts - age,
+                price: 1.0 + 0.01 * index as f64,
+                ..MarketSample::default()
+            })
+            .collect()
+    }
+
+    /// Each window starts at the sample just outside it only when that
+    /// sample is within the slack (10 % of the window) and strictly nearer
+    /// the window start than the first sample inside it.
+    #[test]
+    fn every_window_start_prefers_the_nearer_edge_sample_within_the_slack() {
+        let config = MarketDataLakeConfig::from_trading_config(&TradingConfig::default(), None);
+        let anchor = 1_798_080_000.0;
+        type Pick = fn(&MarketHistoricalFeatures) -> Option<f64>;
+        let windows: [(&str, f64, Pick); 3] = [
+            ("short", config.short_window_seconds as f64, |f| {
+                f.momentum_short_pct
+            }),
+            ("mid", config.mid_window_seconds as f64, |f| {
+                f.momentum_mid_pct
+            }),
+            ("long", config.long_window_seconds as f64, |f| {
+                f.momentum_long_pct
+            }),
+        ];
+        // (case, seconds outside the start, seconds inside it, both in
+        // slack units, and which sample should start the window)
+        let cases = [
+            ("outside is nearer", 0.3, 0.5, Some("outside")),
+            ("inside is nearer", 0.5, 0.3, Some("inside")),
+            ("a tie keeps the inside sample", 0.4, 0.4, Some("inside")),
+            // The first inside sample covers only 85 %; the edge sample
+            // makes the window covered.
+            (
+                "the edge sample rescues coverage",
+                0.5,
+                1.5,
+                Some("outside"),
+            ),
+            ("beyond the slack is never used", 1.2, 1.5, None),
+        ];
+        for (window_name, window, pick) in windows {
+            let slack = window * (1.0 - HISTORY_WINDOW_MIN_COVERAGE);
+            for (case, outside, inside, expected) in cases {
+                // Enough recent samples for the long window's minimum.
+                let mut ages = (0..10)
+                    .map(|step| window * 0.05 * step as f64)
+                    .collect::<Vec<_>>();
+                ages.push(window - inside * slack);
+                ages.push(window + outside * slack);
+                let samples = samples_at_ages("ETH/USDT", &ages, anchor);
+                let features = compute_features(&samples, anchor, &config).expect("features");
+                let last = samples.last().unwrap().price;
+                let expected = expected.map(|start| {
+                    let first = match start {
+                        "outside" => samples[0].price,
+                        _ => samples[1].price,
+                    };
+                    (last / first - 1.0) * 100.0
+                });
+                let actual = pick(&features);
+                match (actual, expected) {
+                    (Some(actual), Some(expected)) => assert!(
+                        (actual - expected).abs() < 1e-9,
+                        "{window_name}: {case}: {actual} vs {expected}"
+                    ),
+                    (None, None) => {}
+                    _ => panic!("{window_name}: {case}: {actual:?} vs {expected:?}"),
+                }
+            }
+        }
+    }
+
+    /// The replay frame for an observation must give the quant evaluator the
+    /// same inputs the live cycle gave it for that observation.
+    #[test]
+    fn a_replay_frame_and_the_live_snapshot_give_the_quant_the_same_inputs() {
+        use crate::trading::quant::{QuantParameters, evaluate_symbol};
+
+        let config = MarketDataLakeConfig::from_trading_config(&TradingConfig::default(), None);
+        let replay_config = NativeBacktestConfig {
+            frame_interval_seconds: 900,
+            symbol_limit: 1,
+            ..Default::default()
+        };
+        // Thirty hours of 15-minute live snapshots as the graph feed builds
+        // them: no 1 h or volume change, and a 24 h change that differs from
+        // the lake's short momentum.
+        let end = 1_790_000_000.0;
+        let live = (0..120)
+            .map(|index| {
+                let price = 2.0 + 0.004 * index as f64 + 0.03 * (index as f64 * 0.7).sin();
+                MarketSnapshot {
+                    exchange: "bitget".to_string(),
+                    symbol: "ETH/USDT".to_string(),
+                    price,
+                    price_change_pct_1h: None,
+                    price_change_pct_24h: Some(-1.5 + 0.01 * index as f64),
+                    volume_24h: Some(1_000_000.0 + 5_000.0 * index as f64),
+                    volume_change_pct: None,
+                    high_24h: Some(price * 1.02),
+                    low_24h: Some(price * 0.97),
+                    fetched_at: end - (119 - index) as f64 * 900.0,
+                    microstructure: Default::default(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let samples = live
+            .iter()
+            .map(|snapshot| sample_from_snapshot(snapshot, 60).expect("valid sample"))
+            .collect::<Vec<_>>();
+        let key = market_feature_key("bitget", "ETH/USDT");
+        let frames = build_native_backtest_frames(
+            HashMap::from([(key.clone(), samples.clone())]),
+            &config,
+            &replay_config,
+        );
+        let frame = frames.last().expect("frames");
+        let replayed = &frame.snapshots[0];
+        let replayed_features = &frame.historical_features[&key];
+
+        let live_snapshot = live.last().unwrap();
+        let live_features = compute_features(&samples, end, &config).expect("features");
+        assert!(live_features.momentum_short_pct.is_some());
+        assert_ne!(
+            live_features.momentum_short_pct, live_snapshot.price_change_pct_24h,
+            "the test must tell the two sources apart"
+        );
+
+        assert_eq!(
+            serde_json::to_value(replayed).unwrap(),
+            serde_json::to_value(live_snapshot).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(replayed_features).unwrap(),
+            serde_json::to_value(&live_features).unwrap()
+        );
+        let parameters = QuantParameters::default();
+        let from_replay = evaluate_symbol(&parameters, replayed, Some(replayed_features));
+        let from_live = evaluate_symbol(&parameters, live_snapshot, Some(&live_features));
+        assert_eq!(from_replay.signal, from_live.signal);
+        assert_eq!(from_replay.confidence, from_live.confidence);
+        assert_eq!(from_replay.risk_score, from_live.risk_score);
+        assert_eq!(from_replay.actionable, from_live.actionable);
     }
 
     #[tokio::test]
