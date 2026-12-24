@@ -1809,9 +1809,14 @@ mod tests {
         assert_eq!(bootstrap_build_identity(None, "source-b"), "source-b");
     }
 
+    /// The Postgres tests share one database, and one of them drops a column
+    /// of the shared table, so they run one at a time.
+    static POSTGRES_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     #[ignore = "requires an isolated loopback PostgreSQL gail_test_history database"]
     async fn postgres_observation_contract_migrates_and_filters_legacy_rows() {
+        let _serial = POSTGRES_TESTS.lock().await;
         let dsn = std::env::var("GAIL_TEST_POSTGRES_DSN").expect("isolated test DSN");
         let parsed: tokio_postgres::Config = dsn.parse().unwrap();
         assert_eq!(parsed.get_dbname(), Some("gail_test_history"));
@@ -2217,6 +2222,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires an isolated loopback PostgreSQL gail_test_history database"]
     async fn postgres_reloads_price_only_and_full_rows_but_no_older_contract() {
+        let _serial = POSTGRES_TESTS.lock().await;
         let dsn = std::env::var("GAIL_TEST_POSTGRES_DSN").expect("isolated test DSN");
         let parsed: tokio_postgres::Config = dsn.parse().unwrap();
         assert_eq!(parsed.get_dbname(), Some("gail_test_history"));
@@ -2225,6 +2231,11 @@ mod tests {
         ));
         initialize_postgres_schema(&dsn).await.unwrap();
         let symbol = "PGTEST/USDT";
+        // The other Postgres test counts every row in the table, so this test
+        // clears its own rows before it starts and before it asserts.
+        let client = connect_postgres_client(&dsn).await.unwrap();
+        let clear = "DELETE FROM gail_market_snapshots WHERE symbol = $1";
+        client.execute(clear, &[&symbol]).await.unwrap();
         let ts = 1_798_080_000.0;
         let v2 = MarketSample {
             observation_time_contract: 2,
@@ -2242,6 +2253,7 @@ mod tests {
         let loaded = load_samples_from_postgres(&dsn, "bitget", symbol, 0.0)
             .await
             .unwrap();
+        client.execute(clear, &[&symbol]).await.unwrap();
         assert_eq!(
             loaded
                 .iter()
