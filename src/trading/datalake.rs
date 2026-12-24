@@ -1075,6 +1075,9 @@ fn compute_features(
     let short_window = window_slice(samples, anchor_ts - config.short_window_seconds as f64);
     let mid_window = window_slice(samples, anchor_ts - config.mid_window_seconds as f64);
     let long_window = window_slice(samples, anchor_ts - config.long_window_seconds as f64);
+    if long_window.len() < config.min_samples {
+        return None;
+    }
     // Price-only rows add price history only. The sample count, and the
     // minimum it must reach, cover full observations as before they were
     // reloaded, so `samples` (an ELM input under gail-quant-net-edge:v2)
