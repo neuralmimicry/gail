@@ -1148,6 +1148,8 @@ mod tests {
                 raw_response: String::new(),
                 parsed_ok: true,
                 weight: 1.0,
+                prompt_variant: String::new(),
+                prompt_hash: String::new(),
             }],
             responders: 1,
             failures: 0,

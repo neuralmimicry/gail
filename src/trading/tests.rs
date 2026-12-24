@@ -225,6 +225,8 @@ mod tests {
             ),
             parsed_ok: true,
             weight,
+            prompt_variant: "v1".to_string(),
+            prompt_hash: String::new(),
         }
     }
 
@@ -242,6 +244,8 @@ mod tests {
             raw_response: String::new(),
             parsed_ok: false,
             weight,
+            prompt_variant: "v1".to_string(),
+            prompt_hash: String::new(),
         }
     }
 

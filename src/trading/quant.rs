@@ -274,6 +274,9 @@ impl QuantSignal {
             raw_response: String::new(),
             parsed_ok: true,
             weight: 1.0,
+            // No language model or prompt is involved.
+            prompt_variant: String::new(),
+            prompt_hash: String::new(),
         };
         AiConsensus {
             action,

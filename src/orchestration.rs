@@ -4448,6 +4448,7 @@ impl GailService {
         {
             return;
         }
+        crate::llm_ledger::apply_ledger_annotation(&mut record);
         if !self.audit_logging().store_llm_content
             && !self
                 .inner

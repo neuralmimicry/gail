@@ -599,6 +599,8 @@ trading:
   advisor_round_timeout_seconds: 900     # provider timeout + orchestration margin
   advisor_early_quorum: 1                # first parsed response wins
   advisory_candidate_limit: 8            # deterministic top-N prompt rows
+  advisor_prompt_variant: v1             # v1 = original prompt; v2 adds horizon, costs, n/a rule
+  advisor_prompt_variant_overrides: []   # one-advisor A/B: [{provider: <profile name>, variant: v2}]
   micro_trade_max_usd: 25.0              # per-trade ceiling
   micro_trade_min_usd: 1.0               # per-trade floor
   max_open_positions: 5                  # 1–50

@@ -77,6 +77,42 @@ impl Default for LlmLedgerRecord {
     }
 }
 
+tokio::task_local! { static LEDGER_ANNOTATION: serde_json::Map<String, Value>; }
+
+/// Run `future` with `annotation` added to the metadata of every ledger
+/// record it writes, for callers whose context the completion request does
+/// not carry (the trading advisor's prompt variant, for example).
+pub(crate) async fn with_ledger_annotation<F: std::future::Future>(
+    annotation: serde_json::Map<String, Value>,
+    future: F,
+) -> F::Output {
+    LEDGER_ANNOTATION.scope(annotation, future).await
+}
+
+/// Add the current task's annotation, if any, to `record.metadata`. Keys the
+/// record already sets are kept; metadata that is not an object is kept
+/// under `metadata`.
+pub(crate) fn apply_ledger_annotation(record: &mut LlmLedgerRecord) {
+    let _ = LEDGER_ANNOTATION.try_with(|annotation| {
+        if annotation.is_empty() {
+            return;
+        }
+        let mut merged = match record.metadata.take() {
+            Some(Value::Object(map)) => map,
+            Some(Value::Null) | None => serde_json::Map::new(),
+            Some(other) => {
+                let mut map = serde_json::Map::new();
+                map.insert("metadata".to_string(), other);
+                map
+            }
+        };
+        for (key, value) in annotation {
+            merged.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+        record.metadata = Some(Value::Object(merged));
+    });
+}
+
 #[derive(Clone, Debug)]
 pub struct LedgerInteraction {
     // Postgres-backed interaction row consumed by mirror/trainer workers.
@@ -1017,6 +1053,56 @@ fn now_ts() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::is_recoverable_training_infrastructure_error;
+    use super::{LlmLedgerRecord, apply_ledger_annotation, with_ledger_annotation};
+    use serde_json::json;
+
+    fn annotation() -> serde_json::Map<String, serde_json::Value> {
+        let mut annotation = serde_json::Map::new();
+        annotation.insert("advisor_prompt_variant".to_string(), json!("v2"));
+        annotation.insert("source".to_string(), json!("annotation"));
+        annotation
+    }
+
+    #[tokio::test]
+    async fn a_ledger_annotation_reaches_only_records_written_in_its_scope() {
+        let mut outside = LlmLedgerRecord::default();
+        apply_ledger_annotation(&mut outside);
+        assert_eq!(outside.metadata, None);
+
+        let (empty, object, scalar) = with_ledger_annotation(annotation(), async {
+            let mut empty = LlmLedgerRecord::default();
+            apply_ledger_annotation(&mut empty);
+            let mut object = LlmLedgerRecord {
+                metadata: Some(json!({ "source": "direct_complete" })),
+                ..Default::default()
+            };
+            apply_ledger_annotation(&mut object);
+            let mut scalar = LlmLedgerRecord {
+                metadata: Some(json!("legacy")),
+                ..Default::default()
+            };
+            apply_ledger_annotation(&mut scalar);
+            (empty, object, scalar)
+        })
+        .await;
+        assert_eq!(
+            empty.metadata,
+            Some(json!({ "advisor_prompt_variant": "v2", "source": "annotation" }))
+        );
+        // A key the record sets itself is never overwritten.
+        assert_eq!(
+            object.metadata,
+            Some(json!({ "advisor_prompt_variant": "v2", "source": "direct_complete" }))
+        );
+        assert_eq!(
+            scalar.metadata,
+            Some(json!({
+                "metadata": "legacy",
+                "advisor_prompt_variant": "v2",
+                "source": "annotation",
+            }))
+        );
+    }
 
     #[test]
     fn missing_trainer_binary_is_recoverable_infrastructure_failure() {

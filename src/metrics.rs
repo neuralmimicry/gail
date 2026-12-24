@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     env,
     path::{Path, PathBuf},
     sync::Arc,
@@ -92,6 +92,10 @@ pub struct TradingSemanticMetrics {
     pub invalid_shape: u64,
     pub incomplete: u64,
     pub provider_failures: u64,
+    /// Advisory responses by advisor prompt variant, then by recommended
+    /// action ("unparsed" for a reply that failed validation, "failed" for a
+    /// provider error).
+    pub actions_by_variant: BTreeMap<String, BTreeMap<String, u64>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -1570,8 +1574,45 @@ impl MetricsStore {
     }
 
     pub async fn record_trading_semantic(&self, outcome: &str) -> Result<()> {
+        self.record_trading_advisory_outcome(outcome, None).await
+    }
+
+    /// Record one advisory response: its semantic outcome, and the action it
+    /// recommended under its prompt variant. Labels are bounded: the variant
+    /// comes from a closed set and any action other than the five advisory
+    /// actions, "unparsed" and "failed" is counted as "other".
+    pub async fn record_trading_advisory_response(
+        &self,
+        outcome: &str,
+        variant: &str,
+        action: &str,
+    ) -> Result<()> {
+        self.record_trading_advisory_outcome(outcome, Some((variant, action)))
+            .await
+    }
+
+    async fn record_trading_advisory_outcome(
+        &self,
+        outcome: &str,
+        variant_action: Option<(&str, &str)>,
+    ) -> Result<()> {
         let mut data = self.inner.lock().await;
         let metrics = &mut data.trading_semantic;
+        if let Some((variant, action)) = variant_action {
+            let action = match action {
+                "buy" | "sell" | "hold" | "strong_buy" | "strong_sell" | "unparsed" | "failed" => {
+                    action
+                }
+                _ => "other",
+            };
+            let count = metrics
+                .actions_by_variant
+                .entry(variant.to_string())
+                .or_default()
+                .entry(action.to_string())
+                .or_default();
+            *count = count.saturating_add(1);
+        }
         metrics.responses = metrics.responses.saturating_add(1);
         match outcome {
             "parsed_valid" => metrics.parsed_valid = metrics.parsed_valid.saturating_add(1),
@@ -2807,6 +2848,16 @@ fn render_prometheus_metrics(data: &MetricsData) -> String {
             "gail_trading_responses_total{{outcome=\"{name}\"}} {value}\n"
         ));
     }
+    out.push_str("# HELP gail_trading_advisory_actions_total Trading advisory responses by advisor prompt variant and recommended action (unparsed: failed validation; failed: provider error).\n# TYPE gail_trading_advisory_actions_total counter\n");
+    for (variant, actions) in &data.trading_semantic.actions_by_variant {
+        for (action, value) in actions {
+            out.push_str(&format!(
+                "gail_trading_advisory_actions_total{{variant=\"{}\",action=\"{}\"}} {value}\n",
+                escape_label(variant),
+                escape_label(action)
+            ));
+        }
+    }
     render_trading_advisory_round_metrics(&mut out, &data.trading_advisory);
     out.push_str("# HELP gail_provider_candidate_successes_total Gail provider candidate successful completions.\n");
     out.push_str("# TYPE gail_provider_candidate_successes_total counter\n");
@@ -3397,6 +3448,53 @@ mod tests {
             !store
                 .candidate_in_health_backoff(&second.candidate_id, &["ollama_saturated"], 1800.0)
                 .await
+        );
+    }
+
+    #[tokio::test]
+    async fn trading_advisory_actions_are_counted_by_prompt_variant() {
+        let path = tempfile::NamedTempFile::new()
+            .expect("temp file")
+            .into_temp_path();
+        let store = MetricsStore::new(path.to_path_buf()).await.expect("store");
+        let rendered = store.prometheus_metrics().await;
+        assert!(rendered.contains("# TYPE gail_trading_advisory_actions_total counter\n"));
+        assert!(!rendered.contains("gail_trading_advisory_actions_total{"));
+
+        for (outcome, variant, action) in [
+            ("parsed_valid", "v1", "hold"),
+            ("parsed_valid", "v1", "hold"),
+            ("parsed_valid", "v2", "buy"),
+            ("invalid_json", "v2", "unparsed"),
+            ("provider_failure", "v1", "failed"),
+            ("parsed_valid", "v2", "anything else"),
+        ] {
+            store
+                .record_trading_advisory_response(outcome, variant, action)
+                .await
+                .unwrap();
+        }
+        let rendered = store.prometheus_metrics().await;
+        for line in [
+            "gail_trading_advisory_actions_total{variant=\"v1\",action=\"hold\"} 2\n",
+            "gail_trading_advisory_actions_total{variant=\"v1\",action=\"failed\"} 1\n",
+            "gail_trading_advisory_actions_total{variant=\"v2\",action=\"buy\"} 1\n",
+            "gail_trading_advisory_actions_total{variant=\"v2\",action=\"unparsed\"} 1\n",
+            "gail_trading_advisory_actions_total{variant=\"v2\",action=\"other\"} 1\n",
+            // The semantic counters see the same responses.
+            "gail_trading_responses_total 6\n",
+            "gail_trading_responses_total{outcome=\"parsed_valid\"} 4\n",
+            "gail_trading_responses_total{outcome=\"provider_failure\"} 1\n",
+        ] {
+            assert!(rendered.contains(line), "missing {line:?}");
+        }
+
+        // The counters are persisted with the other trading metrics.
+        let reloaded = MetricsStore::new(path.to_path_buf()).await.expect("reload");
+        assert!(
+            reloaded.prometheus_metrics().await.contains(
+                "gail_trading_advisory_actions_total{variant=\"v1\",action=\"hold\"} 2\n"
+            )
         );
     }
 

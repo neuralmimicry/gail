@@ -11,9 +11,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     config::ProviderProfile,
@@ -23,6 +24,7 @@ use crate::{
     providers::normalize_provider_type,
 };
 
+use super::config::TradingConfig;
 use super::datalake::{MarketHistoricalFeatures, market_feature_key};
 use super::octobot::{CurrencyBalance, MarketSnapshot, OctobotPortfolio};
 use super::refiner::ResearchContext;
@@ -76,6 +78,13 @@ pub struct AiAdvice {
     pub parsed_ok: bool,
     /// Provider quality weight applied during aggregation (from MetricsStore EWMA).
     pub weight: f64,
+    /// System prompt variant the provider was sent ("v1", "v2"). Empty in
+    /// records written before variants existed.
+    #[serde(default)]
+    pub prompt_variant: String,
+    /// First 16 hex digits of the SHA-256 of that system prompt.
+    #[serde(default)]
+    pub prompt_hash: String,
 }
 
 /// Aggregated consensus from all AI providers.
@@ -121,6 +130,199 @@ impl AiConsensus {
 }
 
 // ---------------------------------------------------------------------------
+// Prompt variants
+// ---------------------------------------------------------------------------
+
+/// The advisor system prompt in use. `V1` is the prompt Gail used before
+/// variants existed, byte for byte; `V2` adds the trading economics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AdvisorPromptVariant {
+    #[default]
+    V1,
+    V2,
+}
+
+impl AdvisorPromptVariant {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "v1" => Some(Self::V1),
+            "v2" => Some(Self::V2),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+        }
+    }
+}
+
+/// The cost model the v2 prompt states, taken from the trading configuration
+/// so the prompt and the economics gate quote the same numbers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AdvisoryEconomics {
+    horizon_seconds: u64,
+    fee_bps: f64,
+    slippage_bps: f64,
+    minimum_net_edge_bps: f64,
+}
+
+impl AdvisoryEconomics {
+    fn from_config(config: &TradingConfig) -> Self {
+        Self {
+            horizon_seconds: config.markout_horizon_seconds,
+            fee_bps: super::bgb_float::effective_fee_bps(config),
+            slippage_bps: config.estimated_slippage_bps,
+            minimum_net_edge_bps: config.minimum_net_edge_bps,
+        }
+    }
+
+    /// Entering and later unwinding a position, as `estimate_trade_economics`
+    /// charges it.
+    fn round_trip_cost_bps(&self) -> f64 {
+        2.0 * (self.fee_bps + self.slippage_bps)
+    }
+
+    /// Gross move a trade must be expected to make before the economics gate
+    /// lets it through.
+    fn required_move_bps(&self) -> f64 {
+        self.round_trip_cost_bps() + self.minimum_net_edge_bps
+    }
+}
+
+/// Which system prompt each advisor receives, so one advisor can test a
+/// variant while the rest keep the default.
+#[derive(Clone, Debug)]
+pub struct AdvisorPromptSettings {
+    default_variant: AdvisorPromptVariant,
+    /// Lower-case provider profile name to variant.
+    overrides: HashMap<String, AdvisorPromptVariant>,
+    economics: AdvisoryEconomics,
+}
+
+impl Default for AdvisorPromptSettings {
+    fn default() -> Self {
+        Self::from_config(&TradingConfig::default())
+    }
+}
+
+impl AdvisorPromptSettings {
+    /// `TradingConfig::normalize` has already logged and replaced unknown
+    /// variant names; any left here are ignored the same way.
+    pub fn from_config(config: &TradingConfig) -> Self {
+        let default_variant =
+            AdvisorPromptVariant::parse(&config.advisor_prompt_variant).unwrap_or_default();
+        let mut overrides = HashMap::new();
+        for entry in &config.advisor_prompt_variant_overrides {
+            let provider = entry.provider.trim().to_ascii_lowercase();
+            if let Some(variant) = AdvisorPromptVariant::parse(&entry.variant)
+                && !provider.is_empty()
+            {
+                overrides.entry(provider).or_insert(variant);
+            }
+        }
+        Self {
+            default_variant,
+            overrides,
+            economics: AdvisoryEconomics::from_config(config),
+        }
+    }
+
+    /// Log a non-default configuration once at start-up, and warn about an
+    /// override that names no configured provider profile: it changes nothing.
+    pub fn log_configuration(&self, providers: &[ProviderProfile]) {
+        if self.default_variant == AdvisorPromptVariant::default() && self.overrides.is_empty() {
+            return;
+        }
+        let mut overrides = self
+            .overrides
+            .iter()
+            .map(|(provider, variant)| format!("{provider}={}", variant.as_str()))
+            .collect::<Vec<_>>();
+        overrides.sort();
+        info!(
+            default_variant = self.default_variant.as_str(),
+            ?overrides,
+            "trading: advisor prompt variants configured"
+        );
+        for provider in self.overrides.keys() {
+            if !providers
+                .iter()
+                .any(|profile| profile.name.trim().eq_ignore_ascii_case(provider))
+            {
+                warn!(
+                    provider = %provider,
+                    "trading.advisor_prompt_variant_overrides: no provider profile has this name, \
+                     so the entry changes nothing"
+                );
+            }
+        }
+    }
+
+    fn variant_for(&self, profile: &ProviderProfile) -> AdvisorPromptVariant {
+        self.overrides
+            .get(&profile.name.trim().to_ascii_lowercase())
+            .copied()
+            .unwrap_or(self.default_variant)
+    }
+
+    /// Advisors are de-duplicated by provider type and model. An advisor on a
+    /// different prompt from the default is a separate advisor even when it
+    /// shares its model with others, so the variant joins its identity. With
+    /// no override every identity is exactly `provider_model_identity`.
+    fn advisor_identity(&self, profile: &ProviderProfile) -> String {
+        let identity = provider_model_identity(profile);
+        let variant = self.variant_for(profile);
+        if variant == self.default_variant {
+            identity
+        } else {
+            format!("{identity}#prompt={}", variant.as_str())
+        }
+    }
+
+    fn system_prompt(&self, variant: AdvisorPromptVariant) -> String {
+        match variant {
+            AdvisorPromptVariant::V1 => advisory_system_prompt(),
+            AdvisorPromptVariant::V2 => advisory_system_prompt_v2(&self.economics),
+        }
+    }
+}
+
+/// One variant's system prompt, its hash and the evidence chunks sized for
+/// it, for one advisory round.
+#[derive(Clone, Debug)]
+struct AdvisoryPromptPlan {
+    variant: AdvisorPromptVariant,
+    system: String,
+    hash: String,
+    chunks: Vec<AdvisoryPromptChunk>,
+}
+
+impl AdvisoryPromptPlan {
+    fn new(settings: &AdvisorPromptSettings, variant: AdvisorPromptVariant, prompt: &str) -> Self {
+        let system = settings.system_prompt(variant);
+        let hash = advisory_prompt_hash(&system);
+        let chunks = split_advisory_prompt(prompt, &system);
+        Self {
+            variant,
+            system,
+            hash,
+            chunks,
+        }
+    }
+}
+
+/// First 16 hex digits of the SHA-256 of a system prompt: enough to tell the
+/// variants (and any later edit of one) apart in ledgers and dashboards.
+fn advisory_prompt_hash(system: &str) -> String {
+    let mut hash = hex::encode(Sha256::digest(system.as_bytes()));
+    hash.truncate(16);
+    hash
+}
+
+// ---------------------------------------------------------------------------
 // Advisor
 // ---------------------------------------------------------------------------
 
@@ -134,6 +336,7 @@ pub struct TradingAdvisor {
     /// Free stablecoin quote a venue needs to fund one buy (the smallest
     /// trade size), for ranking candidates.
     min_buy_usd: f64,
+    prompt_settings: AdvisorPromptSettings,
 }
 
 impl TradingAdvisor {
@@ -151,7 +354,14 @@ impl TradingAdvisor {
             early_quorum: early_quorum.max(1),
             candidate_limit: candidate_limit.max(1),
             min_buy_usd: PORTFOLIO_DUST_THRESHOLD_USD,
+            prompt_settings: AdvisorPromptSettings::default(),
         }
+    }
+
+    /// Choose each advisor's system prompt variant.
+    pub fn with_prompt_settings(mut self, settings: AdvisorPromptSettings) -> Self {
+        self.prompt_settings = settings;
+        self
     }
 
     /// Venues need at least `usd` of free stablecoin quote (never less than
@@ -266,7 +476,7 @@ impl TradingAdvisor {
         }
         let mut attempted_provider_ids = providers
             .iter()
-            .map(provider_model_identity)
+            .map(|profile| self.prompt_settings.advisor_identity(profile))
             .collect::<HashSet<_>>();
 
         let ranked_snapshots = rank_advisory_candidates_with_history(
@@ -277,36 +487,27 @@ impl TradingAdvisor {
         );
         let prompt =
             build_advisory_prompt(&ranked_snapshots, historical_features, research, portfolio);
-        let system = advisory_system_prompt();
         let timeout_secs = self.timeout.as_secs();
-        let chunks = split_advisory_prompt(&prompt, &system);
-        let chunk_count = chunks.len();
+        // Each variant has its own system prompt, so its own chunking. With
+        // one variant in use (the default configuration) this is exactly one
+        // plan, built as before.
+        let mut plans = HashMap::<AdvisorPromptVariant, AdvisoryPromptPlan>::new();
+        for profile in &providers {
+            let variant = self.prompt_settings.variant_for(profile);
+            plans.entry(variant).or_insert_with(|| {
+                AdvisoryPromptPlan::new(&self.prompt_settings, variant, &prompt)
+            });
+        }
+        let chunk_count = plans
+            .values()
+            .map(|plan| plan.chunks.len())
+            .max()
+            .unwrap_or(1);
 
         let mut join_set: JoinSet<AiAdvice> = JoinSet::new();
         for profile in providers {
-            for chunk in &chunks {
-                let svc = self.service.clone();
-                let prompt_clone = chunk.prompt.clone();
-                let system_clone = system.clone();
-                let profile_clone = profile.clone();
-                let chunk_id = chunk.id;
-                join_set.spawn(async move {
-                    let mut advice = query_provider(
-                        svc,
-                        profile_clone,
-                        prompt_clone,
-                        system_clone,
-                        timeout_secs,
-                    )
-                    .await;
-                    // A provider must not gain influence merely because the
-                    // evidence required more chunks. The reducer still sees
-                    // every interpretation, but normalises its vote mass.
-                    advice.weight /= chunk_count as f64;
-                    advice.reasoning = format!("[chunk={chunk_id}] {}", advice.reasoning);
-                    advice
-                });
-            }
+            let plan = &plans[&self.prompt_settings.variant_for(&profile)];
+            spawn_advisory_queries(&mut join_set, &self.service, &profile, plan, timeout_secs);
         }
 
         // A multi-coin request must not stop after the first few chunks: keep
@@ -331,26 +532,20 @@ impl TradingAdvisor {
             .unwrap_or_default();
             let mut fallback_join_set = JoinSet::new();
             for profile in fallback_candidates {
-                if !attempted_provider_ids.insert(provider_model_identity(&profile)) {
+                if !attempted_provider_ids.insert(self.prompt_settings.advisor_identity(&profile)) {
                     continue;
                 }
-                let service = self.service.clone();
-                let system = system.clone();
-                for chunk in &chunks {
-                    let prompt = chunk.prompt.clone();
-                    let chunk_id = chunk.id;
-                    let chunk_count = chunk_count;
-                    let profile = profile.clone();
-                    let service = service.clone();
-                    let system = system.clone();
-                    fallback_join_set.spawn(async move {
-                        let mut advice =
-                            query_provider(service, profile, prompt, system, timeout_secs).await;
-                        advice.weight /= chunk_count as f64;
-                        advice.reasoning = format!("[chunk={chunk_id}] {}", advice.reasoning);
-                        advice
-                    });
-                }
+                let variant = self.prompt_settings.variant_for(&profile);
+                let plan = plans.entry(variant).or_insert_with(|| {
+                    AdvisoryPromptPlan::new(&self.prompt_settings, variant, &prompt)
+                });
+                spawn_advisory_queries(
+                    &mut fallback_join_set,
+                    &self.service,
+                    &profile,
+                    plan,
+                    timeout_secs,
+                );
             }
             let remaining_quorum = required_quorum.saturating_sub(parsed_responders);
             let (fallback_advices, fallback_failures, _) =
@@ -445,8 +640,65 @@ impl TradingAdvisor {
                 }
             }
         }
-        select_ranked_trading_profiles(ranked, max)
+        select_ranked_trading_profiles(ranked, max, |profile| {
+            self.prompt_settings.advisor_identity(profile)
+        })
     }
+}
+
+/// Ask one advisor about every chunk of its prompt plan.
+fn spawn_advisory_queries(
+    join_set: &mut JoinSet<AiAdvice>,
+    service: &GailService,
+    profile: &ProviderProfile,
+    plan: &AdvisoryPromptPlan,
+    timeout_secs: u64,
+) {
+    let chunk_count = plan.chunks.len().max(1);
+    for chunk in &plan.chunks {
+        let service = service.clone();
+        let profile = profile.clone();
+        let prompt = chunk.prompt.clone();
+        let system = plan.system.clone();
+        let variant = plan.variant;
+        let hash = plan.hash.clone();
+        let chunk_id = chunk.id;
+        join_set.spawn(async move {
+            let mut advice = query_provider(
+                service,
+                profile,
+                prompt,
+                system,
+                variant,
+                hash,
+                timeout_secs,
+            )
+            .await;
+            // A provider must not gain influence merely because the
+            // evidence required more chunks. The reducer still sees
+            // every interpretation, but normalises its vote mass.
+            advice.weight /= chunk_count as f64;
+            advice.reasoning = format!("[chunk={chunk_id}] {}", advice.reasoning);
+            advice
+        });
+    }
+}
+
+/// Ledger metadata that ties an advisory completion to its advisor and
+/// prompt, for comparing variants from the interaction ledger.
+fn advisory_ledger_annotation(
+    provider: &str,
+    variant: AdvisorPromptVariant,
+    prompt_hash: &str,
+) -> serde_json::Map<String, Value> {
+    let mut annotation = serde_json::Map::new();
+    annotation.insert("advisor_provider".to_string(), json!(provider));
+    annotation.insert(
+        "advisor_prompt_variant".to_string(),
+        json!(variant.as_str()),
+    );
+    annotation.insert("advisor_prompt_hash".to_string(), json!(prompt_hash));
+    annotation
 }
 
 /// Retain every completed response, but never wait beyond the round deadline.
@@ -668,12 +920,16 @@ fn select_trading_profiles(profiles: &[ProviderProfile], max: usize) -> Vec<Prov
             (profile, score, true)
         })
         .collect::<Vec<_>>();
-    select_ranked_trading_profiles(ranked, max)
+    select_ranked_trading_profiles(ranked, max, provider_model_identity)
 }
 
+/// Pick up to `max` advisors: first one per provider type, then any further
+/// distinct advisor `identity` (provider type and model, plus the prompt
+/// variant when it differs from the default) in ranked order.
 fn select_ranked_trading_profiles(
     mut ranked: Vec<(ProviderProfile, f64, bool)>,
     max: usize,
+    identity: impl Fn(&ProviderProfile) -> String,
 ) -> Vec<ProviderProfile> {
     let max = max.max(1);
     ranked.sort_by(
@@ -697,22 +953,19 @@ fn select_ranked_trading_profiles(
             return selected;
         }
         let provider_type = normalize_provider_type(profile.provider_type.as_str());
-        let model_identity = provider_model_identity(profile);
+        let model_identity = identity(profile);
         if !seen_models.contains(&model_identity) && seen_provider_types.insert(provider_type) {
             seen_models.insert(model_identity);
             selected.push(profile.clone());
         }
     }
 
-    let mut selected_ids = selected
-        .iter()
-        .map(provider_model_identity)
-        .collect::<HashSet<_>>();
+    let mut selected_ids = selected.iter().map(&identity).collect::<HashSet<_>>();
     for (profile, _, _) in ranked {
         if selected.len() >= max {
             break;
         }
-        if selected_ids.insert(provider_model_identity(&profile)) {
+        if selected_ids.insert(identity(&profile)) {
             selected.push(profile);
         }
     }
@@ -900,6 +1153,8 @@ async fn query_provider(
     profile: ProviderProfile,
     prompt: String,
     system: String,
+    variant: AdvisorPromptVariant,
+    prompt_hash: String,
     timeout_secs: u64,
 ) -> AiAdvice {
     let output_tokens = adaptive_advisory_output_tokens(&prompt, &system);
@@ -937,8 +1192,11 @@ async fn query_provider(
     let weight = profile.weight;
     let provider_name = profile.name.clone();
     let provider_type = profile.provider_type.clone();
+    let annotation = advisory_ledger_annotation(&provider_name, variant, &prompt_hash);
 
-    match service.direct_complete(request).await {
+    match crate::llm_ledger::with_ledger_annotation(annotation, service.direct_complete(request))
+        .await
+    {
         Ok(resp) => {
             let raw = resp.text.clone();
             let parsed = parse_advisory_response(&raw);
@@ -951,9 +1209,14 @@ async fn query_provider(
                     .map(String::as_str)
                     .unwrap_or("invalid_shape")
             };
+            let action = if parsed.parsed_ok {
+                parsed.action.as_str()
+            } else {
+                "unparsed"
+            };
             let _ = service
                 .metrics()
-                .record_trading_semantic(semantic_outcome)
+                .record_trading_advisory_response(semantic_outcome, variant.as_str(), action)
                 .await;
             AiAdvice {
                 provider: provider_name,
@@ -968,12 +1231,14 @@ async fn query_provider(
                 raw_response: raw,
                 parsed_ok: parsed.parsed_ok,
                 weight,
+                prompt_variant: variant.as_str().to_string(),
+                prompt_hash,
             }
         }
         Err(err) => {
             let _ = service
                 .metrics()
-                .record_trading_semantic("provider_failure")
+                .record_trading_advisory_response("provider_failure", variant.as_str(), "failed")
                 .await;
             debug!(
                 "trading: advisory query to {} failed: {}",
@@ -996,6 +1261,8 @@ async fn query_provider(
                 raw_response: String::new(),
                 parsed_ok: false,
                 weight,
+                prompt_variant: variant.as_str().to_string(),
+                prompt_hash,
             }
         }
     }
@@ -1123,6 +1390,54 @@ Rules:
 - Do not suggest assets that are missing from MARKET DATA
 - Only output valid JSON, no markdown fences, no commentary"#
         .to_string()
+}
+
+/// The v1 prompt plus the economics an advisor needs to judge whether a move
+/// is worth trading: the horizon Gail scores advice on, the round-trip cost
+/// and net-edge hurdle of its economics gate, and how to read missing values.
+/// Every number comes from the trading configuration.
+fn advisory_system_prompt_v2(economics: &AdvisoryEconomics) -> String {
+    let round_trip = economics.round_trip_cost_bps();
+    let required = economics.required_move_bps();
+    format!(
+        "{v1}
+
+Trading economics:
+- Horizon: judge each market over the next {horizon}. Gail scores every recommendation on the price move over that horizon, after costs.
+- Costs: a round trip (enter, then exit) costs about {round_trip} bps ({round_trip_pct} %): a {fee} bps fee and {slippage} bps slippage on each side. Gail acts on a buy or sell only when the expected move within the horizon exceeds about {required} bps ({required_pct} %), the round-trip cost plus a {edge} bps minimum net edge. Weigh confidence against that hurdle, not against direction alone.
+- Missing values: \"n/a\" in a field means Gail's history does not cover that window yet; it is neither bullish nor bearish. \"Top citations: none\" or \"No research context available.\" is normal and neutral. Neither, on its own, makes the data insufficient: judge from the values that are present (price, 24h_chg, quote_vol24h and any history fields), and recommend \"hold\" when they conflict or do not point to a move beyond the hurdle.
+- The JSON schema and every rule above still apply. Only output valid JSON.",
+        v1 = advisory_system_prompt(),
+        horizon = horizon_text(economics.horizon_seconds),
+        round_trip = bps_text(round_trip),
+        round_trip_pct = percent_text(round_trip),
+        fee = bps_text(economics.fee_bps),
+        slippage = bps_text(economics.slippage_bps),
+        required = bps_text(required),
+        required_pct = percent_text(required),
+        edge = bps_text(economics.minimum_net_edge_bps),
+    )
+}
+
+fn horizon_text(seconds: u64) -> String {
+    let (value, unit) = if seconds >= 3_600 && seconds.is_multiple_of(3_600) {
+        (seconds / 3_600, "hour")
+    } else if seconds >= 60 && seconds.is_multiple_of(60) {
+        (seconds / 60, "minute")
+    } else {
+        (seconds, "second")
+    };
+    format!("{value} {unit}{}", if value == 1 { "" } else { "s" })
+}
+
+/// Basis points with at most one decimal: "50", "16.5".
+fn bps_text(bps: f64) -> String {
+    let text = format!("{bps:.1}");
+    text.strip_suffix(".0").map(str::to_string).unwrap_or(text)
+}
+
+fn percent_text(bps: f64) -> String {
+    format!("{:.2}", bps / 100.0)
 }
 
 fn build_advisory_prompt(
@@ -1887,6 +2202,8 @@ mod tests {
             raw_response: String::new(),
             parsed_ok: true,
             weight,
+            prompt_variant: "v1".to_string(),
+            prompt_hash: String::new(),
         }
     }
 
@@ -1964,8 +2281,11 @@ mod tests {
         qc02.name = "qc02".to_string();
         qc02.base_url = Some("http://qc02:18080/v1".to_string());
 
-        let selected =
-            select_ranked_trading_profiles(vec![(qc00, 2.65, true), (qc02, 4.69, true)], 5);
+        let selected = select_ranked_trading_profiles(
+            vec![(qc00, 2.65, true), (qc02, 4.69, true)],
+            5,
+            provider_model_identity,
+        );
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].name, "qc02");
     }
@@ -2497,5 +2817,299 @@ mod tests {
         assert_eq!(failures, 0);
         assert!(!expired);
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    // -- prompt variants ---------------------------------------------------
+
+    /// The live advisor fleet: three llama.cpp hosts serve the same model, a
+    /// CPU host serves another. All are OpenAI-compatible profiles.
+    fn llama_fleet() -> Vec<(ProviderProfile, f64, bool)> {
+        let host = |name: &str, model: &str, url: &str| {
+            let mut profile = profile(name, "openai", 0.2);
+            profile.model = Some(model.to_string());
+            profile.base_url = Some(url.to_string());
+            profile
+        };
+        vec![
+            (
+                host("LlamaCppSM01", "qwen4:35b-a3b", "http://sm01:18080/v1"),
+                0.55,
+                true,
+            ),
+            (
+                host("LlamaCppSM00", "qwen4:35b-a3b", "http://sm00:18080/v1"),
+                0.53,
+                true,
+            ),
+            (
+                host("LlamaCppN1SDP", "qwen4:35b-a3b", "http://n1sdp:18080/v1"),
+                0.20,
+                true,
+            ),
+            (
+                host("LlamaCppQC00", "qwen4:35b-a3b-cpu", "http://qc00:18080/v1"),
+                0.05,
+                true,
+            ),
+        ]
+    }
+
+    fn names(profiles: &[ProviderProfile]) -> Vec<&str> {
+        profiles
+            .iter()
+            .map(|profile| profile.name.as_str())
+            .collect()
+    }
+
+    fn live_economics_config() -> TradingConfig {
+        let mut config = TradingConfig {
+            markout_horizon_seconds: 3_600,
+            estimated_fee_bps: 20.0,
+            estimated_slippage_bps: 5.0,
+            minimum_net_edge_bps: 20.0,
+            ..TradingConfig::default()
+        };
+        config.normalize();
+        config
+    }
+
+    #[test]
+    fn the_v1_prompt_is_unchanged() {
+        // The hash every advisory ledger row carried before variants existed.
+        assert_eq!(
+            advisory_prompt_hash(&advisory_system_prompt()),
+            "50ddad8bef1f9b9a"
+        );
+        let settings = AdvisorPromptSettings::default();
+        assert_eq!(
+            settings.system_prompt(AdvisorPromptVariant::V1),
+            advisory_system_prompt()
+        );
+        let config = TradingConfig::default();
+        assert_eq!(config.advisor_prompt_variant, "v1");
+        assert!(config.advisor_prompt_variant_overrides.is_empty());
+        let profile = profile("any", "openai", 0.2);
+        assert_eq!(settings.variant_for(&profile), AdvisorPromptVariant::V1);
+    }
+
+    #[test]
+    fn the_default_configuration_selects_the_same_advisors() {
+        let settings = AdvisorPromptSettings::from_config(&live_economics_config());
+        for (profile, _, _) in llama_fleet() {
+            assert_eq!(
+                settings.advisor_identity(&profile),
+                provider_model_identity(&profile)
+            );
+        }
+        for max in 1..=4 {
+            let today = select_ranked_trading_profiles(llama_fleet(), max, provider_model_identity);
+            let configured = select_ranked_trading_profiles(llama_fleet(), max, |profile| {
+                settings.advisor_identity(profile)
+            });
+            assert_eq!(names(&configured), names(&today), "max {max}");
+        }
+        // Three hosts share one model, so only one of them advises.
+        assert_eq!(
+            names(&select_ranked_trading_profiles(
+                llama_fleet(),
+                3,
+                provider_model_identity
+            )),
+            ["LlamaCppSM01", "LlamaCppQC00"]
+        );
+    }
+
+    #[test]
+    fn one_override_adds_exactly_one_advisor_on_its_variant() {
+        let mut config = live_economics_config();
+        config.advisor_prompt_variant_overrides =
+            vec![crate::trading::config::AdvisorPromptVariantOverride {
+                provider: "llamacppn1sdp".to_string(),
+                variant: "V2".to_string(),
+            }];
+        config.normalize();
+        let settings = AdvisorPromptSettings::from_config(&config);
+
+        let variants = llama_fleet()
+            .into_iter()
+            .map(|(profile, _, _)| (profile.name.clone(), settings.variant_for(&profile)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            variants,
+            [
+                ("LlamaCppSM01".to_string(), AdvisorPromptVariant::V1),
+                ("LlamaCppSM00".to_string(), AdvisorPromptVariant::V1),
+                ("LlamaCppN1SDP".to_string(), AdvisorPromptVariant::V2),
+                ("LlamaCppQC00".to_string(), AdvisorPromptVariant::V1),
+            ]
+        );
+
+        // The v2 host is a distinct advisor beside the v1 host with its
+        // model; the other v1 host with that model is still a duplicate.
+        let selected = select_ranked_trading_profiles(llama_fleet(), 3, |profile| {
+            settings.advisor_identity(profile)
+        });
+        assert_eq!(
+            names(&selected),
+            ["LlamaCppSM01", "LlamaCppN1SDP", "LlamaCppQC00"]
+        );
+        let selected = select_ranked_trading_profiles(llama_fleet(), 4, |profile| {
+            settings.advisor_identity(profile)
+        });
+        assert_eq!(selected.len(), 3, "SM00 stays a duplicate of SM01");
+    }
+
+    #[test]
+    fn the_v2_prompt_states_the_configured_economics() {
+        let settings = AdvisorPromptSettings::from_config(&live_economics_config());
+        let v2 = settings.system_prompt(AdvisorPromptVariant::V2);
+        // v1 is kept whole: the schema and every safety rule are unchanged.
+        assert!(v2.starts_with(&advisory_system_prompt()));
+        assert_ne!(
+            advisory_prompt_hash(&v2),
+            advisory_prompt_hash(&advisory_system_prompt())
+        );
+        for expected in [
+            "over the next 1 hour",
+            "costs about 50 bps (0.50 %): a 20 bps fee and 5 bps slippage on each side",
+            "exceeds about 70 bps (0.70 %), the round-trip cost plus a 20 bps minimum net edge",
+            "\"n/a\" in a field",
+            "No research context available.",
+            "Neither, on its own, makes the data insufficient",
+        ] {
+            assert!(v2.contains(expected), "missing {expected:?} in\n{v2}");
+        }
+
+        // The numbers follow the configuration, not a fixed text.
+        let mut config = TradingConfig {
+            markout_horizon_seconds: 900,
+            estimated_fee_bps: 10.0,
+            estimated_slippage_bps: 2.5,
+            minimum_net_edge_bps: 15.0,
+            ..TradingConfig::default()
+        };
+        config.normalize();
+        let v2 =
+            AdvisorPromptSettings::from_config(&config).system_prompt(AdvisorPromptVariant::V2);
+        for expected in [
+            "over the next 15 minutes",
+            "costs about 25 bps (0.25 %): a 10 bps fee and 2.5 bps slippage on each side",
+            "exceeds about 40 bps (0.40 %), the round-trip cost plus a 15 bps minimum net edge",
+        ] {
+            assert!(v2.contains(expected), "missing {expected:?} in\n{v2}");
+        }
+    }
+
+    #[test]
+    fn each_variant_is_planned_with_its_own_prompt_and_hash() {
+        let settings = AdvisorPromptSettings::from_config(&live_economics_config());
+        let v1 = AdvisoryPromptPlan::new(&settings, AdvisorPromptVariant::V1, "MARKET DATA:\n");
+        let v2 = AdvisoryPromptPlan::new(&settings, AdvisorPromptVariant::V2, "MARKET DATA:\n");
+        assert_eq!(v1.system, advisory_system_prompt());
+        assert_eq!(v1.hash, "50ddad8bef1f9b9a");
+        assert_eq!(v2.hash, advisory_prompt_hash(&v2.system));
+        assert_ne!(v1.hash, v2.hash);
+        assert_eq!(v1.chunks.len(), 1);
+        assert_eq!(v2.chunks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn advisory_ledger_rows_name_their_advisor_and_prompt() {
+        let annotation =
+            advisory_ledger_annotation("LlamaCppN1SDP", AdvisorPromptVariant::V2, "0123abcd");
+        let record = crate::llm_ledger::with_ledger_annotation(annotation, async {
+            let mut record = crate::llm_ledger::LlmLedgerRecord {
+                metadata: Some(json!({ "source": "direct_complete" })),
+                ..Default::default()
+            };
+            crate::llm_ledger::apply_ledger_annotation(&mut record);
+            record
+        })
+        .await;
+        assert_eq!(
+            record.metadata,
+            Some(json!({
+                "source": "direct_complete",
+                "advisor_provider": "LlamaCppN1SDP",
+                "advisor_prompt_variant": "v2",
+                "advisor_prompt_hash": "0123abcd",
+            }))
+        );
+    }
+
+    #[test]
+    fn advice_recorded_before_variants_reads_back_with_empty_tags() {
+        let mut stored = serde_json::to_value(advice("hold", 0.4, 1.0, 0.5)).unwrap();
+        let object = stored.as_object_mut().unwrap();
+        object.remove("prompt_variant");
+        object.remove("prompt_hash");
+        let advice: AiAdvice = serde_json::from_value(stored).unwrap();
+        assert_eq!(advice.prompt_variant, "");
+        assert_eq!(advice.prompt_hash, "");
+    }
+
+    #[test]
+    fn the_enable_snippet_parses_and_unknown_variants_fall_back_to_v1() {
+        // The configuration that runs v2 on exactly one advisor.
+        let mut parsed: crate::config::GailConfig = serde_yaml::from_str(
+            "trading:\n  advisor_prompt_variant: v1\n  advisor_prompt_variant_overrides:\n    - provider: LlamaCppN1SDP\n      variant: v2\n",
+        )
+        .expect("yaml");
+        parsed.trading.normalize();
+        assert_eq!(parsed.trading.advisor_prompt_variant, "v1");
+        assert_eq!(
+            parsed.trading.advisor_prompt_variant_overrides,
+            [crate::trading::config::AdvisorPromptVariantOverride {
+                provider: "LlamaCppN1SDP".to_string(),
+                variant: "v2".to_string(),
+            }]
+        );
+
+        // A configuration without the keys (every deployment today) is v1.
+        let parsed: crate::config::GailConfig =
+            serde_yaml::from_str("trading:\n  enabled: false\n").expect("yaml");
+        assert_eq!(parsed.trading.advisor_prompt_variant, "v1");
+        assert!(parsed.trading.advisor_prompt_variant_overrides.is_empty());
+
+        // Typos never put an advisor on an unintended prompt.
+        let entry =
+            |provider: &str, variant: &str| crate::trading::config::AdvisorPromptVariantOverride {
+                provider: provider.to_string(),
+                variant: variant.to_string(),
+            };
+        let mut config = TradingConfig {
+            advisor_prompt_variant: "v3".to_string(),
+            advisor_prompt_variant_overrides: vec![
+                entry("", "v2"),
+                entry("LlamaCppSM00", "two"),
+                entry(" LlamaCppN1SDP ", " V2 "),
+                entry("llamacppn1sdp", "v1"),
+            ],
+            ..TradingConfig::default()
+        };
+        config.normalize();
+        assert_eq!(config.advisor_prompt_variant, "v1");
+        assert_eq!(
+            config.advisor_prompt_variant_overrides,
+            [entry("LlamaCppN1SDP", "v2")]
+        );
+        let settings = AdvisorPromptSettings::from_config(&config);
+        let mut sm00 = profile("LlamaCppSM00", "openai", 0.2);
+        sm00.model = Some("qwen4:35b-a3b".to_string());
+        assert_eq!(settings.variant_for(&sm00), AdvisorPromptVariant::V1);
+
+        // A v2 default with no overrides changes no advisor identity.
+        let mut config = TradingConfig {
+            advisor_prompt_variant: "V2".to_string(),
+            ..TradingConfig::default()
+        };
+        config.normalize();
+        assert_eq!(config.advisor_prompt_variant, "v2");
+        let settings = AdvisorPromptSettings::from_config(&config);
+        assert_eq!(settings.variant_for(&sm00), AdvisorPromptVariant::V2);
+        assert_eq!(
+            settings.advisor_identity(&sm00),
+            provider_model_identity(&sm00)
+        );
     }
 }
