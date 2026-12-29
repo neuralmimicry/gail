@@ -81,7 +81,8 @@ jobs:
 
   python-model-download-tests:
     name: Model downloader security tests (Python 3.13)
-    runs-on: ubuntu-24.04
+    # Organisation policy: every job runs on the estate's self-hosted runners.
+    runs-on: [self-hosted, Linux, X64]
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
@@ -281,9 +282,14 @@ jobs:
             can_execute: true
           - os: linux
             arch: arm64
-            # Use GitHub's native ARM64 runner so release packaging does not
-            # depend on a repository-specific self-hosted ARM runner pool.
-            runs_on: '["ubuntu-24.04-arm"]'
+            # Organisation policy: release packaging runs on the estate's
+            # self-hosted ARM64 runner pool, never on GitHub-hosted runners.
+            runs_on: '["self-hosted","Linux","ARM64"]'
+            # The ARM64 runner host also serves production workloads. Cap
+            # build parallelism at the 4 vCPUs of the GitHub-hosted ARM64
+            # runner these packages were built on before, so peak build
+            # memory stays within that proven 16 GB envelope.
+            build_jobs: "4"
             rust_target: aarch64-unknown-linux-gnu
             platform: linux-arm64
             archive_format: tar.gz
@@ -295,6 +301,13 @@ jobs:
         uses: actions/checkout@v5
         with:
           fetch-depth: 0
+
+      - name: Cap build parallelism on shared runner hosts
+        if: ${{ matrix.build_jobs != '' }}
+        run: |
+          set -euo pipefail
+          echo "CARGO_BUILD_JOBS=${{ matrix.build_jobs }}" >> "${GITHUB_ENV}"
+          echo "Build parallelism capped at ${{ matrix.build_jobs }} jobs (host has $(nproc) CPUs)"
 
       - name: Install Rust toolchain
         run: |
@@ -659,19 +672,27 @@ jobs:
             variant: amd64
             page_size: 4k
             pytorch_jobs_default: auto
+          # Organisation policy: both ARM64 image variants build natively on
+          # the estate's self-hosted ARM64 runner pool, never on GitHub-hosted
+          # runners. That host also serves production workloads, so build
+          # parallelism is capped at the 4 vCPUs of the GitHub-hosted ARM64
+          # runner these images were built on before (a proven 16 GB memory
+          # envelope). Release builds never enable SVE and the libtorch seed
+          # image key does not depend on the host, so the images match.
           - arch: arm64
             platform: linux/arm64
-            # Keep both ARM64 image variants on a native hosted runner.
-            runs_on: '["ubuntu-24.04-arm"]'
+            runs_on: '["self-hosted","Linux","ARM64"]'
             variant: arm64-4k
             page_size: 4k
             pytorch_jobs_default: "2"
+            build_jobs: "4"
           - arch: arm64
             platform: linux/arm64
-            runs_on: '["ubuntu-24.04-arm"]'
+            runs_on: '["self-hosted","Linux","ARM64"]'
             variant: arm64-64k-hwe
             page_size: 64k-hwe
             pytorch_jobs_default: "2"
+            build_jobs: "4"
     env:
       BUILD_VERSION: ${{ needs.version.outputs.build_version }}
       RELEASE_TAG: ${{ needs.create-version-tag.outputs.tag }}
@@ -688,6 +709,16 @@ jobs:
         uses: actions/checkout@v5
         with:
           fetch-depth: 0
+
+      - name: Cap build parallelism on shared runner hosts
+        if: ${{ matrix.build_jobs != '' }}
+        run: |
+          set -euo pipefail
+          {
+            echo "BUILD_JOBS=${{ matrix.build_jobs }}"
+            echo "CARGO_BUILD_JOBS=${{ matrix.build_jobs }}"
+          } >> "${GITHUB_ENV}"
+          echo "Build parallelism capped at ${{ matrix.build_jobs }} jobs (host has $(nproc) CPUs)"
 
       - name: Ensure 64K HWE NVIDIA host package when required
         shell: bash
@@ -795,6 +826,16 @@ jobs:
             df -h "${HOME}"
             echo "ARM64 Podman storage after cleanup:"
             podman system df
+            # The self-hosted ARM64 runner shares its root filesystem with
+            # production services. Refuse to start a build that could fill
+            # it: the GitHub-hosted runner these builds used before offered
+            # 14 GB, and ARM64_MIN_FREE_GIB keeps a margin above that.
+            min_free_gib="${ARM64_MIN_FREE_GIB:-20}"
+            free_gib="$(df --output=avail -BG "${HOME}" | tail -n 1 | tr -dc '0-9')"
+            if (( free_gib < min_free_gib )); then
+              echo "::error::Only ${free_gib} GiB free under ${HOME}; ARM64 image builds need at least ${min_free_gib} GiB. Free space on the runner host and re-run."
+              exit 1
+            fi
           fi
 
       - name: Log in to GHCR
@@ -981,6 +1022,22 @@ jobs:
         with:
           subject-name: ${{ steps.image.outputs.repo }}
           subject-digest: ${{ steps.published_image.outputs.digest }}
+
+      - name: Release ARM64 build storage on the shared runner host
+        if: ${{ always() && matrix.arch == 'arm64' }}
+        run: |
+          set -euo pipefail
+          # Only ever prune the Gail-specific graph configured above, never
+          # the runner user's own Podman storage.
+          if [[ -z "${CONTAINERS_STORAGE_CONF:-}" || "${CONTAINERS_STORAGE_CONF}" != "${RUNNER_TEMP}/"* ]]; then
+            echo "Gail CI Podman storage was not configured; nothing to release"
+            exit 0
+          fi
+          # The image is in GHCR now; keeping its layers on the shared root
+          # filesystem only costs production headroom until the next build.
+          podman container prune --force || true
+          podman image prune --all --force --external || true
+          df -h "${HOME}"
 
   publish-container:
     name: Publish multi-arch container manifest
