@@ -472,6 +472,8 @@ Action thresholds on the blended signal:
 **Step 6 — Execution** (`mod.rs`)
 Gail evaluates decisions and has live execution enabled by default. Before any order it expires stale snapshots/advisories, refreshes the exact exchange/symbol price, rejects adverse drift, and rechecks expected net edge. It then refreshes exchange-scoped balances and, in strict mode, refuses venue fallback. An authority-tagged economic intent lease is atomically persisted before any mutating OctoBot endpoint. Direct `/api/orders` creation routes are preferred, with guarded endpoint-shape fallbacks only for the same explicit exchange.
 
+Every order (signal, regime overlay, maker grid, BGB float) is first checked against the venue's minimum order size (`src/trading/venue_order_rules.rs`). The quantity is rounded down to the venue's step at the reference price, and the order is held when that quantity is zero, below the venue's minimum quantity, or costs less than the effective minimum: the largest of the venue's published minimum cost (Bitget `minTradeUSDT`, Binance `NOTIONAL`), its minimum quantity at the price, and the configured floor `venue_min_order_cost_usd` (Bitget 10 USDT). A held order never reaches OctoBot; it ends like OctoBot's own below-minimum refusal (`checked_by: "gail"`, lease released) and is logged once at info. An OctoBot refusal keeps the larger of OctoBot's minimum and Gail's. The rules are read from the public venue APIs per pair and cached for an hour; when a venue cannot be read, the last rules read, or else the floor alone, apply.
+
 **Override mechanism**: if `TradingState.pending_override` is set via `POST /v1/trading/override`, the next evaluation bypasses the decision pipeline and prepares the override decision with `confidence = 1.0`. The override still requires `trading.live_execution_enabled: true` before Gail submits anything to OctoBot. The override is attempted once and then cleared and persisted whatever the outcome: filled, skipped by an execution gate, blocked by paper mode, a failed or unacknowledged order, `hold`, or `cancel` (which withdraws a pending override without placing an order). The outcome is logged in the `override` activity-log category (`filled`, `not_filled`, `hold` or `cancelled`, with the execution step's reason). A failed order is not retried; queue a new override to try again. An override queued while another is being attempted stays pending for the next evaluation.
 
 ### State and Persistence
@@ -525,6 +527,7 @@ Every market a trading advisory reads is also snapshotted every `market_sampler_
 | `src/trading/market_sampler.rs` | Dense snapshots of the markets trading advisories read, off the evaluation loop |
 | `src/trading/state.rs` | `TradingState`, `SharedTradingState`, ring buffers, persistence |
 | `src/trading/octobot.rs` | `OctobotClient` — OctoBot web API probe, market data, portfolio totals, orders |
+| `src/trading/venue_order_rules.rs` | Venue minimum order size (public API rules + configured floor), checked before every order |
 | `src/trading/refiner.rs` | `RefinerClient` — RAG research queries |
 | `src/trading/fuzzy.rs` | `FuzzyEngine` — Type-2 interval fuzzy logic, 25 rules, Karnik-Mendel |
 | `src/trading/advisor.rs` | `TradingAdvisor` — parallel multi-AI advisory, consensus aggregation |
@@ -615,6 +618,9 @@ trading:
     binance: "https://www.binance.com"
     bitget: "https://api.bitget.com"
   venue_max_quote_volume_btc_multiple: 2.0  # implausible-volume bound vs venue BTC/USDT
+  venue_order_rules_enabled: true        # read each pair's minimum order size from the venue API
+  venue_min_order_cost_usd:              # unpublished venue minimums; the largest minimum wins
+    bitget: 10                           # Bitget refused a 1.69 USDT order it advertises as valid
   fuzzy_confidence_threshold: 0.65       # minimum blended confidence to trade
   market_snapshot_ttl_seconds: 1200
   advisory_ttl_seconds: 120

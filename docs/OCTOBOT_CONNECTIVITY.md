@@ -62,7 +62,12 @@ which fallback paths are used, and how to validate behavior in production.
     0052); the holding is reconciled from the portfolio.
   - 4xx with `reason: "below_exchange_minimum"` (HTTP 422, patch 0050): the
     order is below the venue's minimal order size and was not created. Gail
-    releases the intent lease and tries no other endpoint.
+    releases the intent lease and tries no other endpoint. The minimum it
+    records is the larger of OctoBot's and Gail's venue order rules.
+- Before any order is sent, Gail checks it against the venue's minimum
+  order size from the venues' public APIs and `venue_min_order_cost_usd`
+  (`src/trading/venue_order_rules.rs`). An order below it is not sent; it is
+  treated like the 422 refusal above, with `checked_by: "gail"`.
   - 5xx, or a 2xx without an id that has no observable side effect:
     uncertain. Gail keeps the intent lease and tries no other endpoint.
   - Other 4xx: the next placement mode is tried.

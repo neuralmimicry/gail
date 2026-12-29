@@ -27,6 +27,7 @@ use tokio::time::sleep;
 use tracing::{debug, warn};
 use url::form_urlencoded;
 
+use super::venue_order_rules::{OrderSize, VenueOrderRules, merge_minimum};
 use crate::{
     adaptive_schema::{self, AdaptiveApiSchema},
     api_issues,
@@ -520,6 +521,10 @@ pub struct OctobotClient {
     trading_pair_restart_cooldown_until: Arc<Mutex<HashMap<String, f64>>>,
 
     exchange_circuit: Arc<Mutex<HashMap<String, ExchangeCircuitState>>>,
+
+    /// Venue order rules every order is checked against before it is sent
+    /// (see [`super::venue_order_rules`]); `None` sends orders unchecked.
+    venue_order_rules: Option<VenueOrderRules>,
 }
 
 impl OctobotClient {
@@ -560,7 +565,23 @@ impl OctobotClient {
             market_snapshot_available_symbols: Arc::new(Mutex::new(HashSet::new())),
             trading_pair_restart_cooldown_until: Arc::new(Mutex::new(HashMap::new())),
             exchange_circuit: Arc::new(Mutex::new(HashMap::new())),
+            venue_order_rules: None,
         }
+    }
+
+    /// Check every order against `rules` before sending it. An order the
+    /// venue would refuse as below its minimum is not sent: it fails as
+    /// below the venue minimum with `checked_by: "gail"`, exactly like
+    /// OctoBot's own refusal. An OctoBot refusal carries the larger of
+    /// OctoBot's minimum and the rules'.
+    pub fn with_venue_order_rules(mut self, rules: VenueOrderRules) -> Self {
+        self.venue_order_rules = Some(rules);
+        self
+    }
+
+    /// The rules attached by [`Self::with_venue_order_rules`].
+    pub fn venue_order_rules(&self) -> Option<&VenueOrderRules> {
+        self.venue_order_rules.as_ref()
     }
 
     pub async fn exchange_circuit_snapshot(&self) -> HashMap<String, ExchangeCircuitState> {
@@ -1350,7 +1371,61 @@ impl OctobotClient {
     /// Place a market order for `side` (`buy` or `sell`). Unlike
     /// [`Self::place_buy_order`] and [`Self::place_sell_order`], the error
     /// says when OctoBot proved that the venue did not create the order.
+    /// Without a price, venue order rules can check only the cost; prefer
+    /// [`Self::place_order_at`].
     pub async fn place_order(
+        &self,
+        exchange: &str,
+        symbol: &str,
+        side: &str,
+        amount_usd: f64,
+    ) -> Result<OctobotOrderResult, OrderPlacementError> {
+        self.place_order_at(exchange, symbol, side, amount_usd, None)
+            .await
+    }
+
+    /// [`Self::place_order`] at `reference_price`, so the venue order rules
+    /// can check the quantity the order rounds down to as well as its cost.
+    pub async fn place_order_at(
+        &self,
+        exchange: &str,
+        symbol: &str,
+        side: &str,
+        amount_usd: f64,
+        reference_price: Option<f64>,
+    ) -> Result<OctobotOrderResult, OrderPlacementError> {
+        let mut minimum = None;
+        if let Some(rules) = &self.venue_order_rules
+            && let Some(side) = normalize_order_side(side)
+            && amount_usd.is_finite()
+            && amount_usd > 0.0
+        {
+            let size = OrderSize::Notional {
+                amount_usd,
+                price: reference_price,
+            };
+            let check = rules.check(exchange, symbol, side, size).await;
+            if let Some(rejection) = check.rejection(exchange, symbol, side) {
+                return Err(OrderPlacementError::BelowVenueMinimum(rejection));
+            }
+            minimum = Some(check.minimum);
+        }
+        match self
+            .send_market_order(exchange, symbol, side, amount_usd)
+            .await
+        {
+            Err(OrderPlacementError::BelowVenueMinimum(mut rejection)) => {
+                if let Some(minimum) = &minimum {
+                    merge_minimum(&mut rejection, minimum);
+                }
+                Err(OrderPlacementError::BelowVenueMinimum(rejection))
+            }
+            other => other,
+        }
+    }
+
+    /// The market order itself, after any venue order rules check.
+    async fn send_market_order(
         &self,
         exchange: &str,
         symbol: &str,
@@ -1600,11 +1675,30 @@ impl OctobotClient {
     /// request on the direct route: a resting order must never be duplicated
     /// by a fallback, so an uncertain outcome is returned as such and the
     /// caller reconciles against open orders before trying again.
+    ///
+    /// With venue order rules attached, an order below the venue minimum is
+    /// not sent (see [`Self::with_venue_order_rules`]).
     pub async fn place_limit_order(
         &self,
         request: &LimitOrderRequest,
     ) -> Result<PlacedLimitOrder, LimitOrderError> {
         let body = limit_order_body(request)?;
+        let mut minimum = None;
+        if let Some(rules) = &self.venue_order_rules
+            && let Some(side) = normalize_order_side(&request.side)
+        {
+            let size = OrderSize::Limit {
+                quantity: request.quantity,
+                price: request.price,
+            };
+            let check = rules
+                .check(&request.exchange, &request.symbol, side, size)
+                .await;
+            if let Some(rejection) = check.rejection(&request.exchange, &request.symbol, side) {
+                return Err(LimitOrderError::BelowVenueMinimum(rejection));
+            }
+            minimum = Some(check.minimum);
+        }
         let (status, reply) = self
             .post_json_with_status(
                 "/api/orders?action=create_order",
@@ -1613,7 +1707,13 @@ impl OctobotClient {
             )
             .await
             .map_err(LimitOrderError::Uncertain)?;
-        parse_limit_order_reply(status, &reply)
+        parse_limit_order_reply(status, &reply).map_err(|error| match (error, &minimum) {
+            (LimitOrderError::BelowVenueMinimum(mut rejection), Some(minimum)) => {
+                merge_minimum(&mut rejection, minimum);
+                LimitOrderError::BelowVenueMinimum(rejection)
+            }
+            (error, _) => error,
+        })
     }
 
     /// One order's state by OctoBot or exchange id (overlay patch 0055).
@@ -6673,5 +6773,77 @@ mod limit_order_tests {
             }
         );
         assert!(client.cancel_order("uuid-1").await.is_ok());
+    }
+
+    /// Bitget's public ZEC/USDT rules and the 10 USDT floor, served by `server`.
+    async fn ruled_bitget_client(server: &MockServer) -> OctobotClient {
+        use crate::trading::venue_order_rules::{
+            VenueOrderRules, default_venue_min_order_cost_usd, fixtures::bitget_zec_symbols_payload,
+        };
+        Mock::given(method("GET"))
+            .and(path("/api/v2/spot/public/symbols"))
+            .and(query_param("symbol", "ZECUSDT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(bitget_zec_symbols_payload()))
+            .mount(server)
+            .await;
+        OctobotClient::new(&server.uri(), None, 5.0).with_venue_order_rules(VenueOrderRules::new(
+            true,
+            &HashMap::from([("bitget".to_string(), server.uri())]),
+            &default_venue_min_order_cost_usd(),
+            5.0,
+        ))
+    }
+
+    /// The maker grid's default 8 USDT level on bitget: below the 10 USDT
+    /// minimum, so neither the limit buy nor a market sell of that size is
+    /// sent; 12 USDT is.
+    #[tokio::test]
+    async fn orders_below_the_venue_minimum_are_never_sent() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/orders"))
+            .and(query_param("action", "create_order"))
+            .and(body_partial_json(json!({"type": "limit"})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id": "uuid-2", "order_id": "uuid-2"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = ruled_bitget_client(&server).await;
+        let limit = |usd: f64| LimitOrderRequest {
+            exchange: "bitget".into(),
+            symbol: "ZEC/USDT".into(),
+            side: "buy".into(),
+            quantity: usd / 845.0,
+            price: 845.0,
+            post_only: true,
+        };
+        let Err(LimitOrderError::BelowVenueMinimum(rejection)) =
+            client.place_limit_order(&limit(8.0)).await
+        else {
+            panic!("an 8 USDT limit buy must be held");
+        };
+        assert_eq!(rejection.checked_by.as_deref(), Some("gail"));
+        assert_eq!(rejection.min_cost, Some(10.0));
+        assert!((rejection.order_quantity.unwrap() - 0.009).abs() < 1e-12);
+        let placed = client.place_limit_order(&limit(12.0)).await.unwrap();
+        assert_eq!(placed.order_id, "uuid-2");
+
+        let Err(OrderPlacementError::BelowVenueMinimum(rejection)) = client
+            .place_order_at("bitget", "ZEC/USDT", "sell", 8.0, Some(845.0))
+            .await
+        else {
+            panic!("an 8 USDT market sell must be held");
+        };
+        assert_eq!(rejection.checked_by.as_deref(), Some("gail"));
+        // Without a price the cost alone is checked.
+        assert!(matches!(
+            client.place_order("bitget", "ZEC/USDT", "buy", 2.21).await,
+            Err(OrderPlacementError::BelowVenueMinimum(_))
+        ));
+        // Only the 12 USDT limit order reached OctoBot (expect(1)).
+        server.verify().await;
     }
 }

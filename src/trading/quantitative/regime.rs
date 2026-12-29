@@ -662,6 +662,10 @@ pub struct VenueMinimumBlock {
     pub min_cost_usd: Option<f64>,
     #[serde(default)]
     pub min_amount: Option<f64>,
+    /// Who found the order below the minimum: `gail` (its venue order rules,
+    /// before OctoBot was called), `octobot` or `exchange`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_by: Option<String>,
 }
 
 impl VenueMinimumBlock {
@@ -1290,7 +1294,10 @@ impl RegimeOverlayState {
 
     /// Note that the venue refused an overlay order of `kind` for
     /// `amount_usd` at `price` as below its minimal order size. That order is
-    /// held back until it reaches the minimum or the regime switches.
+    /// held back until it reaches the minimum or the regime switches. A
+    /// repeat refusal of the same kind keeps the larger of the known
+    /// minimums, so a refusal that reports less never lowers the hold.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_venue_minimum_rejection(
         &mut self,
         asset: &str,
@@ -1298,12 +1305,22 @@ impl RegimeOverlayState {
         amount_usd: f64,
         min_cost_usd: Option<f64>,
         min_amount: Option<f64>,
+        checked_by: Option<&str>,
         now: f64,
     ) {
         self.venue_minimum_rejections_total = self.venue_minimum_rejections_total.saturating_add(1);
         let Some(entry) = self.assets.get_mut(&asset_key(asset)) else {
             return;
         };
+        let valid = |value: Option<f64>| value.filter(|value| value.is_finite() && *value > 0.0);
+        let larger = |left: Option<f64>, right: Option<f64>| match (valid(left), valid(right)) {
+            (Some(left), Some(right)) => Some(left.max(right)),
+            (left, right) => left.or(right),
+        };
+        let previous = entry
+            .venue_minimum
+            .as_ref()
+            .filter(|block| block.kind == kind);
         entry.venue_minimum = Some(VenueMinimumBlock {
             kind,
             rejected_at: now,
@@ -1312,8 +1329,12 @@ impl RegimeOverlayState {
             } else {
                 0.0
             },
-            min_cost_usd: min_cost_usd.filter(|value| value.is_finite() && *value > 0.0),
-            min_amount: min_amount.filter(|value| value.is_finite() && *value > 0.0),
+            min_cost_usd: larger(min_cost_usd, previous.and_then(|block| block.min_cost_usd)),
+            min_amount: larger(min_amount, previous.and_then(|block| block.min_amount)),
+            checked_by: checked_by
+                .map(str::trim)
+                .filter(|checked_by| !checked_by.is_empty())
+                .map(str::to_string),
         });
     }
 
@@ -2089,6 +2110,7 @@ mod tests {
             2.5,
             Some(5.0),
             Some(0.01),
+            None,
             T0 + 10.0,
         );
         assert_eq!(state.venue_minimum_rejections_total, 1);
@@ -2163,6 +2185,7 @@ mod tests {
             rejected_usd: 5.05,
             min_cost_usd: Some(5.0),
             min_amount: None,
+            checked_by: None,
         };
         assert!(!rounded.allows(5.05, 1.0));
         assert!(!rounded.allows(5.3, 1.0));
@@ -2188,6 +2211,54 @@ mod tests {
     }
 
     #[test]
+    fn a_repeat_refusal_never_lowers_the_known_venue_minimum() {
+        let mut state = RegimeOverlayState::default();
+        state.apply_evaluation("ZEC", Some("bitget".into()), off_evaluation(), None, T0);
+        // Gail's venue order rules held a $2.21 re-entry against 10 USDT.
+        state.record_venue_minimum_rejection(
+            "ZEC",
+            OverlayActionKind::Reentry,
+            2.21,
+            Some(10.0),
+            None,
+            Some("gail"),
+            T0,
+        );
+        let block = state.assets["ZEC"].venue_minimum.clone().unwrap();
+        assert_eq!(block.checked_by.as_deref(), Some("gail"));
+        // Bitget then refuses a $10.50 order and OctoBot reports 1 USDT.
+        state.record_venue_minimum_rejection(
+            "ZEC",
+            OverlayActionKind::Reentry,
+            10.5,
+            Some(1.0),
+            Some(0.001),
+            Some("exchange"),
+            T0 + 60.0,
+        );
+        let block = state.assets["ZEC"].venue_minimum.clone().unwrap();
+        assert_eq!(block.min_cost_usd, Some(10.0), "the larger minimum is kept");
+        assert_eq!(block.min_amount, Some(0.001));
+        assert_eq!(block.rejected_usd, 10.5);
+        assert_eq!(block.checked_by.as_deref(), Some("exchange"));
+        assert_eq!(state.venue_minimum_rejections_total, 2);
+        // An order of another kind starts its own block.
+        state.record_venue_minimum_rejection(
+            "ZEC",
+            OverlayActionKind::Exit,
+            3.0,
+            Some(1.0),
+            None,
+            None,
+            T0 + 120.0,
+        );
+        let block = state.assets["ZEC"].venue_minimum.clone().unwrap();
+        assert_eq!(block.kind, OverlayActionKind::Exit);
+        assert_eq!(block.min_cost_usd, Some(1.0));
+        assert_eq!(block.checked_by, None);
+    }
+
+    #[test]
     fn a_regime_switch_clears_the_venue_minimum_and_reentry_restores_the_sleeve() {
         let config = enabled(RegimeOverlayMode::Live);
         let mut state = RegimeOverlayState::default();
@@ -2202,6 +2273,7 @@ mod tests {
             OverlayActionKind::Exit,
             2.5,
             Some(5.0),
+            None,
             None,
             T0 + 1.0,
         );
@@ -2228,6 +2300,7 @@ mod tests {
             OverlayActionKind::Reentry,
             25.0,
             Some(30.0),
+            None,
             None,
             T0 + DAY_SECONDS,
         );
@@ -2337,6 +2410,7 @@ mod tests {
             2.5,
             Some(5.0),
             None,
+            None,
             T0,
         );
         // A re-entry going through leaves an exit refusal in place.
@@ -2351,6 +2425,7 @@ mod tests {
             2.5,
             None,
             Some(0.01),
+            None,
             T0,
         );
         let json = serde_json::to_string(&state).unwrap();

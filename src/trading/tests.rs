@@ -9972,4 +9972,51 @@ mod tests {
             defaults.venue_asset_metadata_endpoints
         );
     }
+
+    #[test]
+    fn venue_minimum_order_settings_default_to_the_bitget_floor_and_are_documented() {
+        let defaults = TradingConfig::default();
+        assert!(defaults.venue_order_rules_enabled);
+        assert_eq!(
+            defaults.venue_min_order_cost_usd,
+            HashMap::from([("bitget".to_string(), 10.0)]),
+            "Bitget only: Binance publishes the minimum it enforces"
+        );
+
+        let mut cfg = TradingConfig {
+            venue_min_order_cost_usd: HashMap::from([
+                ("BitGet".to_string(), 12.0),
+                ("binance".to_string(), -1.0),
+                ("okx".to_string(), f64::NAN),
+            ]),
+            ..TradingConfig::default()
+        };
+        cfg.normalize();
+        assert_eq!(
+            cfg.venue_min_order_cost_usd,
+            HashMap::from([("bitget".to_string(), 12.0)])
+        );
+
+        // The shipped gail.yaml documents both keys with the code defaults.
+        let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/gail.yaml"))
+            .expect("gail.yaml");
+        let document: serde_yaml::Value = serde_yaml::from_str(&raw).unwrap();
+        let mut section = serde_yaml::Mapping::new();
+        for key in ["venue_order_rules_enabled", "venue_min_order_cost_usd"] {
+            let value = document["trading"][key].clone();
+            assert!(!value.is_null(), "gail.yaml documents trading.{key}");
+            section.insert(key.into(), value);
+        }
+        let mut shipped: TradingConfig =
+            serde_yaml::from_value(serde_yaml::Value::Mapping(section)).unwrap();
+        shipped.normalize();
+        assert_eq!(
+            shipped.venue_order_rules_enabled,
+            defaults.venue_order_rules_enabled
+        );
+        assert_eq!(
+            shipped.venue_min_order_cost_usd,
+            defaults.venue_min_order_cost_usd
+        );
+    }
 }

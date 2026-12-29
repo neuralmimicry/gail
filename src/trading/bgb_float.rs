@@ -22,12 +22,13 @@ use std::sync::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::watch, task::JoinHandle};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::config::TradingConfig;
 use super::now_ts;
-use super::octobot::{OctobotClient, OctobotPortfolio};
+use super::octobot::{OctobotClient, OctobotPortfolio, OrderPlacementError};
 use super::state::{ExecutedTrade, SharedTradingState, TradeAction, TradeRecordSource};
+use super::venue_order_rules::VenueOrderRules;
 
 /// `strategy` tag on the float's own fills.
 pub const STRATEGY_TAG: &str = "bgb_fee_float";
@@ -277,11 +278,14 @@ pub(super) fn spawn_loop(
         set_float_healthy(false);
         return None;
     }
+    // Top-ups are checked against the venue's minimum order size before
+    // they are sent; one below it is not placed.
     let octobot = OctobotClient::new(
         &config.octobot_base_url,
         config.octobot_password.as_deref(),
         config.octobot_timeout_seconds,
-    );
+    )
+    .with_venue_order_rules(VenueOrderRules::from_config(&config));
     Some(tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(
             config.bgb_fee_float.check_interval_seconds,
@@ -327,13 +331,24 @@ async fn check_once(config: &TradingConfig, state: &SharedTradingState, octobot:
         )
     };
     let mut outcome: Result<Option<(f64, Option<String>, Option<f64>)>, String> = Ok(None);
+    // Gail's venue order rules held the top-up below the venue minimum: no
+    // order exists, and the rules already logged it once.
+    let mut held_below_venue_minimum = false;
     if let Some(amount) = plan {
         if float.mode == BgbFloatMode::Live {
-            outcome = octobot
+            outcome = match octobot
                 .place_order(&float.exchange, &float.pair(), "buy", amount)
                 .await
-                .map(|result| Some((amount, Some(result.order_id), result.price)))
-                .map_err(|error| error.to_string());
+            {
+                Ok(result) => Ok(Some((amount, Some(result.order_id), result.price))),
+                Err(OrderPlacementError::BelowVenueMinimum(rejection))
+                    if rejection.checked_by.as_deref() == Some("gail") =>
+                {
+                    held_below_venue_minimum = true;
+                    Err(rejection.message)
+                }
+                Err(error) => Err(error.to_string()),
+            };
         } else {
             outcome = Ok(Some((amount, None, None)));
         }
@@ -357,7 +372,11 @@ async fn check_once(config: &TradingConfig, state: &SharedTradingState, octobot:
             // Never retry before the interval: an uncertain order may exist.
             float_state.last_top_up_at = now;
             float_state.last_error = Some(error.clone());
-            warn!(%error, "trading: BGB fee float top-up failed");
+            if held_below_venue_minimum {
+                debug!(%error, "trading: BGB fee float top-up held below the venue minimum");
+            } else {
+                warn!(%error, "trading: BGB fee float top-up failed");
+            }
         }
     }
     if let Ok(Some((amount, Some(order_id), price))) = outcome {
