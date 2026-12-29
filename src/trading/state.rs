@@ -413,6 +413,11 @@ pub struct TradingState {
     /// Cleared when an operator resumes trading.
     #[serde(default)]
     pub state_restore_failure: Option<StateRestoreFailure>,
+    /// Markets trading advisories read recently, which the dense market
+    /// sampler keeps observing ([`super::market_sampler`]). Restored at
+    /// startup so a restart does not thin the sampling for a day.
+    #[serde(default)]
+    pub advised_markets: Vec<super::market_sampler::AdvisedMarket>,
     /// State file that could not be read at startup and could not be moved
     /// aside either. While set, persisting to that path first retries the
     /// move and fails if it still cannot be done, so a fresh snapshot never
@@ -490,6 +495,7 @@ impl TradingState {
             regime_overlay: RegimeOverlayState::default(),
             bgb_float: super::bgb_float::BgbFloatState::default(),
             state_restore_failure: None,
+            advised_markets: Vec::new(),
             unmoved_unreadable_state: None,
             asset_exclusions: None,
         }
@@ -968,6 +974,7 @@ impl SharedTradingState {
         state.alpha_sleeves = restored.alpha_sleeves;
         state.llm_risk_overlay = restored.llm_risk_overlay;
         state.regime_overlay = restored.regime_overlay;
+        state.advised_markets = restored.advised_markets;
         // An earlier fail-safe start stays visible until an operator resumes.
         state.state_restore_failure = restored.state_restore_failure;
         state.log_info("startup", "Restored trading state from disk");

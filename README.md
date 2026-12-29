@@ -507,6 +507,8 @@ If the file cannot be moved aside either (for example a read-only directory), Ga
 
 Incremental market history is persisted separately in `market_datalake_file_path` (default `./data/market_datalake.jsonl`) and, when `storage.postgres_dsn` is configured, mirrored into `gail_market_snapshots` with retention pruning. Bootstrap metadata is persisted in a sidecar metadata file and optional Postgres metadata row so new-build/schema bootstrap runs only when needed. Set `GAIL_BUILD_ID` in deployment if you need deterministic build-change detection across identical package versions.
 
+Every market a trading advisory reads is also snapshotted every `market_sampler_interval_seconds` (default 240 s; `0` disables it) for `market_sampler_advised_window_seconds` after its last advisory (default one day), at most `market_sampler_max_pairs` markets a tick. The evaluation cycle alone saw each advised pair about once an hour, which left the 60-minute momentum unavailable in about half the prompts and lost most one-hour outcome labels. The sampler uses the evaluation's OctoBot route, freshness filter, venue statistics and lake ingest, never consumes its rotation cursor, and is read-only. The advised markets persist in the trading state, so a restart resumes dense sampling at once. `volatility_pct` is the standard deviation of one-hour returns, so it does not change with sampling density.
+
 ### Module Layout
 
 | File | Responsibility |
@@ -520,6 +522,7 @@ Incremental market history is persisted separately in `market_datalake_file_path
 | `src/trading/mod.rs` | `TradingBridge`, background loop, evaluation pipeline, execution |
 | `src/trading/config.rs` | `TradingConfig`, `TradingConfigOverride` |
 | `src/trading/datalake.rs` | Incremental market snapshot persistence and historical feature extraction |
+| `src/trading/market_sampler.rs` | Dense snapshots of the markets trading advisories read, off the evaluation loop |
 | `src/trading/state.rs` | `TradingState`, `SharedTradingState`, ring buffers, persistence |
 | `src/trading/octobot.rs` | `OctobotClient` — OctoBot web API probe, market data, portfolio totals, orders |
 | `src/trading/refiner.rs` | `RefinerClient` — RAG research queries |
@@ -718,6 +721,11 @@ trading:
   market_datalake_bootstrap_symbol_limit: 120
   market_datalake_bootstrap_time_frames: ["1h", "4h", "1d"]
   market_datalake_bootstrap_retry_seconds: 1800
+  # Dense snapshots of every market an advisory read in the last day
+  # (0 disables); keeps each advised pair under 5 minutes between samples.
+  market_sampler_interval_seconds: 240
+  market_sampler_advised_window_seconds: 86400
+  market_sampler_max_pairs: 160
   backtesting_enabled: true              # requires OctoBot .data files
   backtest_data_files: []                # explicit .data files, or auto-discovered when enabled
   backtest_data_catalog_path: "./data/backtest_data_catalog.json"   # persistent discovered-file cache
