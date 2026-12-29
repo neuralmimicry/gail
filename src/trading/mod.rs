@@ -7077,7 +7077,9 @@ fn compute_fuzzy_inputs(
     best_market: Option<&MarketSnapshot>,
     historical_market: Option<&MarketHistoricalFeatures>,
     consensus: &advisor::AiConsensus,
-    research: &refiner::ResearchContext,
+    // Kept so research cannot silently re-enter this input: see
+    // research_with_no_matches_is_neutral_not_bearish.
+    _research: &refiner::ResearchContext,
     portfolio: &OctobotPortfolio,
     market_regime: Option<&MarketRegimeContagion>,
     config: &TradingConfig,
@@ -7101,19 +7103,13 @@ fn compute_fuzzy_inputs(
 
     let ai_consensus = consensus.signal.clamp(-1.0, 1.0);
 
-    // Rough research sentiment from match scores. No match is no evidence:
-    // the merged Refiner context always carries header lines, so an index
-    // that returned nothing used to score 0 here and read as -0.2 (bearish)
-    // on every evaluation.
-    let mut research_sentiment = if research.is_empty() || research.matches.is_empty() {
-        0.0
-    } else {
-        let avg_score: f64 = research.matches.iter().map(|m| m.score).sum::<f64>()
-            / research.matches.len().max(1) as f64;
-        // High score (close to 1.0) from RAG means relevant content found; treat as neutral.
-        // We lean on the AI to interpret; keep sentiment neutral unless explicitly negative.
-        (avg_score - 0.5) * 0.4 // gentle signal
-    };
+    // Research starts neutral. A match score is retrieval relevance, not
+    // tone: Refiner ranks with BM25, whose scores are unbounded (a dated
+    // Fear & Greed reading scores about 26), so the old `(avg - 0.5) * 0.4`
+    // read every matched query as maximally bullish once the index had
+    // content, whatever the content said. The advisors read the research
+    // text itself; only the history's risk pressure below moves this input.
+    let mut research_sentiment: f64 = 0.0;
 
     // Portfolio exposure: ratio of non-stablecoin holdings to total.
     let portfolio_exposure = {
