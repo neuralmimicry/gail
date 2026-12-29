@@ -9367,18 +9367,24 @@ mod tests {
             0.0
         );
 
-        let matched = crate::trading::refiner::ResearchContext {
-            matches: vec![crate::trading::refiner::RagMatch {
-                id: "news-1".to_string(),
-                score: 0.9,
-                content: "ETH demand rises".to_string(),
-                source: Some("bloomberg.com".to_string()),
-                citation: None,
-                published_at_unix: None,
-            }],
-            ..header_only.clone()
-        };
-        assert!((sentiment(&matched) - 0.16).abs() < 1e-9);
+        // Relevance is not tone: neither a [0, 1] score nor Refiner's
+        // unbounded BM25 score (about 26 for the Fear & Greed reading) moves
+        // the input. Before, 26 read as +10, clamped to maximally bullish.
+        for score in [0.9, 26.06] {
+            let matched = crate::trading::refiner::ResearchContext {
+                matches: vec![crate::trading::refiner::RagMatch {
+                    id: "fear-greed-latest".to_string(),
+                    score,
+                    content: "Crypto Fear & Greed Index for 2026-12-29: 12 of 100 (Extreme Fear)."
+                        .to_string(),
+                    source: Some("https://alternative.me/crypto/fear-and-greed-index/".to_string()),
+                    citation: None,
+                    published_at_unix: Some(1_798_502_400),
+                }],
+                ..header_only.clone()
+            };
+            assert_eq!(sentiment(&matched), 0.0, "score {score}");
+        }
     }
 
     /// The fuzzy volume input means relative volume (1.0 = usual). Absolute
