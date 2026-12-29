@@ -403,6 +403,21 @@ pub struct TradingConfig {
     /// Retry delay for failed bootstrap attempts (seconds).
     pub market_datalake_bootstrap_retry_seconds: u64,
 
+    /// Seconds between dense snapshots of the markets trading advisories read
+    /// (`0` disables it). The evaluation cycle alone observed each advised
+    /// pair about once an hour; see [`super::market_sampler`]. The default
+    /// keeps every gap under 300 s with room for fetch jitter, so a price
+    /// within 5 minutes exists before any advisory and around any 1 h exit.
+    pub market_sampler_interval_seconds: u64,
+
+    /// How long after its last advisory a market keeps being densely
+    /// sampled (seconds).
+    pub market_sampler_advised_window_seconds: u64,
+
+    /// Most markets one dense sampling tick requests, most recently advised
+    /// first. Bounds the OctoBot reads per tick.
+    pub market_sampler_max_pairs: usize,
+
     // -----------------------------------------------------------------------
     // Backtesting
     // -----------------------------------------------------------------------
@@ -590,6 +605,9 @@ impl Default for TradingConfig {
                 "1d".to_string(),
             ],
             market_datalake_bootstrap_retry_seconds: 1_800,
+            market_sampler_interval_seconds: 240,
+            market_sampler_advised_window_seconds: 86_400,
+            market_sampler_max_pairs: 160,
             backtesting_enabled: true,
             backtest_interval_seconds: 3_600,
             backtest_profitability_threshold: 0.0,
@@ -779,6 +797,14 @@ impl TradingConfig {
         self.market_datalake_bootstrap_retry_seconds = self
             .market_datalake_bootstrap_retry_seconds
             .clamp(60, 86_400);
+        if self.market_sampler_interval_seconds > 0 {
+            self.market_sampler_interval_seconds =
+                self.market_sampler_interval_seconds.clamp(30, 3_600);
+        }
+        self.market_sampler_advised_window_seconds = self
+            .market_sampler_advised_window_seconds
+            .clamp(3_600, 30 * 86_400);
+        self.market_sampler_max_pairs = self.market_sampler_max_pairs.clamp(1, 500);
         let mut seen_bootstrap_time_frames: HashSet<String> = HashSet::new();
         self.market_datalake_bootstrap_time_frames = self
             .market_datalake_bootstrap_time_frames

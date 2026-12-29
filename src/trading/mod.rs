@@ -23,6 +23,7 @@ pub mod decision;
 pub mod economics;
 pub mod fuzzy;
 pub mod maker_grid;
+pub mod market_sampler;
 pub mod octobot;
 pub mod outcomes;
 pub mod qualification;
@@ -392,6 +393,8 @@ async fn run_evaluation_loop(
     let postgres_dsn = service.config().storage.postgres_dsn.clone();
     let advisor_prompts = advisor::AdvisorPromptSettings::from_config(&config);
     advisor_prompts.log_configuration(&service.config().providers);
+    let advised_markets = market_sampler::AdvisedMarkets::default();
+    advised_markets.seed(state.0.lock().await.advised_markets.clone());
     let advisor = TradingAdvisor::new(
         service,
         config.advisor_timeout_seconds,
@@ -400,7 +403,8 @@ async fn run_evaluation_loop(
         config.advisory_candidate_limit,
     )
     .with_min_buy_usd(config.micro_trade_min_usd)
-    .with_prompt_settings(advisor_prompts);
+    .with_prompt_settings(advisor_prompts)
+    .with_advised_markets(advised_markets.clone());
     let decision_engine = DecisionEngine::new(config.fuzzy_weight);
     let data_path = PathBuf::from(&config.data_path);
     let market_data_lake = if config.market_datalake_enabled {
@@ -595,6 +599,17 @@ async fn run_evaluation_loop(
         state.clone(),
         venue_candles.clone(),
         data_path.clone(),
+        shutdown.clone(),
+    );
+    // Dense snapshots of the advised markets, off the evaluation loop, so a
+    // slow advisory round never widens their gaps.
+    let _market_sampler_task = market_sampler::spawn_sampler_loop(
+        config.clone(),
+        state.clone(),
+        octobot.clone(),
+        venue_tickers.clone(),
+        market_data_lake.clone(),
+        advised_markets,
         shutdown.clone(),
     );
     let mut maintenance_review = review_worker::ReadOnlyReview::new();

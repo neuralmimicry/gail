@@ -62,6 +62,11 @@ const MARKET_DATALAKE_POSTGRES_MIRROR_RETRY_DELAY_SECONDS: u64 = 1;
 /// horizons under one label. The slack admits sparse sampling at the window
 /// edge, such as one daily or hourly candle.
 const HISTORY_WINDOW_MIN_COVERAGE: f64 = 0.9;
+/// Return step of [`realized_volatility_pct`]. One hour was the typical gap
+/// between a symbol's samples before the dense sampler (median 3,601 s,
+/// 25-29 Dec 2026), so hourly returns keep the volatility on the scale the
+/// advisors, quant thresholds and ELM data have seen, whatever the sampling.
+const VOLATILITY_RETURN_STEP_SECONDS: f64 = 3_600.0;
 
 fn now_ts() -> f64 {
     SystemTime::now()
@@ -172,6 +177,9 @@ pub struct MarketHistoricalFeatures {
     pub momentum_short_pct: Option<f64>,
     pub momentum_mid_pct: Option<f64>,
     pub momentum_long_pct: Option<f64>,
+    /// Standard deviation of one-hour log returns, in percent, over the long
+    /// window ([`realized_volatility_pct`]). It does not depend on how often
+    /// a symbol is sampled.
     pub volatility_pct: Option<f64>,
     pub drawdown_pct: Option<f64>,
     pub volume_ratio_short_long: Option<f64>,
@@ -851,38 +859,31 @@ impl MarketDataLake {
                 .entry(key)
                 .or_insert_with(VecDeque::new);
 
-            if let Some(existing) = deque
-                .iter_mut()
-                .find(|item| item.captured_bucket == sample.captured_bucket)
-            {
-                // A full observation always takes its bucket from a
-                // price-only row, even from the mirror; a price-only row
-                // never displaces a full observation. Between rows of the
-                // same kind the mirror never replaces the file's row.
-                let replaces = match sample
-                    .is_full_observation()
-                    .cmp(&existing.is_full_observation())
-                {
-                    Ordering::Greater => true,
-                    Ordering::Equal => {
-                        replace_existing_bucket && sample.captured_ts >= existing.captured_ts
+            // The deque is ordered by bucket with one sample per bucket, so a
+            // binary search finds the bucket or its insertion point. A linear
+            // scan made every reload quadratic in the symbol's history.
+            match deque.binary_search_by_key(&sample.captured_bucket, |item| item.captured_bucket) {
+                Ok(index) => {
+                    let existing = &mut deque[index];
+                    // A full observation always takes its bucket from a
+                    // price-only row, even from the mirror; a price-only row
+                    // never displaces a full observation. Between rows of the
+                    // same kind the mirror never replaces the file's row.
+                    let replaces = match sample
+                        .is_full_observation()
+                        .cmp(&existing.is_full_observation())
+                    {
+                        Ordering::Greater => true,
+                        Ordering::Equal => {
+                            replace_existing_bucket && sample.captured_ts >= existing.captured_ts
+                        }
+                        Ordering::Less => false,
+                    };
+                    if replaces {
+                        *existing = sample.clone();
                     }
-                    Ordering::Less => false,
-                };
-                if replaces {
-                    *existing = sample.clone();
                 }
-            } else if deque
-                .back()
-                .is_none_or(|last| sample.captured_bucket > last.captured_bucket)
-            {
-                deque.push_back(sample.clone());
-            } else {
-                let insert_idx = deque
-                    .iter()
-                    .position(|item| item.captured_bucket > sample.captured_bucket)
-                    .unwrap_or(deque.len());
-                deque.insert(insert_idx, sample.clone());
+                Err(index) => deque.insert(index, sample.clone()),
             }
 
             let cutoff = sample.captured_ts - cache_horizon_seconds;
@@ -1103,10 +1104,10 @@ fn compute_features(
     let short_momentum = window_change_pct(short_window).filter(|_| short_covered);
     let mid_momentum = window_change_pct(mid_window).filter(|_| mid_covered);
     let long_momentum = window_change_pct(long_window).filter(|_| long_covered);
-    // Return dispersion between consecutive samples does not depend on how
-    // far back the series reaches, so it is reported for any long window.
-    // Price-only rows are left out so that their sparser cadence does not
-    // change the dispersion measured on full observations.
+    // Return dispersion does not depend on how far back the series reaches,
+    // so it is reported for any long window. Price-only rows are left out so
+    // that their sparser cadence does not change the dispersion measured on
+    // full observations.
     let volatility_pct = realized_volatility_pct(long_window);
     let drawdown_pct = drawdown_from_peak_pct(long_window).filter(|_| long_covered);
     let short_volume_avg = average_volume(short_window);
@@ -1186,22 +1187,41 @@ fn window_change_pct(samples: &[MarketSample]) -> Option<f64> {
     }
 }
 
+/// Standard deviation, in percent, of the full observations' log returns
+/// over steps of about [`VOLATILITY_RETURN_STEP_SECONDS`], each scaled to
+/// exactly that step by the square root of time.
+///
+/// Returns between consecutive samples made the figure a property of the
+/// sampling: a pair observed every 5 minutes reported about a third of the
+/// volatility of the same market observed hourly, and a 30-minute pair about
+/// 70 %. Walking back from the newest observation, a sample is used once it
+/// is at least the coverage share ([`HISTORY_WINDOW_MIN_COVERAGE`]) of a step
+/// older than the last one used, so an hourly series keeps every sample,
+/// with its jitter, and a denser one keeps about one an hour. A longer gap
+/// is one return, scaled down to an hour.
 fn realized_volatility_pct(samples: &[MarketSample]) -> Option<f64> {
-    let prices = samples
-        .iter()
-        .filter(|sample| sample.is_full_observation())
-        .map(|sample| sample.price)
-        .collect::<Vec<_>>();
-    if prices.len() < 3 {
+    let min_step = VOLATILITY_RETURN_STEP_SECONDS * HISTORY_WINDOW_MIN_COVERAGE;
+    let mut points = Vec::new();
+    for sample in samples.iter().rev() {
+        if !sample.is_full_observation() || sample.price.is_nan() || sample.price <= 0.0 {
+            continue;
+        }
+        if points
+            .last()
+            .is_none_or(|&(ts, _): &(f64, f64)| ts - sample.captured_ts >= min_step)
+        {
+            points.push((sample.captured_ts, sample.price));
+        }
+    }
+    if points.len() < 3 {
         return None;
     }
+    points.reverse();
     let mut returns = Vec::new();
-    for window in prices.windows(2) {
-        let prev = window[0];
-        let next = window[1];
-        if prev > 0.0 && next > 0.0 {
-            returns.push((next / prev).ln());
-        }
+    for window in points.windows(2) {
+        let ((prev_ts, prev), (next_ts, next)) = (window[0], window[1]);
+        let step = next_ts - prev_ts;
+        returns.push((next / prev).ln() * (VOLATILITY_RETURN_STEP_SECONDS / step).sqrt());
     }
     if returns.len() < 2 {
         return None;
@@ -3038,5 +3058,182 @@ mod tests {
             receiver.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    /// Prices of one market path: a deterministic random walk of 5-minute
+    /// log returns with a 0.2 % standard deviation, so the true one-hour
+    /// volatility is 0.2 % x sqrt(12), about 0.69 %.
+    fn five_minute_path(count: usize, end_ts: f64) -> Vec<(f64, f64)> {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut uniform = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut log_price = 0.0_f64;
+        (0..count)
+            .map(|index| {
+                // Sum of 12 uniforms minus 6: near-normal with unit variance.
+                let normal = (0..12).map(|_| uniform()).sum::<f64>() - 6.0;
+                log_price += 0.002 * normal;
+                (
+                    end_ts - (count - 1 - index) as f64 * 300.0,
+                    100.0 * log_price.exp(),
+                )
+            })
+            .collect()
+    }
+
+    fn full_rows(symbol: &str, points: &[(f64, f64)]) -> Vec<MarketSample> {
+        points
+            .iter()
+            .map(|&(ts, price)| v4_row(symbol, ts, price, 1.0))
+            .collect()
+    }
+
+    /// The dense sampler observes advised pairs every few minutes. The
+    /// volatility must report the market, not the sampling: the same path
+    /// sampled every 5 minutes or every hour gives about the same figure,
+    /// where consecutive-sample returns gave the 5-minute series a third.
+    #[test]
+    fn volatility_does_not_depend_on_how_often_a_market_is_sampled() {
+        let end = 1_798_080_000.0;
+        let dense = five_minute_path(20 * 24 * 12, end);
+        let hourly = dense
+            .iter()
+            .rev()
+            .step_by(12)
+            .rev()
+            .copied()
+            .collect::<Vec<_>>();
+        let dense_vol = realized_volatility_pct(&full_rows("SOL/USDT", &dense)).unwrap();
+        let hourly_vol = realized_volatility_pct(&full_rows("SOL/USDT", &hourly)).unwrap();
+        let true_vol = 0.2 * 12f64.sqrt();
+        for vol in [dense_vol, hourly_vol] {
+            assert!(
+                (vol / true_vol - 1.0).abs() < 0.1,
+                "hourly volatility {vol:.3} % should be near {true_vol:.3} %"
+            );
+        }
+        assert!((dense_vol / hourly_vol - 1.0).abs() < 0.1);
+
+        // Consecutive 5-minute returns would have reported about 0.2 %.
+        let step_returns = dense
+            .windows(2)
+            .map(|pair| (pair[1].1 / pair[0].1).ln())
+            .collect::<Vec<_>>();
+        let mean = step_returns.iter().sum::<f64>() / step_returns.len() as f64;
+        let step_vol = (step_returns
+            .iter()
+            .map(|value| (value - mean).powi(2))
+            .sum::<f64>()
+            / step_returns.len() as f64)
+            .sqrt()
+            * 100.0;
+        assert!(step_vol < 0.5 * dense_vol);
+    }
+
+    /// An hourly series, as the lake held before dense sampling, keeps every
+    /// sample, including the evaluation cycle's few seconds of jitter, and
+    /// its volatility is what consecutive returns gave before.
+    #[test]
+    fn an_hourly_series_keeps_its_volatility() {
+        let end = 1_798_080_000.0;
+        let jittered = five_minute_path(10 * 24 * 12, end)
+            .iter()
+            .rev()
+            .step_by(12)
+            .rev()
+            .enumerate()
+            .map(|(index, &(ts, price))| (ts + (index % 7) as f64 * 11.0, price))
+            .collect::<Vec<_>>();
+        let rows = full_rows("ADA/USDT", &jittered);
+        let returns = jittered
+            .windows(2)
+            .map(|pair| (pair[1].1 / pair[0].1).ln())
+            .collect::<Vec<_>>();
+        let mean = returns.iter().sum::<f64>() / returns.len() as f64;
+        let before = (returns
+            .iter()
+            .map(|value| (value - mean).powi(2))
+            .sum::<f64>()
+            / returns.len() as f64)
+            .sqrt()
+            * 100.0;
+        let after = realized_volatility_pct(&rows).unwrap();
+        assert!((after / before - 1.0).abs() < 0.02, "{after} vs {before}");
+    }
+
+    /// Price-only rows and gaps: a v3 row never becomes a return point, and a
+    /// three-hour gap is one return scaled to an hour, not three hourly ones.
+    #[test]
+    fn volatility_points_skip_price_only_rows_and_scale_gaps() {
+        let end = 1_798_080_000.0;
+        let mut rows = vec![
+            v4_row("DOT/USDT", end - 5.0 * 3_600.0, 100.0, 1.0),
+            v4_row("DOT/USDT", end - 4.0 * 3_600.0, 101.0, 1.0),
+            v4_row("DOT/USDT", end - 3.0 * 3_600.0, 100.0, 1.0),
+            v4_row("DOT/USDT", end, 103.0, 1.0),
+        ];
+        let without_v3 = realized_volatility_pct(&rows).unwrap();
+        rows.insert(
+            3,
+            history_sample(stored_v3_row("DOT/USDT", end - 1.5 * 3_600.0, 150.0)).unwrap(),
+        );
+        assert_eq!(realized_volatility_pct(&rows), Some(without_v3));
+
+        let returns = [
+            (101.0_f64 / 100.0).ln(),
+            (100.0_f64 / 101.0).ln(),
+            (103.0_f64 / 100.0).ln() / 3f64.sqrt(),
+        ];
+        let mean = returns.iter().sum::<f64>() / 3.0;
+        let expected = (returns
+            .iter()
+            .map(|value| (value - mean).powi(2))
+            .sum::<f64>()
+            / 3.0)
+            .sqrt()
+            * 100.0;
+        assert!((without_v3 - expected).abs() < 1e-9);
+    }
+
+    /// Dense rows arrive out of order when the file, the mirror and the
+    /// sampler fill one symbol. The cache stays ordered with one row per
+    /// bucket, as the linear search kept it.
+    #[tokio::test]
+    async fn the_cache_stays_ordered_with_one_row_per_bucket() {
+        let temp = tempdir().unwrap();
+        let mut trading = TradingConfig {
+            market_datalake_file_path: temp.path().join("lake.jsonl").to_string_lossy().to_string(),
+            ..TradingConfig::default()
+        };
+        trading.normalize();
+        let lake = MarketDataLake::new(&trading, None, SharedTradingState::new(10, 10)).await;
+        let base = 1_798_080_000.0;
+        let order = [7, 2, 9, 0, 5, 2, 8, 1, 9, 3, 6, 4, 0];
+        for (step, minute) in order.iter().enumerate() {
+            let row = v4_row("XRP/USDT", base + *minute as f64 * 60.0, step as f64, 1.0);
+            lake.merge_samples_into_cache(std::slice::from_ref(&row))
+                .await;
+        }
+        let state = lake.state.lock().await;
+        let cached = &state.samples_by_symbol[&market_feature_key("bitget", "XRP/USDT")];
+        let buckets = cached
+            .iter()
+            .map(|sample| sample.captured_bucket - cached[0].captured_bucket)
+            .collect::<Vec<_>>();
+        assert_eq!(buckets, (0..10).collect::<Vec<_>>());
+        // A repeated bucket keeps the latest file row.
+        let price_of = |minute: i64| {
+            cached
+                .iter()
+                .find(|sample| sample.captured_bucket - cached[0].captured_bucket == minute)
+                .map(|sample| sample.price)
+        };
+        assert_eq!(price_of(2), Some(5.0));
+        assert_eq!(price_of(9), Some(8.0));
+        assert_eq!(price_of(0), Some(12.0));
     }
 }

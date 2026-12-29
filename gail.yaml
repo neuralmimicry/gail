@@ -626,6 +626,11 @@ trading:
   market_datalake_bootstrap_symbol_limit: 120
   market_datalake_bootstrap_time_frames: ["1h", "4h", "1d"]
   market_datalake_bootstrap_retry_seconds: 1800
+  # Dense snapshots of every market an advisory read in the last day
+  # (0 disables); keeps each advised pair under 5 minutes between samples.
+  market_sampler_interval_seconds: 240
+  market_sampler_advised_window_seconds: 86400
+  market_sampler_max_pairs: 160
   backtesting_enabled: true
   backtest_interval_seconds: 3600
   backtest_profitability_threshold: 0.0

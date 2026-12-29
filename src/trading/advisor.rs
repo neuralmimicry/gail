@@ -26,6 +26,7 @@ use crate::{
 
 use super::config::TradingConfig;
 use super::datalake::{MarketHistoricalFeatures, market_feature_key};
+use super::market_sampler::AdvisedMarkets;
 use super::octobot::{CurrencyBalance, MarketSnapshot, OctobotPortfolio};
 use super::refiner::ResearchContext;
 
@@ -337,6 +338,8 @@ pub struct TradingAdvisor {
     /// trade size), for ranking candidates.
     min_buy_usd: f64,
     prompt_settings: AdvisorPromptSettings,
+    /// Every market a prompt carries is recorded here for dense sampling.
+    advised_markets: AdvisedMarkets,
 }
 
 impl TradingAdvisor {
@@ -355,7 +358,14 @@ impl TradingAdvisor {
             candidate_limit: candidate_limit.max(1),
             min_buy_usd: PORTFOLIO_DUST_THRESHOLD_USD,
             prompt_settings: AdvisorPromptSettings::default(),
+            advised_markets: AdvisedMarkets::default(),
         }
+    }
+
+    /// Record the markets each advisory prompt carries in `registry`.
+    pub fn with_advised_markets(mut self, registry: AdvisedMarkets) -> Self {
+        self.advised_markets = registry;
+        self
     }
 
     /// Choose each advisor's system prompt variant.
@@ -487,6 +497,8 @@ impl TradingAdvisor {
         );
         let prompt =
             build_advisory_prompt(&ranked_snapshots, historical_features, research, portfolio);
+        self.advised_markets
+            .record(&ranked_snapshots, super::now_ts());
         let timeout_secs = self.timeout.as_secs();
         // Each variant has its own system prompt, so its own chunking. With
         // one variant in use (the default configuration) this is exactly one
