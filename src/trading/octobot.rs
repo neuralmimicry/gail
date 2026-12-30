@@ -6465,10 +6465,8 @@ mod trailing_day_tests {
         )
     }
 
-    /// Regression for the 28 Nov 2026 advisor prompt: binance BTC/USDT had
-    /// 1,012 one-hour candles from 17 Oct, so the whole-series "24h" change
-    /// read -27.2 % against a true 24h move of -0.55 %, and the "24h high"
-    /// was the 42-day high.
+    /// Regression: the "24h" change and high were computed over the whole
+    /// candle series, here 1,012 hours, instead of the trailing day.
     #[test]
     fn live_graph_24h_stats_use_only_the_trailing_day_of_a_multi_week_series() {
         let start = parse_dashboard_time_to_ts("26-10-17 00:00:00").unwrap();

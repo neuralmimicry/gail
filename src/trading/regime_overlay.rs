@@ -99,7 +99,7 @@ pub(super) fn overlay_holdings(portfolio: &OctobotPortfolio) -> Vec<OverlayHoldi
 
 /// Free USDT that the overlay's `{asset}/USDT` re-entries can spend: the free
 /// USDT on every venue, since execution routes a buy to a venue holding free
-/// quote (2026-12: Bitget's alone; Binance holds none). Only USDT counts, as
+/// quote. Only USDT counts, as
 /// every re-entry is quoted in it. `None` without a snapshot.
 pub(super) fn reentry_cash_usd(portfolio: &OctobotPortfolio) -> Option<f64> {
     let free_usdt = |balances: &std::collections::HashMap<String, CurrencyBalance>| {
@@ -2264,12 +2264,12 @@ mod tests {
         server.verify().await;
     }
 
-    /// ZEC/USDT on 29 Dec 2026, about $845.
+    /// Fixture price of ZEC/USDT.
     const ZEC_PRICE: f64 = 845.0;
 
     /// OctoBot on bitget holding 1000 USDT, ZEC priced at 845 with an
     /// activated ZEC/USDT market, and Bitget's public ZEC/USDT symbol rules
-    /// (29 Dec 2026) served by the same loopback mock. Its order endpoint
+    /// served by the same loopback mock. Its order endpoint
     /// answers `order_reply` and must be called `expected_orders` times.
     async fn mount_bitget_zec(
         server: &MockServer,
@@ -2433,10 +2433,9 @@ mod tests {
             .count()
     }
 
-    /// Regression, 29 Dec 2026: the overlay re-bought $2.21 of ZEC/USDT on
-    /// bitget. OctoBot rounded it to 0.002 ZEC (1.69 USDT), Bitget refused it
-    /// (45110), and OctoBot reported a 1 USDT minimum, so larger re-entries
-    /// kept being sent. Gail now holds it before calling OctoBot.
+    /// Regression: OctoBot rounds a small re-entry down, Bitget refuses it
+    /// (45110), and OctoBot reports a minimum of 1 USDT, so larger re-entries
+    /// would keep being sent. Gail holds it before calling OctoBot.
     #[tokio::test]
     async fn a_bitget_reentry_below_the_venue_minimum_is_held_without_calling_octobot() {
         let server = MockServer::start().await;
@@ -3308,8 +3307,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_excluded_holding_is_left_alone_and_reported_as_excluded() {
-        // 4 Dec 2026: the owner bought ZEC by hand while it was below its
-        // 50-day SMA; the overlay queued it for exit in $60 chunks.
+        // A coin bought by hand while its signal is off.
         let server = MockServer::start().await;
         let storage = tempfile::tempdir().unwrap();
         let config = excluding_config(&server, &storage, RegimeOverlayMode::Live, &["zec"]);

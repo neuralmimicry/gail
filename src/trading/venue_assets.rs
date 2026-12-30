@@ -5,24 +5,19 @@
 //! and ETFs as ordinary `/USDT` spot pairs, and OctoBot (ccxt) reports them in
 //! the same upper-case `BASE/QUOTE` form as crypto: Bitget's `rNVDA` becomes
 //! `RNVDA/USDT` and its 3x-leveraged semiconductor ETF `rSOXL` becomes
-//! `RSOXL/USDT`, next to the crypto pair `RSR/USDT`. On 2 Dec 2026 the first
-//! venue-ranked discovery review put six of them at the top (RSOXL, RAMD, RANT,
-//! RMU, RAVGO, RNVDA), and quant-shadow targets had included Binance's
-//! TQQQB/USDT. Neither the symbol nor the ticker distinguishes them from
+//! `RSOXL/USDT`, next to the crypto pair `RSR/USDT`. Neither the symbol nor the ticker distinguishes them from
 //! crypto; each venue's listing metadata does:
 //!
 //! * **Bitget** `GET /api/v2/spot/public/symbols` keeps the venue's own case
 //!   in `baseCoin` and flags region-restricted listings `areaSymbol: "yes"`.
 //!   Every tokenized equity has a lower-case issuer prefix and that flag:
-//!   `rNVDA`, `rSOXL`, and the pre-IPO `preSPCX` and `preOPAI`, 3,093 of the
-//!   3,657 pairs on 2 Dec 2026. The flag alone is not enough, because it also
+//!   `rNVDA`, `rSOXL`, and the pre-IPO `preSPCX` and `preOPAI`. The flag alone is not enough, because it also
 //!   marks the crypto coins PI and SOPH, the USDGO stablecoin and fiat pairs,
 //!   and no crypto base has a lower-case letter.
 //! * **Binance** has no asset class in `/api/v3/exchangeInfo`. Its public
 //!   product listing (`GET /bapi/asset/v2/public/asset-service/product/get-products`
 //!   on www.binance.com) tags every tokenized stock or ETF `bStocks`: `NVDAB`
-//!   ("NVIDIA (bStocks)"), `TQQQB` ("ProShares UltraPro QQQ (bStocks)"), 122
-//!   pairs on 2 Dec 2026. These are exactly the pairs in exchangeInfo's
+//!   ("NVIDIA (bStocks)"), `TQQQB` ("ProShares UltraPro QQQ (bStocks)"). These are exactly the pairs in exchangeInfo's
 //!   `TRD_GRP_261` permission group, but that group ID is undocumented.
 //!   The `*B` suffix is not a usable pattern: BNB, ARB and SHIB end in B too.
 //!
@@ -305,7 +300,7 @@ pub fn default_venue_asset_endpoints() -> HashMap<String, String> {
 pub struct AssetExclusions {
     denylist: HashSet<String>,
     /// Union over venues: a base a venue lists as an equity is never crypto
-    /// elsewhere (no collision on 2 Dec 2026), and the union also covers an
+    /// elsewhere, and the union also covers an
     /// execution rerouted to another venue.
     tokenized_equity_bases: HashSet<String>,
     /// Union of every venue listing, for the `*UP`/`*DOWN` twin rule.
@@ -573,7 +568,7 @@ pub(crate) mod fixtures {
     pub const DEC_2_NOW: f64 = 1_796_177_010.0;
 
     /// Rows from the public Bitget v2 response on 2 Dec 2026 (fields trimmed):
-    /// the six tokenized stocks discovery ranked first, a pre-IPO token, the
+    /// six tokenized stocks, a pre-IPO token, the
     /// area-flagged crypto PI and stablecoin USDGO, and ordinary crypto.
     pub fn bitget_symbols_payload() -> Value {
         json!({"code": "00000", "msg": "success", "requestTime": 1796176967699_u64, "data": [
@@ -607,7 +602,7 @@ pub(crate) mod fixtures {
     }
 
     /// Bitget `GET /api/v2/spot/market/tickers` rows for the same pairs on
-    /// 2 Dec 2026: the stocks report 22-84 times BTC/USDT's quote volume.
+    /// 2 Dec 2026: the stocks report many times BTC/USDT's quote volume.
     pub fn bitget_tickers_payload() -> Value {
         json!({"code": "00000", "msg": "success", "data": [
             {"symbol": "RSOXLUSDT", "open": "40.43", "lastPr": "43.55", "high24h": "46.39", "low24h": "42.87", "baseVolume": "126861885.8897", "quoteVolume": "5698076327.3479", "ts": "1796177003389"},

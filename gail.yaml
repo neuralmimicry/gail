@@ -365,7 +365,7 @@ trading:
   excluded_markets: []
   # A ticker whose 24h quote volume exceeds this multiple of the same venue's
   # BTC/USDT quote volume is not ranked by discovery and its volume is not
-  # used (on 2 Dec 2026 Bitget's top-ranked tokenized stocks reported 22-84x).
+  # used.
   # Clamped 1-1000; 0 disables.
   venue_max_quote_volume_btc_multiple: 2.0
   # Before any order goes to OctoBot (signal orders, the regime overlay, the
@@ -383,11 +383,8 @@ trading:
   # Smallest order cost (USDT) a venue enforces but does not publish. The
   # effective minimum is the largest of this floor, the venue's published
   # minimum cost and its minimum quantity at the order price. Bitget publishes
-  # 1 USDT (minTradeUSDT), but on 29 Dec 2026 it refused a 1.69 USDT ZEC/USDT
-  # order (code 45110, "less than the minimum amount 1 USDT"), its smallest
-  # ZEC fills that week were 0.02 and 0.028 ZEC (about 17 and 24 USDT), and
-  # the account owner reports a 10 USDT minimum. Binance publishes the
-  # minimum it enforces (5 USDT for ZEC/USDT) and has no floor.
+  # 1 USDT (minTradeUSDT) but can refuse orders above that, so it has a floor.
+  # Binance publishes the minimum it enforces and has none.
   venue_min_order_cost_usd:
     bitget: 10
   portfolio_pruning_enabled: true
@@ -402,7 +399,7 @@ trading:
   market_snapshot_ttl_seconds: 1200
   advisory_ttl_seconds: 120
   max_reprice_drift_bps: 35
-  # Bitget spot fee per side: the account is on the 0.2 % tier (5 Dec 2026).
+  # Spot fee per side, 0.2 %.
   # With trading.bgb_fee_float active the cost model uses 20 % less.
   estimated_fee_bps: 20
   estimated_slippage_bps: 12

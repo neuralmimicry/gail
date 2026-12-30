@@ -1,18 +1,14 @@
 //! Book-level trend/regime overlay: hold a coin only while its own daily trend
 //! is up, otherwise hold USDT.
 //!
-//! Research on public Bitget daily bars from 2019 to November 2026 found that
-//! per-trade signals have no edge after costs, while a simple per-coin trend
-//! filter evaluated on the daily close improved both return and drawdown for
-//! most coins and for Gail's own book (see `docs/trading-regime-overlay.md`).
-//! This module holds the parts of that rule that need no I/O:
+//! The rule, its risks and how to test it are in
+//! `docs/trading-regime-overlay.md`. This module holds the parts of that rule that need no I/O:
 //!
 //! * [`evaluate_regime`]: completed daily bars to `on`, `off` or `unknown`.
-//!   It mirrors `regime.py` from the research: `close_above_sma` compares the
+//!   `close_above_sma` compares the
 //!   latest completed close with the simple mean of the last `lookback` closes
 //!   (that close included, strict `>`), `tsmom` compares it with the close
-//!   `lookback` bars earlier (strict `> 0`). There is no hysteresis, because
-//!   the research rule had none.
+//!   `lookback` bars earlier (strict `> 0`). There is no hysteresis.
 //! * [`RegimeOverlayConfig`]: the `trading.quantitative.regime_overlay`
 //!   section, validated and clamped like the rest of the trading config.
 //! * [`RegimeOverlayState`]: per-asset signals, switch history and the
@@ -61,8 +57,8 @@ pub const NO_PROGRESS_RETRY_SECONDS: f64 = 1_800.0;
 /// minimum from being refused again every retry.
 pub const VENUE_MINIMUM_REGROWTH_FRACTION: f64 = 0.05;
 
-/// Default per-order cap for overlay exits. The largest holding on 1 Dec 2026
-/// was about $57, so one or two orders leave any current position.
+/// Default per-order cap for overlay exits, sized for a small book: one or two
+/// orders leave a position of up to twice this value.
 pub const DEFAULT_EXIT_ORDER_MAX_USD: f64 = 60.0;
 
 /// Most base assets `excluded_assets` (or its runtime override) may name.
@@ -2392,8 +2388,7 @@ mod tests {
         assert_eq!(state.venue_minimum_rejections_total, 2);
     }
 
-    /// 2026-12: $428 of open sleeves (ZEC $210) against $180 of USDT. The
-    /// first coin back on must not spend the cash the other sleeves need.
+    /// Open sleeves worth more than the free USDT. The first coin back on must not spend the cash the other sleeves need.
     #[test]
     fn live_reentry_is_sized_pro_rata_to_the_free_usdt_so_no_coin_takes_the_book() {
         let config = enabled(RegimeOverlayMode::Live);
@@ -2535,8 +2530,7 @@ mod tests {
 
     #[test]
     fn an_excluded_holding_gets_no_exit_and_no_exit_record() {
-        // 4 Dec 2026: the owner bought ~$212 of ZEC by hand while ZEC was
-        // below its 50-day SMA. Listed in any case, it is left alone.
+        // A coin bought by hand while its signal is off. Listed in any case, it is left alone.
         for listed in ["ZEC", "zec", " Zec "] {
             for mode in [RegimeOverlayMode::Paper, RegimeOverlayMode::Live] {
                 let config = excluding(mode.clone(), &[listed]);
@@ -2577,7 +2571,7 @@ mod tests {
         let held = [zec(3.0, 70.7)]; // $212.10
         state.sync_exit_records(&held, &managed, &limits(), T0);
         assert!(state.assets["ZEC"].exit.is_some());
-        // One $25 exit went through before the owner excluded ZEC.
+        // One exit stage completed before the coin was excluded.
         state.record_execution("ZEC", OverlayActionKind::Exit, 25.0, 70.7, false, T0);
         let held = [zec(3.0 - 25.0 / 70.7, 70.7)];
         assert_eq!(

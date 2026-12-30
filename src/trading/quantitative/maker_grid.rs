@@ -21,12 +21,9 @@
 //! the same bar. A limit that would already cross the market when placed is
 //! treated as a market order at the next open.
 //!
-//! Research behind the defaults (5 Dec 2026; 14 coins; 1-minute bars
-//! Jun 2025 - Dec 2026; expanding-window walk-forward): +35 bps per round trip
-//! net of a 0.1 % fee, +23 at 0.2 %, 95 % CI about [-5, +71], about 0.3
-//! round trips per coin per day, with a deep loss in the 1-4 Dec 2026 crash.
-//! That is not proof, which is why this runs as a paper trial first and why
-//! live mode never switches itself on.
+//! The defaults are not proof of an edge, which is why this runs as a paper
+//! trial first and why live mode never switches itself on. A sharp market fall
+//! can cost the grid far more than many round trips earn.
 
 use std::collections::BTreeMap;
 

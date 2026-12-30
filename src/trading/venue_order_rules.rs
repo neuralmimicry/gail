@@ -6,15 +6,9 @@
 //! it comes back as HTTP 422 with `reason: "below_exchange_minimum"`, and the
 //! regime overlay then holds that order back until it is at the reported
 //! minimum and 5 % larger than the refused one. That is only as good as the
-//! minimum OctoBot reports. On 29 Dec 2026 the overlay tried to re-buy
-//! $1.22 and then $2.21 of ZEC/USDT on Bitget. OctoBot rounded the $2.21
-//! order down to 0.002 ZEC (Bitget's `quantityPrecision` for the pair is 3),
-//! a cost of 1.69 USDT, and Bitget refused it with code 45110, "less than the
-//! minimum amount 1 USDT". OctoBot reported Bitget's published minimum,
-//! `min_cost` 1, so every larger re-entry counted as clearing it and was sent
-//! again. The smallest ZEC buys that filled on Bitget that week were 0.02 and
-//! 0.028 ZEC (about 17 and 24 USDT), and the account owner reports a 10 USDT
-//! minimum.
+//! minimum OctoBot reports: Bitget can refuse an order (code 45110) that is
+//! above the minimum it publishes, and every larger order would then count as
+//! clearing that minimum and be sent again.
 //!
 //! Gail therefore keeps its own view of each pair's minimum:
 //!
@@ -68,10 +62,9 @@ const VENUE_ORDER_RULES_MAX_PAIRS: usize = 512;
 /// Upper bound on remembered held orders (for logging each hold once).
 const HELD_ORDERS_MAX: usize = 1_024;
 
-/// Bitget's smallest accepted order cost in USDT. It publishes 1 USDT
-/// (`minTradeUSDT`) for most pairs but refused a 1.69 USDT ZEC/USDT order on
-/// 29 Dec 2026 (code 45110), its smallest ZEC fills that week cost about 17
-/// and 24 USDT, and the account owner reports a 10 USDT minimum.
+/// Floor for the cost of a Bitget order in USDT. Bitget publishes 1 USDT
+/// (`minTradeUSDT`) for most pairs but can refuse orders above that; this
+/// floor is set by the operator.
 pub const BITGET_MIN_ORDER_COST_USD: f64 = 10.0;
 
 /// Default `trading.venue_min_order_cost_usd`: Bitget only. Binance publishes
@@ -728,7 +721,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// ZEC/USDT on 29 Dec 2026, about $845.
+    /// Fixture price of ZEC/USDT.
     const ZEC_PRICE: f64 = 845.0;
 
     fn bitget_zec() -> VenueOrderRule {
@@ -884,10 +877,9 @@ mod tests {
         );
     }
 
-    /// Regression: on 29 Dec 2026 the overlay re-entry of $2.21 of ZEC/USDT
-    /// became 0.002 ZEC (1.69 USDT) and Bitget refused it (45110).
+    /// Regression: a small re-entry rounds down to a cost Bitget refuses.
     #[test]
-    fn the_zec_reentry_of_29_dec_is_held_below_the_bitget_minimum() {
+    fn a_rounded_down_reentry_is_held_below_the_bitget_minimum() {
         let check = check_order(
             OrderSize::Notional {
                 amount_usd: 2.21,

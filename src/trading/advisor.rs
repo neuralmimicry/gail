@@ -909,8 +909,7 @@ impl FundedVenues {
 /// Funding by venue for candidate ranking.
 ///
 /// Only free stablecoin quote funds buys: a venue holding coins but no quote
-/// (2026-12: Binance with $2.70 of BNB and 0 USDT) cannot buy anything, so
-/// its coin value must not count. A coin's free holding worth at least
+/// cannot buy anything, so its coin value must not count. A coin's free holding worth at least
 /// `SELLABLE_HOLDING_MIN_USD` (and the minimum buy) funds selling that coin
 /// on its venue, so a fully invested venue keeps its sell candidates first.
 fn funded_venues(portfolio: &OctobotPortfolio, min_buy_usd: f64) -> FundedVenues {
@@ -2911,8 +2910,8 @@ mod tests {
         assert_eq!(bounded.len(), 2, "the candidate limit is unchanged");
     }
 
-    /// 2026-12: Binance held $2.70 of BNB and 0 USDT, Bitget $180 USDT. The
-    /// coin dust made Binance "funded" and 87 % of decisions targeted it.
+    /// Regression: coin dust made a venue without quote currency "funded", so
+    /// decisions targeted a venue that could not buy.
     #[test]
     fn coin_dust_never_funds_a_venue_and_free_quote_or_a_sellable_holding_does() {
         let portfolio = OctobotPortfolio {

@@ -3554,9 +3554,8 @@ fn historical_features_map(
 ///
 /// Markets Gail does not hold come first. A held balance below the executable
 /// buy floor (dust) stays eligible so Gail can top it up, but only for slots
-/// no unheld market fills. On 1 Dec 13 of the 20 "non-portfolio" scorecards
-/// were dust holdings: every holding is merged into the snapshot set and
-/// their stored history outranked newcomers that had no statistics.
+/// no unheld market fills. Every holding is merged into the snapshot set, and
+/// its stored history would outrank newcomers that have no statistics.
 fn select_non_portfolio_candidates_with_evidence(
     snapshots: &[MarketSnapshot],
     portfolio: &OctobotPortfolio,
@@ -7654,9 +7653,8 @@ fn is_discoverable_base_asset(
 /// liquid pairs Gail does not hold, with a fresh venue ticker, a stable quote
 /// and a discoverable base, one venue per base asset, most liquid first.
 ///
-/// Ranking by venue volume let Bitget's tokenized stocks take every top slot
-/// on 2 Dec 2026: they are listed like crypto and reported $5.7-21.8 billion
-/// of 24h volume against $0.26 billion for BTC/USDT. `rules` drops excluded
+/// Tokenized stocks are listed like crypto and can report enough volume to
+/// take every top slot. `rules` drops excluded
 /// assets and any pair whose quote volume exceeds the venue's plausibility
 /// cap. Returns `(exchange, symbol, quote_volume_24h)` and what was filtered
 /// out.

@@ -177,9 +177,8 @@ pub struct TradingConfig {
     /// name, for a minimum the venue enforces but does not publish. The
     /// effective minimum is the largest of this floor, the venue's published
     /// minimum cost and its minimum quantity at the order price. Bitget: 10
-    /// USDT. It publishes 1 USDT, but refused a 1.69 USDT ZEC/USDT order on
-    /// 29 Dec 2026 (code 45110), its smallest ZEC fills that week cost about
-    /// 17 and 24 USDT, and the account owner reports a 10 USDT minimum.
+    /// USDT, set by the operator, since Bitget can refuse orders above the
+    /// 1 USDT it publishes.
     /// Binance publishes what it enforces and has no floor. Non-positive
     /// values are dropped.
     pub venue_min_order_cost_usd: HashMap<String, f64>,

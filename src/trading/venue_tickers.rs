@@ -44,11 +44,8 @@ const VENUE_TICKER_RETRY_SECONDS: f64 = 60.0;
 
 /// Default largest plausible 24h quote volume of one pair, as a multiple of
 /// the same venue's BTC/USDT quote volume (`trading.venue_max_quote_volume_btc_multiple`).
-/// BTC/USDT is the most liquid crypto pair on every supported venue: on
-/// 2 Dec 2026 no other non-stablecoin pair on Binance or Bitget exceeded its
-/// quote volume (ETH/USDT came closest at 0.81x on Bitget; Binance's
-/// USDC/USDT stablecoin pair reached 1.28x). On Bitget, 250 of the 3,093
-/// tokenized-stock pairs reported more than 2x, up to 91x (RQQQ/USDT).
+/// BTC/USDT is normally the most liquid crypto pair on every supported venue,
+/// so a pair far above it is not a crypto market with real volume.
 pub const DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE: f64 = 2.0;
 
 fn now_ts() -> f64 {
@@ -687,8 +684,7 @@ mod tests {
         );
     }
 
-    /// Regression: on 2 Dec 2026 Bitget reported $21.8 billion of 24h volume
-    /// for its tokenized NVIDIA stock (rNVDA) against $0.26 billion for
+    /// Regression: a tokenized stock can report far more 24h volume than
     /// BTC/USDT. Such a figure must not reach a snapshot's liquidity inputs.
     #[test]
     fn enrichment_withholds_volume_above_the_btc_multiple_cap() {
