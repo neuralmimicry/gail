@@ -396,7 +396,7 @@ trading:
   fuzzy_confidence_threshold: ${GAIL_TRADING_CONFIDENCE_THRESHOLD}
   # Cost-aware execution and stale-signal protection. Values are basis points
   # (1bp = 0.01%) and model a complete enter/exit lifecycle.
-  market_snapshot_ttl_seconds: 1200
+  market_snapshot_ttl_seconds: 900 # the most the code allows
   advisory_ttl_seconds: 120
   max_reprice_drift_bps: 35
   # Spot fee per side, 0.2 %.

@@ -186,7 +186,8 @@ impl DecisionEngine {
         }
     }
 
-    /// Produce a final trade decision from fuzzy output, AI consensus, and current state.
+    /// The evaluation loop's decision: a pending operator override, or else
+    /// the market's. The loop attempts an override once and then clears it.
     pub fn decide(
         &self,
         fuzzy: &FuzzyDecision,
@@ -195,11 +196,23 @@ impl DecisionEngine {
         state: &TradingState,
         config: &TradingConfig,
     ) -> TradeDecision {
-        // Check for operator override first.
-        if let Some(ref ov) = state.pending_override {
-            return self.apply_override(ov, config);
+        match state.pending_override {
+            Some(ref ov) => self.apply_override(ov, config),
+            None => self.decide_market(fuzzy, consensus, best_market, state, config),
         }
+    }
 
+    /// The decision for a market, whatever an operator has queued. The reviews
+    /// use it: an override that arrives while one runs belongs to the loop, and
+    /// must not be taken for the review's own choice.
+    pub fn decide_market(
+        &self,
+        fuzzy: &FuzzyDecision,
+        consensus: &AiConsensus,
+        best_market: Option<&MarketSnapshot>,
+        state: &TradingState,
+        config: &TradingConfig,
+    ) -> TradeDecision {
         // Effective config (apply runtime overrides if present).
         let effective_config =
             EffectiveConfig::from(config, &state.config_overrides, self.fuzzy_weight);

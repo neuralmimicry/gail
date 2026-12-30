@@ -1873,7 +1873,10 @@ async fn trading_set_config(
                         }),
                     );
                 }
-                state.config_overrides = Some(overrides);
+                state.set_config_overrides(
+                    Some(overrides),
+                    crate::trading::setting_overrides::OverrideSource::Operator,
+                );
                 state.log_info("config", "Runtime config overrides updated via API");
             }
             if let Err(error) = bridge

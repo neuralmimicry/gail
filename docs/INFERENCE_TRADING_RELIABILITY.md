@@ -158,6 +158,9 @@ Below the target lock the cycle keeps its own best-ranked market. An order for
 that market goes on only when an advisor named its coin with the same direction;
 otherwise it becomes `hold`, and the activity log says which coins the advisors
 named. The coin is the base asset, so the same coin on another venue counts.
+Advice about other coins counts as a hold without confidence: it weakens the
+signal and adds nothing to the confidence, so support for one coin never helps
+another.
 
 This is why every evaluation cycle logs `Evaluated 1 markets`. The advisers see
 up to `trading.advisory_candidate_limit` ranked rows from the cycle's market

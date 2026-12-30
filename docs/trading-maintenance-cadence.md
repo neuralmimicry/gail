@@ -16,6 +16,18 @@ the next timer tick: the live advisory TTL of 120 seconds is shorter than its
 180-second evaluation interval. An in-progress primary evaluation still owns
 the executor; any plan that becomes stale meanwhile is rejected by the existing
 expiry checks.
+
+A review with many candidates takes longer than advice stays valid, so its
+choice is only a candidate. The execution loop looks at that one coin again:
+new holdings, price and history, every check of the review, a new advisory
+round and the advisor gates. The order follows at once, inside the advisory
+expiry, which counts from the end of that round. If the fresh look does not
+support the trade, it is dropped and the `maintenance` log gives the reason. The
+loop waits for this round, so a due evaluation can start one round later. No new
+review starts meanwhile. Trend overlay orders need no advice and go to execution
+as planned. An operator override that arrives during a review belongs to the
+evaluation loop; a review never takes it for its own choice.
+
 Pauses, pending overrides and changed model fingerprints discard completed
 plans; the existing freshness, repricing, economics, paper, profitability and
 durable execution-lease checks remain in force. Shutdown aborts the planner.

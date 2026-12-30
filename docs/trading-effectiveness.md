@@ -30,7 +30,7 @@ The objective is positive fee-adjusted ROI, not order count. A timeout, stale si
 | `advisor_timeout_seconds` | Per-provider request timeout | At least the round deadline |
 | `advisor_round_timeout_seconds` | Maximum total advisor round duration | Below the point where market input loses relevance |
 | `advisor_early_quorum` | Valid responses needed to return early | `1` for fastest-valid response; `2+` for stronger consensus |
-| `market_snapshot_ttl_seconds` | Maximum source observation age | Match strategy horizon, not HTTP timeout |
+| `market_snapshot_ttl_seconds` | Maximum source observation age, at most 900 | Match strategy horizon, not HTTP timeout. A higher value is cut to 900 with a warning at start-up |
 | `advisory_ttl_seconds` | Maximum post-computation decision age | Keep short; execution repricing is immediate |
 | `max_reprice_drift_bps` | Maximum adverse move before submit | Less than plausible expected net edge |
 | `estimated_fee_bps` | One-way taker fee allowance | Highest applicable venue tier |
@@ -80,10 +80,10 @@ Outcomes of the gate's own decisions are used once there are enough of them;
 until then every advised market counts. A later review that rejects a moved
 threshold returns it to the bootstrap. Every change is logged with its evidence.
 
-The gate judges only the evaluation cycle's own decision. Overlay orders,
-discovery and pruning reviews, operator overrides, the maker grid and the BGB
-float are outside it, as before. The checks of the round itself (quorum,
-coverage, agreement) are unchanged.
+The gate judges the evaluation cycle's own decision and the fresh round about a
+review's choice (see `docs/trading-maintenance-cadence.md`). Overlay orders,
+operator overrides, the maker grid and the BGB float are outside it. The checks
+of the round itself (quorum, coverage, agreement) are unchanged.
 
 **Gated shadows.** A decision the gate stops now runs every read-only execution
 check, and is recorded on paper with its reason and marked at its horizon. It
@@ -110,6 +110,17 @@ confidence bound above zero after correcting for all twelve.
 
 `/v1/trading/status` shows `risk_gate` (method, threshold, features,
 calibration, last review, changes) and `evidence` (regime, report).
+
+## Settings changed at runtime
+
+`POST /v1/trading/config`, the backtest auto-tuning and a venue's minimum order
+can change settings while Gail runs. Such a change applies at once and does not
+restart the paper qualification window. `/v1/trading/status` therefore shows,
+beside the qualification, `runtime_setting_changes`: the overrides in force with
+their time and source, those made since the window opened, and the settings
+auto-tuning can change (`fuzzy_confidence_threshold`, `fuzzy_weight`,
+`micro_trade_min_usd`, `micro_trade_max_usd` and the two ROI-feedback limits).
+An override made before this record existed has no time or source.
 
 ## Outcome interpretation
 
