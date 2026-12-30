@@ -363,6 +363,28 @@ trading:
   # used (on 2 Dec 2026 Bitget's top-ranked tokenized stocks reported 22-84x).
   # Clamped 1-1000; 0 disables.
   venue_max_quote_volume_btc_multiple: 2.0
+  # Before any order goes to OctoBot (signal orders, the regime overlay, the
+  # maker grid and the BGB float), Gail checks it against the venue's minimum
+  # order size and holds it when the venue would refuse it: OctoBot is not
+  # called, the intent lease is released, and the regime overlay waits until
+  # the order is at the minimum and 5 % larger than the held one. Rules come
+  # per pair from the venues' public APIs at venue_ticker_endpoints, cached
+  # for an hour: Bitget spot symbols (minTradeUSDT, minTradeAmount,
+  # quantityPrecision) and Binance exchangeInfo (NOTIONAL minNotional,
+  # LOT_SIZE minQty and stepSize). The quantity is rounded down to the venue's
+  # step, as OctoBot and the venue round it. When a venue cannot be read, the
+  # last rules read are kept; with none, only the floor below applies.
+  venue_order_rules_enabled: true
+  # Smallest order cost (USDT) a venue enforces but does not publish. The
+  # effective minimum is the largest of this floor, the venue's published
+  # minimum cost and its minimum quantity at the order price. Bitget publishes
+  # 1 USDT (minTradeUSDT), but on 29 Dec 2026 it refused a 1.69 USDT ZEC/USDT
+  # order (code 45110, "less than the minimum amount 1 USDT"), its smallest
+  # ZEC fills that week were 0.02 and 0.028 ZEC (about 17 and 24 USDT), and
+  # the account owner reports a 10 USDT minimum. Binance publishes the
+  # minimum it enforces (5 USDT for ZEC/USDT) and has no floor.
+  venue_min_order_cost_usd:
+    bitget: 10
   portfolio_pruning_enabled: true
   portfolio_pruning_interval_seconds: 1800
   portfolio_pruning_min_holding_usd: 0

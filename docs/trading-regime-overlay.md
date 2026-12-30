@@ -155,18 +155,29 @@ Buy-and-hold ended at **$223.48**. The rule made 18 switches in that period.
      live-mode order was held back as a paper intent because a global live
      gate was closed. A closed gate therefore costs one log line per coin
      every half hour, not one per tick.
-   - **Venue minimum.** Gail only knows `micro_trade_min_usd`; the venue's own
-     minimum (for example binance's 5 USDT minimum notional) is checked by
-     OctoBot (overlay patch 0050). OctoBot refuses an order below it with HTTP
-     422 and `reason: "below_exchange_minimum"`, before sending it or after
-     the venue refused it. Gail treats that as definite: nothing was created,
-     so it releases the intent lease and holds that coin's order of the same
-     kind back. The held order is planned again once it is at the venue
-     minimum (cost and quantity, when OctoBot reported them) and at least 5 %
-     larger than the refused one, or after the next regime switch. The exit
-     or re-entry record is not changed, so re-entry is still sized from the
-     pre-exit sleeve minus the current holding. Any other OctoBot failure
-     stays uncertain and keeps its lease.
+   - **Venue minimum.** Before OctoBot is called, Gail checks the order
+     against the venue's minimum order size
+     (`src/trading/venue_order_rules.rs`). It rounds the quantity down to the
+     venue's step at the order price and holds the order when that quantity
+     is zero, below the venue's minimum quantity, or costs less than the
+     largest of the venue's published minimum cost, its minimum quantity at
+     the price, and `trading.venue_min_order_cost_usd` (Bitget 10 USDT; on
+     29 Dec 2026 Bitget refused a $2.21 ZEC re-entry that OctoBot had rounded
+     to 0.002 ZEC, 1.69 USDT, although it publishes a 1 USDT minimum). The
+     held order never reaches OctoBot and is logged once, at info
+     (`checked_by: "gail"`). OctoBot checks the minimum too (overlay patch
+     0050) and refuses an order below it with HTTP 422 and
+     `reason: "below_exchange_minimum"`, before sending it or after the venue
+     refused it; the block then keeps the larger of OctoBot's minimum and
+     Gail's. Either way Gail treats the refusal as definite: nothing was
+     created, so it releases the intent lease and holds that coin's order of
+     the same kind back. The held order is planned again once it is at the
+     venue minimum (cost and quantity, when known) and at least 5 % larger
+     than the refused one, or after the next regime switch. A repeat refusal
+     never lowers the known minimum. The exit or re-entry record is not
+     changed, so re-entry is still sized from the pre-exit sleeve minus the
+     current holding. Any other OctoBot failure stays uncertain and keeps its
+     lease.
    - **Advisory round.** Signal pruning skips coins the overlay is exiting.
      It does not skip an excluded coin, which the overlay is not exiting
      (see [Leaving coins alone](#leaving-coins-alone)).
@@ -532,8 +543,9 @@ quantitative settings keep their defaults when they are omitted.
   - `REGIME_SWITCH <asset> on -> off` (or the reverse) for every switch;
   - `REGIME_OVERLAY_EXIT` and `REGIME_OVERLAY_REENTRY` for each booked
     order, live or paper;
-  - `REGIME_OVERLAY_BELOW_VENUE_MINIMUM` (warning) when the venue minimum
-    refuses an overlay order, with the minimum and what lifts the hold;
+  - `REGIME_OVERLAY_BELOW_VENUE_MINIMUM` when the venue minimum refuses an
+    overlay order, with the minimum and what lifts the hold: a warning when
+    OctoBot or the venue refused it, info when Gail held it before OctoBot;
   - `Regime overlay planned N staged order(s)`;
   - skipped trades, with the reason;
   - creation and retirement of exit records.

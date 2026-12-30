@@ -134,7 +134,7 @@ impl VenueTickerBook {
 
 /// `BTC/USDT` -> `BTCUSDT`. Binance and Bitget spot APIs both name pairs this
 /// way. Anything that is not a plain alphanumeric spot pair is rejected.
-fn venue_symbol_key(symbol: &str) -> Option<String> {
+pub(crate) fn venue_symbol_key(symbol: &str) -> Option<String> {
     let (base, quote) = symbol.trim().split_once('/')?;
     let plain = |part: &str| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_alphanumeric());
     (plain(base) && plain(quote)).then(|| format!("{base}{quote}").to_ascii_uppercase())

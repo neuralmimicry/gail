@@ -35,6 +35,7 @@ mod review_worker;
 pub mod state;
 pub mod venue_assets;
 pub mod venue_candles;
+pub mod venue_order_rules;
 pub mod venue_tickers;
 
 #[cfg(test)]
@@ -352,7 +353,8 @@ async fn run_evaluation_loop(
         config.octobot_password.as_deref(),
         config.octobot_timeout_seconds,
         restored_api_schema,
-    );
+    )
+    .with_venue_order_rules(venue_order_rules::VenueOrderRules::from_config(&config));
     let restored_exchange_circuit = {
         let current = state.0.lock().await;
         current.exchange_circuit.clone()
@@ -4474,8 +4476,10 @@ pub(crate) enum ExecutionOutcome {
     /// The order failed or its acknowledgement was lost; the intent lease is
     /// retained until expiry.
     Uncertain,
-    /// OctoBot proved that the venue did not create the order because it is
-    /// below the venue's minimal order size; the intent lease was released.
+    /// The order is below the venue's minimal order size and was not
+    /// created: OctoBot refused it, or Gail's venue order rules held it
+    /// before OctoBot was called (`checked_by: "gail"`). The intent lease
+    /// was released.
     RejectedBelowVenueMinimum(VenueMinimumRejection),
 }
 
@@ -5348,6 +5352,55 @@ async fn execute_if_warranted(
         return ExecutionOutcome::NotExecuted;
     }
 
+    // The venue's minimum order size, before OctoBot is asked to activate the
+    // pair or place the order: an order the venue would refuse is not sent.
+    // It ends exactly like OctoBot's own below-minimum refusal (lease
+    // released, RejectedBelowVenueMinimum), and is logged once while it stays
+    // held (the regime overlay holds its own orders back until they grow).
+    if let Some(rules) = octobot.venue_order_rules() {
+        let check = rules
+            .check(
+                &execution_exchange,
+                &decision.symbol,
+                side,
+                venue_order_rules::OrderSize::Notional {
+                    amount_usd: execution_amount_usd,
+                    price: execution_reference_price,
+                },
+            )
+            .await;
+        if let Some(rejection) = check.rejection(&execution_exchange, &decision.symbol, side) {
+            release_and_persist_execution_intent(state, &intent_key, config).await;
+            if check.newly_held {
+                state
+                    .log(
+                        "info",
+                        "execute",
+                        format!(
+                            "{side} order held below the venue minimum order size: {}/{} ${:.2}; not sent to OctoBot, intent lease released",
+                            execution_exchange, decision.symbol, execution_amount_usd
+                        ),
+                        json!({
+                            "intent_key": intent_key,
+                            "min_cost": rejection.min_cost,
+                            "min_amount": rejection.min_amount,
+                            "order_cost": rejection.order_cost,
+                            "order_quantity": rejection.order_quantity,
+                            "published_min_cost": check.minimum.published_min_cost,
+                            "floor_min_cost": check.minimum.floor_min_cost,
+                            "quantity_step": check.minimum.quantity_step,
+                            "rules_known": check.minimum.rules_known,
+                            "checked_by": rejection.checked_by,
+                            "detail": rejection.message,
+                            "regime_overlay": overlay_intent,
+                        }),
+                    )
+                    .await;
+            }
+            return ExecutionOutcome::RejectedBelowVenueMinimum(rejection);
+        }
+    }
+
     let pair_activation = match octobot
         .ensure_trading_pair_active_for_order(&execution_exchange, &decision.symbol)
         .await
@@ -5396,11 +5449,12 @@ async fn execute_if_warranted(
     }
 
     let result = octobot
-        .place_order(
+        .place_order_at(
             &execution_exchange,
             &decision.symbol,
             side,
             execution_amount_usd,
+            execution_reference_price,
         )
         .await;
 

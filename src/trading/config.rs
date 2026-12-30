@@ -13,6 +13,7 @@ use super::quantitative::maker_grid::MakerGridConfig;
 use super::venue_assets::{
     MAX_EXCLUDED_BASE_ASSETS, default_venue_asset_endpoints, normalize_excluded_base_assets,
 };
+use super::venue_order_rules::{default_venue_min_order_cost_usd, normalize_venue_min_order_costs};
 use super::venue_tickers::{DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE, default_venue_ticker_endpoints};
 
 /// Configuration for the Gail crypto-trading bridge.
@@ -157,6 +158,24 @@ pub struct TradingConfig {
     /// once, nothing on that venue may be bought. Remove a venue, or set its
     /// URL to "", to trade it without metadata (denylist only).
     pub venue_asset_metadata_endpoints: HashMap<String, String>,
+
+    /// Before any order is sent to OctoBot, read the pair's order rules
+    /// (minimum cost, minimum quantity, quantity step) from the venue's
+    /// public API at `venue_ticker_endpoints`, and hold an order the venue
+    /// would refuse as below its minimum. Rules are cached per pair for an
+    /// hour; when off or unreachable, `venue_min_order_cost_usd` still applies.
+    pub venue_order_rules_enabled: bool,
+
+    /// Smallest order cost in the quote currency (USDT), per OctoBot exchange
+    /// name, for a minimum the venue enforces but does not publish. The
+    /// effective minimum is the largest of this floor, the venue's published
+    /// minimum cost and its minimum quantity at the order price. Bitget: 10
+    /// USDT. It publishes 1 USDT, but refused a 1.69 USDT ZEC/USDT order on
+    /// 29 Dec 2026 (code 45110), its smallest ZEC fills that week cost about
+    /// 17 and 24 USDT, and the account owner reports a 10 USDT minimum.
+    /// Binance publishes what it enforces and has no floor. Non-positive
+    /// values are dropped.
+    pub venue_min_order_cost_usd: HashMap<String, f64>,
 
     /// Enable periodic pruning review of currently held non-stable assets.
     pub portfolio_pruning_enabled: bool,
@@ -530,6 +549,8 @@ impl Default for TradingConfig {
             venue_max_quote_volume_btc_multiple: DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE,
             excluded_base_assets: Vec::new(),
             venue_asset_metadata_endpoints: default_venue_asset_endpoints(),
+            venue_order_rules_enabled: true,
+            venue_min_order_cost_usd: default_venue_min_order_cost_usd(),
             portfolio_pruning_enabled: true,
             portfolio_pruning_interval_seconds: 1_800,
             portfolio_pruning_min_holding_usd: 0.0,
@@ -709,6 +730,8 @@ impl TradingConfig {
             );
         }
         self.excluded_base_assets = excluded_base_assets;
+        self.venue_min_order_cost_usd =
+            normalize_venue_min_order_costs(&self.venue_min_order_cost_usd);
         self.portfolio_pruning_interval_seconds = self.portfolio_pruning_interval_seconds.max(60);
         self.portfolio_pruning_min_holding_usd = self.portfolio_pruning_min_holding_usd.max(0.0);
         self.portfolio_pruning_candidate_pool_size =

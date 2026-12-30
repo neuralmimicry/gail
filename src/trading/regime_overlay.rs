@@ -1002,9 +1002,11 @@ pub(super) async fn execute(
 }
 
 /// Hold back an overlay order the venue refused as below its minimal order
-/// size: the same order is not planned again until it reaches the minimum or
-/// the regime switches. Its intent lease is already released and nothing was
-/// created, so the exit or re-entry record is unchanged.
+/// size, or that Gail's venue order rules held before OctoBot was called: the
+/// same order is not planned again until it reaches the minimum or the regime
+/// switches. Its intent lease is already released and nothing was created,
+/// so the exit or re-entry record is unchanged. Gail's own hold is expected
+/// and is logged at info; a refusal from OctoBot or the venue at warn.
 fn record_venue_minimum_rejection(
     current: &mut TradingState,
     decision: &TradeDecision,
@@ -1017,26 +1019,38 @@ fn record_venue_minimum_rejection(
         decision.amount_usd,
         rejection.min_cost,
         rejection.min_amount,
+        rejection.checked_by.as_deref(),
         now_ts(),
     );
+    // The block keeps the larger of this refusal's minimum and any earlier one.
+    let (min_cost, min_amount) = current
+        .regime_overlay
+        .assets
+        .get(&intent.asset.trim().to_ascii_uppercase())
+        .and_then(|entry| entry.venue_minimum.as_ref())
+        .map_or((rejection.min_cost, rejection.min_amount), |block| {
+            (block.min_cost_usd, block.min_amount)
+        });
     info!(
         asset = %intent.asset,
         exchange = %decision.exchange,
         kind = intent.kind.as_str(),
         amount_usd = decision.amount_usd,
-        min_cost = ?rejection.min_cost,
-        min_amount = ?rejection.min_amount,
+        min_cost = ?min_cost,
+        min_amount = ?min_amount,
+        checked_by = ?rejection.checked_by,
         stage = intent.stage,
         "trading: REGIME_OVERLAY_BELOW_VENUE_MINIMUM"
     );
-    let minimum = match (rejection.min_cost, rejection.min_amount) {
+    let minimum = match (min_cost, min_amount) {
         (Some(cost), Some(amount)) => format!("${cost:.2} or {amount} units"),
         (Some(cost), None) => format!("${cost:.2}"),
         (None, Some(amount)) => format!("{amount} units"),
         (None, None) => "unknown".to_string(),
     };
+    let held_by_gail = rejection.checked_by.as_deref() == Some("gail");
     current.log(
-        "warn",
+        if held_by_gail { "info" } else { "warn" },
         "regime_overlay",
         format!(
             "REGIME_OVERLAY_BELOW_VENUE_MINIMUM {} {} {} ${:.2} (stage {}): below the venue minimum ({minimum}); held back until it reaches the minimum or the regime switches",
@@ -1049,8 +1063,8 @@ fn record_venue_minimum_rejection(
         json!({
             "intent": intent,
             "amount_usd": decision.amount_usd,
-            "min_cost": rejection.min_cost,
-            "min_amount": rejection.min_amount,
+            "min_cost": min_cost,
+            "min_amount": min_amount,
             "order_cost": rejection.order_cost,
             "order_quantity": rejection.order_quantity,
             "checked_by": rejection.checked_by,
@@ -2246,6 +2260,346 @@ mod tests {
         assert!((actions[0].amount_usd - 6.0).abs() < 1e-9);
         drop(current);
         assert_eq!(order_posts(&server).await, 1);
+        server.verify().await;
+    }
+
+    /// ZEC/USDT on 29 Dec 2026, about $845.
+    const ZEC_PRICE: f64 = 845.0;
+
+    /// OctoBot on bitget holding 1000 USDT, ZEC priced at 845 with an
+    /// activated ZEC/USDT market, and Bitget's public ZEC/USDT symbol rules
+    /// (29 Dec 2026) served by the same loopback mock. Its order endpoint
+    /// answers `order_reply` and must be called `expected_orders` times.
+    async fn mount_bitget_zec(
+        server: &MockServer,
+        expected_orders: u64,
+        order_reply: ResponseTemplate,
+    ) {
+        Mock::given(method("POST"))
+            .and(path("/api/refresh_portfolio"))
+            .respond_with(ResponseTemplate::new(200).set_body_json("Portfolio(s) refreshed"))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/portfolio"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "USDT": {"free":1000,"total":1000,"value_usd":1000,
+                    "exchanges":{"bitget":{"free":1000,"total":1000,"value_usd":1000}}},
+                "total_value_usd": 1000.0,
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/first_exchange_details"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"exchange_name":"bitget","exchange_id":"bitget-id"})),
+            )
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/exchanges"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"name":"bitget","exchange_id":"bitget-id","enabled":true,"symbols":["ZEC/USDT"]}
+            ])))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/market/ticker"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"last":ZEC_PRICE,"timestamp":now_ts()})),
+            )
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/trading"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<a href="/symbol_market_status?exchange_id=bitget-id&amp;symbol=ZEC%2FUSDT">Bitget</a>"#,
+            ))
+            .mount(server)
+            .await;
+        for route in ["/api/orders", "/api/trades"] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+                .mount(server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/api/orders"))
+            .and(query_param("action", "create_order"))
+            .respond_with(order_reply)
+            .expect(expected_orders)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/spot/public/symbols"))
+            .and(query_param("symbol", "ZECUSDT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                crate::trading::venue_order_rules::fixtures::bitget_zec_symbols_payload(),
+            ))
+            .mount(server)
+            .await;
+    }
+
+    /// The bridge's OctoBot client with venue order rules read from the mock
+    /// and the shipped floors (bitget 10 USDT).
+    fn ruled_client(server: &MockServer) -> OctobotClient {
+        use crate::trading::venue_order_rules::{
+            VenueOrderRules, default_venue_min_order_cost_usd,
+        };
+        OctobotClient::new(&server.uri(), None, 10.0).with_venue_order_rules(VenueOrderRules::new(
+            true,
+            &HashMap::from([("bitget".to_string(), server.uri())]),
+            &default_venue_min_order_cost_usd(),
+            5.0,
+        ))
+    }
+
+    /// A live overlay re-entry of `amount_usd` of ZEC/USDT on bitget, priced
+    /// at 845 from a fresh snapshot.
+    fn zec_reentry(amount_usd: f64) -> TradeDecision {
+        let snapshot = MarketSnapshot {
+            exchange: "bitget".into(),
+            symbol: "ZEC/USDT".into(),
+            price: ZEC_PRICE,
+            fetched_at: now_ts(),
+            ..MarketSnapshot::default()
+        };
+        let action = OverlayAction {
+            asset: "ZEC".into(),
+            exchange: "bitget".into(),
+            symbol: "ZEC/USDT".into(),
+            kind: OverlayActionKind::Reentry,
+            amount_usd,
+            price: ZEC_PRICE,
+            remaining_usd: amount_usd,
+            stage: 1,
+            reason: "fixture".into(),
+        };
+        let intent = RegimeOverlayIntent {
+            kind: OverlayActionKind::Reentry,
+            mode: RegimeOverlayMode::Live.as_str().to_string(),
+            rule: "close_above_sma(50, daily)".into(),
+            asset: "ZEC".into(),
+            stage: 1,
+            remaining_usd: amount_usd,
+            signal_as_of: None,
+            close: None,
+            sma: None,
+            trailing_return: None,
+        };
+        overlay_decision(&action, &snapshot, intent)
+    }
+
+    /// A paper-qualified state with a viable backtest and ZEC `on`, so only
+    /// the venue minimum decides a live re-entry.
+    async fn zec_reentry_state(config: &TradingConfig) -> SharedTradingState {
+        let state = SharedTradingState::new(100, 100);
+        qualify_paper(&state, config).await;
+        state.0.lock().await.last_backtest = Some(BacktestSummary {
+            assessment: ApproachAssessment::Viable,
+            profitability_pct: Some(config.backtest_profitability_threshold + 1.0),
+            total_trades: 20,
+            ..BacktestSummary::incomplete("isolated fixture, never production evidence")
+        });
+        set_signal(&state, "ZEC", RegimeSignal::On).await;
+        state
+    }
+
+    /// POSTs other than the portfolio refresh every execution starts with.
+    async fn mutating_requests(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| {
+                request.method.as_str() != "GET" && request.url.path() != "/api/refresh_portfolio"
+            })
+            .map(|request| format!("{} {}", request.method, request.url))
+            .collect()
+    }
+
+    async fn requests_to(server: &MockServer, route: &str) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.url.path() == route)
+            .count()
+    }
+
+    /// Regression, 29 Dec 2026: the overlay re-bought $2.21 of ZEC/USDT on
+    /// bitget. OctoBot rounded it to 0.002 ZEC (1.69 USDT), Bitget refused it
+    /// (45110), and OctoBot reported a 1 USDT minimum, so larger re-entries
+    /// kept being sent. Gail now holds it before calling OctoBot.
+    #[tokio::test]
+    async fn a_bitget_reentry_below_the_venue_minimum_is_held_without_calling_octobot() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = overlay_config(&server, &storage, RegimeOverlayMode::Live);
+        mount_bitget_zec(&server, 0, ResponseTemplate::new(500)).await;
+        let client = ruled_client(&server);
+        let state = zec_reentry_state(&config).await;
+
+        let reentry = zec_reentry(2.21);
+        let outcome = execute(&client, &reentry, &state, &config, None).await;
+        let ExecutionOutcome::RejectedBelowVenueMinimum(rejection) = &outcome else {
+            panic!("expected a venue-minimum hold, got {outcome:?}");
+        };
+        assert_eq!(rejection.checked_by.as_deref(), Some("gail"));
+        assert_eq!(rejection.min_cost, Some(10.0));
+        assert_eq!(rejection.min_amount, None);
+        assert!((rejection.order_quantity.unwrap() - 0.002).abs() < 1e-12);
+        assert!((rejection.order_cost.unwrap() - 1.69).abs() < 1e-9);
+        // No order and no other mutating request reached OctoBot.
+        assert_eq!(order_posts(&server).await, 0);
+        assert_eq!(mutating_requests(&server).await, Vec::<String>::new());
+        {
+            let current = state.0.lock().await;
+            assert!(current.in_flight_order_intents.is_empty(), "lease released");
+            assert_eq!(current.trade_count, 0);
+            assert_eq!(current.regime_overlay.reentry_orders_total, 0);
+            assert_eq!(current.regime_overlay.venue_minimum_rejections_total, 1);
+            let entry = &current.regime_overlay.assets["ZEC"];
+            let block = entry.venue_minimum.as_ref().unwrap();
+            assert_eq!(block.kind, OverlayActionKind::Reentry);
+            assert_eq!(block.rejected_usd, 2.21);
+            assert_eq!(block.min_cost_usd, Some(10.0));
+            assert_eq!(block.checked_by.as_deref(), Some("gail"));
+            // Held until it is at 10 USDT and 5 % larger than $2.21.
+            assert!(entry.held_below_venue_minimum(OverlayActionKind::Reentry, 9.9, ZEC_PRICE));
+            assert!(!entry.held_below_venue_minimum(OverlayActionKind::Reentry, 10.2, ZEC_PRICE));
+            // Logged once, at info: an expected hold, not a warning.
+            assert!(current.activity_log.iter().any(|entry| {
+                entry.level == "info"
+                    && entry.message.starts_with(
+                        "REGIME_OVERLAY_BELOW_VENUE_MINIMUM bitget ZEC/USDT reentry $2.21",
+                    )
+            }));
+            assert!(
+                !current
+                    .activity_log
+                    .iter()
+                    .any(|entry| entry.level == "warn" && entry.message.contains("venue minimum")),
+                "no warning for Gail's own hold"
+            );
+        }
+
+        // Sent again (it is not, while the overlay holds it), the hold is
+        // not logged a second time.
+        let again = execute(&client, &reentry, &state, &config, None).await;
+        assert!(matches!(
+            again,
+            ExecutionOutcome::RejectedBelowVenueMinimum(_)
+        ));
+        let held_logs = state
+            .0
+            .lock()
+            .await
+            .activity_log
+            .iter()
+            .filter(|entry| {
+                entry
+                    .message
+                    .contains("held below the venue minimum order size")
+            })
+            .count();
+        assert_eq!(held_logs, 1);
+        assert_eq!(order_posts(&server).await, 0);
+        assert_eq!(
+            requests_to(&server, "/api/v2/spot/public/symbols").await,
+            1,
+            "the rules are read once and cached"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_bitget_reentry_at_the_venue_minimum_is_sent() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = overlay_config(&server, &storage, RegimeOverlayMode::Live);
+        mount_bitget_zec(
+            &server,
+            1,
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id":"fixture-order","symbol":"ZEC/USDT","side":"buy","price":ZEC_PRICE,"status":"submitted"
+            })),
+        )
+        .await;
+        let client = ruled_client(&server);
+        let state = zec_reentry_state(&config).await;
+        // $12 at 845 is 0.014 ZEC after rounding, $11.83: at the minimum.
+        let outcome = execute(&client, &zec_reentry(12.0), &state, &config, None).await;
+        assert!(
+            matches!(outcome, ExecutionOutcome::Placed { .. }),
+            "{outcome:?}"
+        );
+        let current = state.0.lock().await;
+        assert_eq!(current.regime_overlay.reentry_orders_total, 1);
+        assert_eq!(current.regime_overlay.venue_minimum_rejections_total, 0);
+        drop(current);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn an_octobot_refusal_keeps_the_larger_of_its_minimum_and_the_venue_rules() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = overlay_config(&server, &storage, RegimeOverlayMode::Live);
+        // The order clears Gail's check but the venue refuses it anyway, and
+        // OctoBot reports Bitget's published 1 USDT minimum.
+        mount_bitget_zec(
+            &server,
+            1,
+            ResponseTemplate::new(422).set_body_json(json!({
+                "error": "bitget refused the order: less than the minimum amount 1 USDT",
+                "reason": "below_exchange_minimum",
+                "checked_by": "exchange",
+                "exchange": "bitget",
+                "symbol": "ZEC/USDT",
+                "side": "buy",
+                "order_quantity": 0.014,
+                "order_cost": 11.83,
+                "min_cost": 1.0,
+            })),
+        )
+        .await;
+        let client = ruled_client(&server);
+        let state = zec_reentry_state(&config).await;
+        let outcome = execute(&client, &zec_reentry(12.0), &state, &config, None).await;
+        let ExecutionOutcome::RejectedBelowVenueMinimum(rejection) = &outcome else {
+            panic!("expected a venue-minimum rejection, got {outcome:?}");
+        };
+        assert_eq!(rejection.checked_by.as_deref(), Some("exchange"));
+        assert_eq!(
+            rejection.min_cost,
+            Some(10.0),
+            "the floor, not OctoBot's 1 USDT"
+        );
+        let current = state.0.lock().await;
+        assert!(current.in_flight_order_intents.is_empty());
+        let block = current.regime_overlay.assets["ZEC"]
+            .venue_minimum
+            .clone()
+            .unwrap();
+        assert_eq!(block.min_cost_usd, Some(10.0));
+        assert_eq!(block.rejected_usd, 12.0);
+        assert_eq!(block.checked_by.as_deref(), Some("exchange"));
+        // The existing rule stays: 5 % larger than the refused order.
+        assert!(!block.allows(12.55, 12.55 / ZEC_PRICE));
+        assert!(block.allows(12.61, 12.61 / ZEC_PRICE));
+        assert!(current.activity_log.iter().any(|entry| {
+            entry.level == "warn"
+                && entry.message.starts_with(
+                    "REGIME_OVERLAY_BELOW_VENUE_MINIMUM bitget ZEC/USDT reentry $12.00",
+                )
+        }));
+        drop(current);
         server.verify().await;
     }
 

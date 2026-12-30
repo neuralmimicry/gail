@@ -52,6 +52,7 @@ use super::quantitative::maker_grid::{
 };
 use super::state::{ExecutedTrade, SharedTradingState, TradeAction, TradeRecordSource};
 use super::venue_candles::VenueCandleClient;
+use super::venue_order_rules::VenueOrderRules;
 
 /// `strategy` tag on live fills.
 pub const STRATEGY_TAG: &str = "maker_grid";
@@ -397,11 +398,14 @@ pub(crate) trait GridOrderPort {
     async fn order_status(&self, id: &str) -> Result<Option<OrderStatusReport>, String>;
     async fn cancel(&self, id: &str) -> Result<CancelOutcome, String>;
     async fn open_orders(&self) -> Result<Vec<OctobotOrder>, String>;
+    /// Sell `amount_usd` at market; `reference_price` lets the venue order
+    /// rules check the quantity it rounds down to.
     async fn market_sell(
         &self,
         exchange: &str,
         symbol: &str,
         amount_usd: f64,
+        reference_price: f64,
     ) -> Result<OctobotOrderResult, OrderPlacementError>;
 }
 
@@ -426,8 +430,10 @@ impl GridOrderPort for OctobotClient {
         exchange: &str,
         symbol: &str,
         amount_usd: f64,
+        reference_price: f64,
     ) -> Result<OctobotOrderResult, OrderPlacementError> {
-        self.place_order(exchange, symbol, "sell", amount_usd).await
+        self.place_order_at(exchange, symbol, "sell", amount_usd, Some(reference_price))
+            .await
     }
 }
 
@@ -924,7 +930,7 @@ async fn liquidate_lots<P: GridOrderPort>(
         }
         let amount_usd = ((lot.qty * bar.close) * 100.0).floor() / 100.0;
         match port
-            .market_sell(&config.exchange, &pair(asset), amount_usd)
+            .market_sell(&config.exchange, &pair(asset), amount_usd, bar.close)
             .await
         {
             Ok(result) => {
@@ -1020,11 +1026,14 @@ pub(super) fn spawn_loop(
         &config.venue_ticker_endpoints,
         config.venue_ticker_timeout_seconds,
     );
+    // Every live order is checked against the venue's minimum order size
+    // first; one below it is not sent (a lot then stays as dust).
     let octobot = OctobotClient::new(
         &config.octobot_base_url,
         config.octobot_password.as_deref(),
         config.octobot_timeout_seconds,
-    );
+    )
+    .with_venue_order_rules(VenueOrderRules::from_config(&config));
     let path = state_path(&config);
     Some(tokio::spawn(async move {
         {
@@ -1521,6 +1530,7 @@ mod tests {
             _exchange: &str,
             _symbol: &str,
             amount_usd: f64,
+            _reference_price: f64,
         ) -> Result<OctobotOrderResult, OrderPlacementError> {
             self.market_sells.lock().unwrap().push(amount_usd);
             Ok(OctobotOrderResult {
