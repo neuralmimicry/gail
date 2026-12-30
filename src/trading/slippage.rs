@@ -239,10 +239,15 @@ impl SlippageModel {
             return self.bootstrap();
         };
         let venue_variance = fit.within_variance.unwrap_or(0.0);
-        let venue_se = (venue_variance / fit.all.n as f64).sqrt();
+        let between = fit.between_variance.max(0.0);
+        // Fills vary within pairs and between them.
+        let venue_se = ((venue_variance + between) / fit.all.n as f64).sqrt();
         let venue_estimate = |n: usize| interval(fit.all.mean, venue_se, n, SlippageLevel::Venue);
         let Some(pair_fit) = fit.pairs.get(&pair_key(pair)) else {
-            return venue_estimate(fit.all.n);
+            // A pair without fills: its own mean lies anywhere the venue's
+            // pairs spread, around the venue mean.
+            let se = (venue_se * venue_se + between).sqrt();
+            return interval(fit.all.mean, se, fit.all.n, SlippageLevel::Venue);
         };
         if fit.between_variance <= 0.0 || fit.within_variance.is_none() {
             // Pairs on this venue do not differ measurably: the venue mean is
@@ -294,6 +299,7 @@ impl SlippageModel {
 pub struct VenueSlippageSummary {
     pub fills: usize,
     pub pairs: usize,
+    /// The estimate for a pair of this venue without fills of its own.
     pub venue_estimate: SlippageEstimate,
     pub within_pair_sd_bps: Option<f64>,
     pub between_pair_sd_bps: f64,
@@ -470,6 +476,10 @@ mod tests {
         assert!(thin.bps_per_side > 30.0 && thin.bps_per_side <= 40.0 + 1e-9);
         let deep = model.estimate("binance", "deep-usdt");
         assert!(deep.bps_per_side < 5.0);
+        // A pair without fills carries the spread between pairs.
+        let unseen = model.estimate("binance", "NEW/USDT");
+        assert_eq!(unseen.level, SlippageLevel::Venue);
+        assert!(unseen.ci_high - unseen.ci_low > 2.0 * 1.959_963_984_540_054 * 10.0);
         assert_eq!(model.observations(), 90);
     }
 
