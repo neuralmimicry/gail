@@ -1647,6 +1647,39 @@ mod tests {
         )])
     }
 
+    /// Every restart normalises the saved weights again. That may move the
+    /// last bit, but it must never add up.
+    #[test]
+    fn normalising_the_weights_again_and_again_does_not_move_them() {
+        let mut state = QuantMigrationState::default();
+        let odd = QuantParameters {
+            id: "odd".to_string(),
+            short_momentum_weight: 0.37,
+            mid_momentum_weight: 0.29,
+            long_momentum_weight: 0.17,
+            live_momentum_weight: 0.11,
+            ..QuantParameters::default()
+        };
+        state.parameter_sets.push(odd);
+        state.normalize();
+        let first = state.parameter_sets.clone();
+        for _ in 0..1_000 {
+            state.normalize();
+        }
+        assert_eq!(state.parameter_sets.len(), first.len());
+        for (now, then) in state.parameter_sets.iter().zip(&first) {
+            assert_eq!(now.id, then.id);
+            for (now, then) in [
+                (now.short_momentum_weight, then.short_momentum_weight),
+                (now.mid_momentum_weight, then.mid_momentum_weight),
+                (now.long_momentum_weight, then.long_momentum_weight),
+                (now.live_momentum_weight, then.live_momentum_weight),
+            ] {
+                assert!((now - then).abs() <= 1e-12, "{now} {then}");
+            }
+        }
+    }
+
     #[test]
     fn quant_signal_is_deterministic_and_cost_independent() {
         let parameters = QuantParameters::default();

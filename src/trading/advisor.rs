@@ -2297,7 +2297,7 @@ where
     (neutralised, rejected)
 }
 
-fn aggregate_consensus(advices: Vec<AiAdvice>, failures: usize) -> AiConsensus {
+pub(super) fn aggregate_consensus(advices: Vec<AiAdvice>, failures: usize) -> AiConsensus {
     let responders = advices.iter().filter(|a| a.parsed_ok).count();
     if responders == 0 {
         return AiConsensus {
