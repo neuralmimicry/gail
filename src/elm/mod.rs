@@ -4,6 +4,7 @@
 //! training admission, mirror delivery, or trading execution authority.
 
 pub mod data;
+pub mod dataset;
 pub mod executor;
 pub mod gates;
 pub mod integrations;

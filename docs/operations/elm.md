@@ -251,6 +251,62 @@ Gail or PostgreSQL claims as part of an application rollback. Never reuse a
 qualification across an artefact, data-schema, policy or trading-decision
 fingerprint change.
 
+## Building a training dataset
+
+`--role elm-dataset-build` writes one immutable, point-in-time dataset version
+of Gail's trading advisories and exits. Run it as a Kubernetes Job with the
+Gail image built with `--features elm`:
+
+    gail --config gail.yaml --role elm-dataset-build --as-of 2026-12-30T12:00:00Z
+
+It writes only under `elm.dataset_root` (unset: the role refuses to run) and
+reads Gail's ledger and market lake inside one PostgreSQL `READ ONLY`
+transaction, plus the realised fills in `trading.data_path`. For a
+reproducible rebuild from exports, pass `--dataset-ledger-jsonl`,
+`--dataset-lake-jsonl` and `--dataset-fills-json`. `--dataset-since` limits
+the advisories, `--dataset-horizon-seconds` overrides the label horizon
+(default `trading.markout_horizon_seconds`), and each
+`--dataset-include-datasheet` copies a datasheet into the version with its
+sha256. The validation and held-out splits are sized to detect the served
+model's realised gap to always-hold; `--dataset-min-effect-bps` sets that
+minimum effect instead (recorded in the manifest), and with neither the
+splits fall back to equal thirds, flagged as not power-sized. The version id carries the horizon, the as-of time and a hash of the
+inputs, settings and code commit; equal inputs give the same version, and an
+existing version is never overwritten.
+
+Each version holds `train.jsonl`, `validation.jsonl`, `heldout.jsonl`,
+`challenge.jsonl` (E2 cases and matched controls), `elm_quant_net_edge.json`
+(an ELM `DatasetManifest` of the train and validation rows), `datasheet.md`,
+`manifest.json` and `SHA256SUMS`. A row carries the recorded system and user
+prompt verbatim (`messages`), the target answer in the live advisor schema,
+the realised label with its cost, every action's realised outcome, the served
+model's recorded call, the point-in-time `gail-quant-net-edge:v2` features,
+regime, data-quality and licence fields.
+
+Labels use the observed price series: whole-payload ticker repeats are not
+observations, a stale entry drops the row, a stale exit moves to the next real
+observation, and zero returns are kept. Entry and exit tolerances are
+`trading.market_snapshot_ttl_seconds` and
+`trading.quant_shadow_expiry_seconds`. The round-trip cost is twice the fee
+(`trading.estimated_fee_bps`) plus slippage fitted per venue and pair from
+realised fills (`src/trading/slippage.rs`); a venue without fills uses
+`trading.estimated_slippage_bps`, labelled as a bootstrap, and the manifest
+records which estimate each pair used. Splits are by time with a purge gap of
+horizon plus exit tolerance, and the validation and held-out splits are sized
+for power.
+
+Every version is written with `permitted: false` and `approval.state:
+pending`. The builder never writes the approved manifest the ELM worker reads;
+approving a version is an owner step. Before approving, check the datasheet's
+approval checklist: the point-in-time check, E1 (leakage probe, purge
+sensitivity, split and live drift against permutation nulls), power-sized
+splits, the predictability result and the licence restrictions. Rows from
+Binance carry `licence_binance_pending` with the restriction
+`personal_trading_only` until the owner rules on the Binance terms; a version
+containing them cannot be approved for any other use. Record approval in the
+manifest with the approver, the time and the `manifest.json` sha256 from
+`SHA256SUMS`.
+
 ## Current evidence boundary
 
 No approved manifest, permitted point-in-time routing labels, market evaluation
