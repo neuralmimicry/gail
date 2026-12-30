@@ -16,8 +16,8 @@
 //!   set beyond the permutation null (fallback until a regime model exists).
 //! - `high_vol`: the row looks like the train set's high-volatility half
 //!   beyond the permutation null (same fallback).
-//! - `licence_binance_pending`: Binance-derived row (licence ruling pending);
-//!   not an outcome tag, so it does not need a control.
+//! - `personal_trading_only`: the row is under the policy on venue data
+//!   (every row is); not an outcome tag, so it does not need a control.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,7 +34,7 @@ pub const OUTCOME_TAGS: [&str; 7] = [
     "regime_shifted",
     "high_vol",
 ];
-pub const LICENCE_TAG: &str = "licence_binance_pending";
+pub const LICENCE_TAG: &str = crate::personal_data::PERSONAL_TRADING_ONLY;
 
 /// What the tagger needs to know about one held-out row.
 #[derive(Clone, Debug)]
@@ -53,7 +53,6 @@ pub struct ChallengeInput {
     pub rule_direction: i8,
     pub regime_shifted: bool,
     pub high_vol: bool,
-    pub binance: bool,
 }
 
 pub fn tags(row: &ChallengeInput) -> Vec<&'static str> {
@@ -79,9 +78,7 @@ pub fn tags(row: &ChallengeInput) -> Vec<&'static str> {
     if row.high_vol {
         tags.push("high_vol");
     }
-    if row.binance {
-        tags.push(LICENCE_TAG);
-    }
+    tags.push(LICENCE_TAG);
     tags
 }
 
@@ -243,7 +240,6 @@ mod tests {
             rule_direction: rule,
             regime_shifted: false,
             high_vol: false,
-            binance: false,
         }
     }
 
@@ -258,6 +254,14 @@ mod tests {
         let case = report.entries.iter().find(|entry| entry.id == "a").unwrap();
         assert!(case.tags.contains(&"nonhold_clears_cost"));
         assert!(case.tags.contains(&"incumbent_wrong"));
+        // Controls carry the use restriction too, and it makes no row a case.
+        assert!(
+            report
+                .entries
+                .iter()
+                .all(|entry| entry.tags.contains(&LICENCE_TAG))
+        );
+        assert_eq!(report.tags[LICENCE_TAG].sufficient, None);
         let control = report
             .entries
             .iter()

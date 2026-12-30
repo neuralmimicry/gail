@@ -147,6 +147,8 @@ impl MirrorPriorityAdvisor {
         let context = DecisionContext {
             decision_id: &entry.request_id,
             task_id: MIRROR_TASK,
+            // Mirroring orders everybody's exchanges.
+            principal: crate::personal_data::Principal::Other,
             tenant_scope: self
                 .config
                 .tasks

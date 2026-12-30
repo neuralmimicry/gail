@@ -87,6 +87,7 @@ async fn main() -> anyhow::Result<()> {
                     domain_scope: "benchmark-fixture".into(),
                     horizon_seconds: None,
                     fixture_only: true,
+                    restriction: None,
                 };
                 let started = Instant::now();
                 let model = ElmArtifact::fit_regression(

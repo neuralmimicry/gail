@@ -348,10 +348,6 @@ impl BuiltRow {
         market_feature_key(&self.decision.exchange, &self.decision.symbol)
     }
 
-    pub fn is_binance(&self) -> bool {
-        self.decision.exchange.eq_ignore_ascii_case("binance")
-    }
-
     /// Net bps of each action after the round-trip cost; `None` for a sell
     /// that could not execute on the spot book.
     pub fn outcome_by_action(&self) -> Option<BTreeMap<Action, Option<f64>>> {

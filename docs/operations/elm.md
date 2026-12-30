@@ -297,15 +297,37 @@ for power.
 
 Every version is written with `permitted: false` and `approval.state:
 pending`. The builder never writes the approved manifest the ELM worker reads;
-approving a version is an owner step. Before approving, check the datasheet's
+approving a version is an operator step. Before approving, check the datasheet's
 approval checklist: the point-in-time check, E1 (leakage probe, purge
 sensitivity, split and live drift against permutation nulls), power-sized
-splits, the predictability result and the licence restrictions. Rows from
-Binance carry `licence_binance_pending` with the restriction
-`personal_trading_only` until the owner rules on the Binance terms; a version
-containing them cannot be approved for any other use. Record approval in the
-manifest with the approver, the time and the `manifest.json` sha256 from
-`SHA256SUMS`.
+splits and the predictability result. Record approval in the manifest with the
+approver, the time and the `manifest.json` sha256 from `SHA256SUMS`. Approval
+covers the operator's own trading only; it never lifts the restriction below.
+
+## Personal trading data
+
+Data from Binance and Bitget is licensed for the operator's own trading only
+(policy of 2026-12-30). Venue market data, the operator's account state and
+everything derived from either carries `personal_trading_only`: it is never
+published, shared, exported or used to answer anybody else. The policy is one module,
+`src/personal_data.rs`, and it fails closed: a venue without a policy is held to
+the same restriction, and an untagged dataset or model in a trading task or
+domain counts as restricted.
+
+| Where | What the code does |
+|---|---|
+| Dataset version | Every row, feature source, challenge entry and manifest is tagged, with the policy and its date as the licence status. Files are mode 0600 in 0700 directories under `elm.dataset_root`. |
+| `DatasetManifest` | `restriction` is part of the digest. A manifest holding venue rows, or for a trading task, that lacks the tag is refused for training. |
+| Model artefact | Inherits the restriction, inside the artefact content digest. |
+| ELM decisions | A restricted model is admitted only for the operator's trading bridge. Routing, mirroring and `/v1/numerical/predict` decide for everybody and get `personal_trading_only` as the refusal reason. |
+| `/v1/elm/status`, `/v1/elm/models` | Restricted models are counted (`withheld_personal_trading_only`), not described, unless the client is in `trading.admin_client_ids`. |
+| `/v1/elm/models/{id}/evaluations` | Not found for anybody else. |
+| `gail-elm-evaluate` | Refuses to write a restricted candidate outside `elm.registry_path`. |
+| LLM trainer | The trained adapter answers every client, so ledger rows holding trading data are never selected. Rows whose `workflow` or `request_category` starts with `trading` are skipped by name. The text of every other row is screened for the venues, the trading bot, `/USDT` pairs and the advisory prompt's holdings and market blocks, because planners, approvals and direct calls quote them too; a hit gets `train_status = 'restricted'` and is not selected again. A dataset containing either is refused. |
+| Trained adapters | Resuming from, registering, publishing, rolling back to or assigning a serving target to a snapshot is refused unless its lineage records the screen. Adapters trained before this change have no such record, so the next snapshot starts from the base model. |
+
+The mirror to the shared network is a deliberate exception: it replays every
+exchange, trading included, as stimulus. Do not add the screen to it.
 
 ## Current evidence boundary
 

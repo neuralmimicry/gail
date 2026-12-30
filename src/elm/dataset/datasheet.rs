@@ -82,6 +82,11 @@ pub fn render(manifest: &Manifest) -> String {
     );
 
     let _ = writeln!(out, "## Licences\n");
+    let _ = writeln!(
+        out,
+        "**{}** (policy of {}).\n",
+        manifest.licence.restriction, manifest.licence.policy
+    );
     let _ = writeln!(out, "| Source | Status | Restriction | Rows |");
     let _ = writeln!(out, "|---|---|---|---:|");
     for source in &manifest.licence.sources {
@@ -153,7 +158,7 @@ pub fn render(manifest: &Manifest) -> String {
     );
     let _ = writeln!(
         out,
-        "| Split | Rows | Independent | Observations | Symbols | From | To | Labels | Served model | Zero returns | Repeat-touched | Binance |"
+        "| Split | Rows | Independent | Observations | Symbols | From | To | Labels | Served model | Zero returns | Repeat-touched | Personal trading only |"
     );
     let _ = writeln!(
         out,
@@ -173,7 +178,7 @@ pub fn render(manifest: &Manifest) -> String {
             counts.incumbent,
             counts.exact_zero_returns,
             counts.repeat_touched,
-            counts.binance_rows
+            counts.personal_trading_only_rows
         );
     }
     let _ = writeln!(out, "\nExcluded: {:?}.\n", manifest.exclusions);
@@ -451,12 +456,12 @@ pub fn render(manifest: &Manifest) -> String {
     );
     let _ = writeln!(
         out,
-        "- {} Licence restrictions resolved",
-        check(manifest.licence.restrictions.is_empty())
+        "- [ ] Approval is for the operator's own trading only: this version is `{}` and no approval lifts that",
+        manifest.restriction
     );
     let _ = writeln!(
         out,
-        "- [ ] Owner approval recorded (`approval.approved_by`, `approved_ts`, `manifest_sha256` = the \
+        "- [ ] Operator approval recorded (`approval.approved_by`, `approved_ts`, `manifest_sha256` = the \
          `manifest.json` line of `SHA256SUMS`)"
     );
     out

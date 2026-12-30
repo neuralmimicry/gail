@@ -367,17 +367,19 @@ pub(crate) fn alexa_asker(service: GailService) -> crate::alexa::Asker {
 }
 
 async fn elm_status(State(service): State<GailService>, headers: HeaderMap) -> Response {
-    if let Err(error) = service.authorize(&headers, "status") {
-        return openai_error_response(error);
-    }
-    Json(service.elm_status_value()).into_response()
+    let auth = match service.authorize(&headers, "status") {
+        Ok(auth) => auth,
+        Err(error) => return openai_error_response(error),
+    };
+    Json(service.elm_status_value(service.personal_data_principal(&auth))).into_response()
 }
 
 async fn elm_models(State(service): State<GailService>, headers: HeaderMap) -> Response {
-    if let Err(error) = service.authorize(&headers, "status") {
-        return openai_error_response(error);
-    }
-    Json(service.elm_models_value()).into_response()
+    let auth = match service.authorize(&headers, "status") {
+        Ok(auth) => auth,
+        Err(error) => return openai_error_response(error),
+    };
+    Json(service.elm_models_value(service.personal_data_principal(&auth))).into_response()
 }
 
 async fn elm_evaluation(
@@ -385,10 +387,11 @@ async fn elm_evaluation(
     headers: HeaderMap,
     Path(model_id): Path<String>,
 ) -> Response {
-    if let Err(error) = service.authorize(&headers, "status") {
-        return openai_error_response(error);
-    }
-    match service.elm_evaluation_value(model_id.as_str()) {
+    let auth = match service.authorize(&headers, "status") {
+        Ok(auth) => auth,
+        Err(error) => return openai_error_response(error),
+    };
+    match service.elm_evaluation_value(model_id.as_str(), service.personal_data_principal(&auth)) {
         Some(value) => Json(value).into_response(),
         None => (
             StatusCode::NOT_FOUND,

@@ -10,6 +10,10 @@
 //! `permitted: false` and `approval.state: pending`; nothing here changes
 //! what the live ELM gate reads.
 //!
+//! Every row, feature, file and manifest is `personal_trading_only`
+//! (`crate::personal_data`): the version is written for the operator's account
+//! only, readable by nobody else on the host.
+//!
 //! Statistical conventions, stated where used: one-sided α 0.05 and power 0.8
 //! for sizes, 95 % intervals and null quantiles, 99 permutations, 10 000
 //! bootstrap resamples (the trainer's method).
@@ -48,6 +52,7 @@ use crate::{
         data::{DatasetManifest, DatasetRecord},
         model::TaskKind,
     },
+    personal_data::{PERSONAL_TRADING_ONLY, POLICY, POLICY_DATE, venue_status},
     trading::{
         datalake::HistoryReplay,
         slippage::{SlippageModel, SlippageSource, VenueSlippageSummary, fill_observations},
@@ -201,7 +206,8 @@ pub struct SplitCounts {
     pub incumbent: BTreeMap<String, usize>,
     pub exact_zero_returns: usize,
     pub repeat_touched: usize,
-    pub binance_rows: usize,
+    /// Rows under the operator's venue-data policy (all of them).
+    pub personal_trading_only_rows: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -306,6 +312,9 @@ pub struct LicenceSource {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Licence {
+    /// The operator's policy the restriction comes from.
+    pub policy: String,
+    pub restriction: &'static str,
     pub sources: Vec<LicenceSource>,
     pub feature_sources: BTreeMap<String, String>,
     pub restrictions: Vec<String>,
@@ -323,6 +332,8 @@ pub struct Manifest {
     pub format: &'static str,
     pub dataset_id: String,
     pub permitted: bool,
+    /// Use restriction on the version and everything made from it.
+    pub restriction: &'static str,
     pub approval: Approval,
     pub build: Build,
     pub settings: Settings,
@@ -917,7 +928,6 @@ pub fn build(
                 high_vol: high_vol
                     .as_ref()
                     .is_some_and(|(scores, q95)| scores[index] > *q95),
-                binance: row.is_binance(),
             }
         })
         .collect::<Vec<_>>();
@@ -1019,7 +1029,7 @@ pub fn build(
                 "sell_executable": row.sell_executable,
                 "holding_usd": row.decision.holding_usd,
             },
-            "licence": row_licence(row),
+            "licence": row_licence(&row.decision.exchange, row.decision.fng.is_some()),
         })
     };
     let mut split_rows: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -1170,7 +1180,17 @@ pub fn build(
         ],
     };
 
-    let licence = licence_report(&all_split, &schema.names);
+    let mut venues: BTreeMap<String, usize> = BTreeMap::new();
+    for row in &all_split {
+        *venues
+            .entry(row.decision.exchange.to_ascii_lowercase())
+            .or_default() += 1;
+    }
+    let fear_greed_rows = all_split
+        .iter()
+        .filter(|row| row.decision.fng.is_some())
+        .count();
+    let licence = licence_report(&venues, fear_greed_rows, &schema.names);
     let feature_schema = schema.clone();
 
     // Identity: inputs, settings and code.
@@ -1216,6 +1236,7 @@ pub fn build(
             "gail elm-dataset-build {dataset_id}: train and validation rows; target = realised long (buy) return \
              minus the round-trip cost"
         ),
+        restriction: Some(PERSONAL_TRADING_ONLY.into()),
         records: train
             .iter()
             .chain(&validation)
@@ -1245,6 +1266,7 @@ pub fn build(
         format: FORMAT,
         dataset_id,
         permitted: false,
+        restriction: PERSONAL_TRADING_ONLY,
         approval: Approval {
             state: "pending",
             approved_by: None,
@@ -1435,113 +1457,99 @@ fn split_counts(rows: &[&BuiltRow], horizon: f64) -> SplitCounts {
             counts.exact_zero_returns += 1;
         }
         counts.repeat_touched += usize::from(row.repeat_touched);
-        counts.binance_rows += usize::from(row.is_binance());
+        counts.personal_trading_only_rows += 1;
     }
     counts
 }
-
-const BINANCE_TAG: &str = "licence_binance_pending";
-const BINANCE_RESTRICTION: &str = "personal_trading_only";
 
 fn venue_source(exchange: &str) -> String {
     format!("{}_rest_market_data", exchange.to_ascii_lowercase())
 }
 
-fn row_licence(row: &BuiltRow) -> Value {
-    let mut sources = vec![
-        venue_source(&row.decision.exchange),
-        "gail_portfolio_state".to_string(),
-    ];
-    if row.decision.fng.is_some() {
+/// Every row quotes a venue's prices and the operator's account there, so every
+/// row is restricted, with everything computed from it.
+fn row_licence(exchange: &str, quotes_fear_greed: bool) -> Value {
+    let mut sources = vec![venue_source(exchange), "gail_portfolio_state".to_string()];
+    if quotes_fear_greed {
         sources.push("alternative_me_fear_greed".into());
     }
     sources.push("served_model_responses".into());
-    if row.is_binance() {
-        json!({"sources": sources, "tags": [BINANCE_TAG], "restriction": BINANCE_RESTRICTION})
-    } else {
-        json!({"sources": sources, "tags": [], "restriction": Value::Null})
-    }
+    json!({
+        "sources": sources,
+        "tags": [PERSONAL_TRADING_ONLY],
+        "restriction": PERSONAL_TRADING_ONLY,
+        "status": venue_status(exchange),
+    })
 }
 
-fn licence_report(rows: &[&BuiltRow], feature_names: &[String]) -> Licence {
-    let mut venues: BTreeMap<String, usize> = BTreeMap::new();
-    for row in rows {
-        *venues
-            .entry(row.decision.exchange.to_ascii_lowercase())
-            .or_default() += 1;
-    }
-    let fng_rows = rows.iter().filter(|row| row.decision.fng.is_some()).count();
-    let mut sources = Vec::new();
-    for (venue, count) in &venues {
-        let (status, restriction) = match venue.as_str() {
-            "binance" => (
-                "pending owner ruling: Binance REST API terms for model training unverified (the Binance Vision \
-                 dataset is CC BY-NC-SA and forbids processors training on it)",
-                Some(BINANCE_RESTRICTION.to_string()),
-            ),
-            "bitget" => (
-                "Bitget REST API market data; terms for model training unreviewed",
-                None,
-            ),
-            _ => (
-                "venue REST market data; terms for model training unreviewed",
-                None,
-            ),
-        };
-        sources.push(LicenceSource {
+/// Licences of a version holding `venues` (rows per venue).
+fn licence_report(
+    venues: &BTreeMap<String, usize>,
+    fear_greed_rows: usize,
+    feature_names: &[String],
+) -> Licence {
+    let rows = venues.values().sum::<usize>();
+    let restricted = || Some(PERSONAL_TRADING_ONLY.to_string());
+    let mut sources = venues
+        .iter()
+        .map(|(venue, count)| LicenceSource {
             id: venue_source(venue),
             description: format!(
                 "{venue} public ticker read by Gail via OctoBot and stored in the market lake"
             ),
-            status: status.into(),
-            restriction,
+            status: venue_status(venue),
+            restriction: restricted(),
             rows: *count,
-        });
-    }
+        })
+        .collect::<Vec<_>>();
     sources.push(LicenceSource {
         id: "alternative_me_fear_greed".into(),
         description: "alternative.me Crypto Fear & Greed Index, quoted in the advisory prompt"
             .into(),
-        status: "free API; the provider asks for attribution; terms for model training unreviewed"
-            .into(),
+        status: "free API; the provider asks for attribution".into(),
         restriction: None,
-        rows: fng_rows,
+        rows: fear_greed_rows,
     });
     sources.push(LicenceSource {
         id: "gail_portfolio_state".into(),
-        description: "the owner's own OctoBot portfolio, quoted in the advisory prompt".into(),
-        status: "owner data".into(),
-        restriction: None,
-        rows: rows.len(),
+        description: "the operator's own venue account, quoted in the advisory prompt".into(),
+        status: format!("account data; policy of {POLICY_DATE}"),
+        restriction: restricted(),
+        rows,
     });
     sources.push(LicenceSource {
         id: "served_model_responses".into(),
-        description: "recorded answers of the advisory models Gail served (recorded_response, incumbent_action)".into(),
-        status: "model output; each served model's licence applies".into(),
-        restriction: None,
-        rows: rows.len(),
+        description:
+            "recorded answers of the advisory models Gail served to prompts holding the data above \
+                      (recorded_response, incumbent_action)"
+                .into(),
+        status:
+            "model output derived from restricted prompts; each served model's licence also applies"
+                .into(),
+        restriction: restricted(),
+        rows,
     });
     let feature_sources = feature_names
         .iter()
         .map(|name| {
             (
                 name.clone(),
-                "venue ticker via the market lake (licence of the row's venue)".to_string(),
+                format!(
+                    "venue ticker via the market lake (licence of the row's venue; {PERSONAL_TRADING_ONLY})"
+                ),
             )
         })
         .collect();
-    let restrictions = if venues.contains_key("binance") {
-        vec![format!(
-            "rows tagged {BINANCE_TAG} carry restriction {BINANCE_RESTRICTION}: this version cannot be approved for \
-             any other use until the owner rules on the Binance terms"
-        )]
-    } else {
-        Vec::new()
-    };
     Licence {
+        policy: format!("{POLICY_DATE}: \"{POLICY}\""),
+        restriction: PERSONAL_TRADING_ONLY,
         sources,
         feature_sources,
-        restrictions,
+        restrictions: vec![format!(
+            "{PERSONAL_TRADING_ONLY}: this version, its challenge set and every model or report made from it serve \
+             the operator's own trading only. They are never published, shared or exported, and never used to answer \
+             another principal"
+        )],
     }
 }
 
@@ -1549,14 +1557,32 @@ fn licence_report(rows: &[&BuiltRow], feature_names: &[String]) -> Licence {
 // Output
 // ---------------------------------------------------------------------------
 
+/// A file only the operator's account can read.
+fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// A directory only the operator's account can enter.
+fn private_directory(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
 fn write_file(directory: &Path, name: &str, bytes: &[u8]) -> Result<FileEntry, String> {
     let path = directory.join(name);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
+        private_directory(parent)
             .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     }
-    let mut file = std::fs::File::create(&path)
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    let mut file =
+        private_file(&path).map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
@@ -1597,7 +1623,7 @@ pub fn write_version(
         std::fs::remove_dir_all(&staging)
             .map_err(|error| format!("cannot clear {}: {error}", staging.display()))?;
     }
-    std::fs::create_dir_all(&staging)
+    private_directory(&staging)
         .map_err(|error| format!("cannot create {}: {error}", staging.display()))?;
     let mut files = Vec::new();
     for (name, rows) in &version.splits {
@@ -1650,6 +1676,48 @@ mod tests {
         assert_eq!(parse_time("1798000000").unwrap(), 1_798_000_000.0);
         assert_eq!(utc(0.0), "1970-01-01T00:00:00Z");
         assert!(parse_time("yesterday").is_err());
+    }
+
+    #[test]
+    fn every_venue_row_is_personal_trading_only_under_the_policy() {
+        for venue in ["binance", "bitget"] {
+            let licence = row_licence(venue, true);
+            assert_eq!(licence["restriction"], PERSONAL_TRADING_ONLY, "{venue}");
+            assert_eq!(licence["tags"], json!([PERSONAL_TRADING_ONLY]), "{venue}");
+            assert!(
+                licence["status"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("policy of 2026-12-30"),
+                "{licence}"
+            );
+        }
+        let venues = BTreeMap::from([("binance".to_string(), 3), ("bitget".to_string(), 5)]);
+        let report = licence_report(&venues, 4, &["price".to_string()]);
+        assert_eq!(report.restriction, PERSONAL_TRADING_ONLY);
+        assert!(report.policy.contains(POLICY));
+        for source in &report.sources {
+            let expected = (source.id != "alternative_me_fear_greed")
+                .then(|| PERSONAL_TRADING_ONLY.to_string());
+            assert_eq!(source.restriction, expected, "{}", source.id);
+            assert!(!source.status.contains("pending"), "{}", source.status);
+            assert!(!source.status.contains("unreviewed"), "{}", source.status);
+        }
+        assert!(report.feature_sources["price"].contains(PERSONAL_TRADING_ONLY));
+        assert!(!report.restrictions.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn version_files_are_readable_by_the_operator_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("version");
+        write_file(&directory, "included/sheet.md", b"x").unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&directory), 0o700);
+        assert_eq!(mode(&directory.join("included")), 0o700);
+        assert_eq!(mode(&directory.join("included/sheet.md")), 0o600);
     }
 
     #[test]

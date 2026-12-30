@@ -97,6 +97,7 @@ such as Refiner can show users an expected processing duration.
   reports the active snapshot marker, its latest Slurm status-file state and
   heartbeat age, plus at most 25 recent result summaries. It does not scan
   historical snapshots or return trainer logs.
+- Data from Binance and Bitget, and every dataset, manifest and model derived from it, is `personal_trading_only`: it serves the operator's own trading and is never published, exported or used for another principal ([details](docs/operations/elm.md#personal-trading-data)).
 - All `/v1/trading/*` write endpoints (pause, resume, override, config POST, evaluate) additionally require either the `trading_admin` scope or a `client_id` listed in `trading.admin_client_ids` (default: `["pbisaacs"]`).
 - When `aarnn_bridge` is enabled, Gail should call AARNN with its own Customers-issued service-account bearer token rather than a browser-style session.
 - The supplied Ansible role publishes Gail behind TLS ingress and injects per-client bearer tokens for Refiner, Tracey, and Continuum/NMC.
