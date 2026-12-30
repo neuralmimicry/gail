@@ -38,6 +38,10 @@ pub struct GailConfig {
     /// Automatic rotation of local endpoints to the newest model release.
     /// Off by default; see `docs/model-rotation.md`.
     pub model_rotation: crate::model_rotation::ModelRotationConfig,
+    /// Planned maintenance windows for advisor endpoints (a training runner
+    /// freeing a GPU host). Off until `allowed_endpoints` names one; see
+    /// `crate::advisor_maintenance`.
+    pub advisor_maintenance: crate::advisor_maintenance::AdvisorMaintenanceConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

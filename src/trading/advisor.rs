@@ -618,6 +618,8 @@ impl TradingAdvisor {
             .providers
             .iter()
             .filter(|profile| provider_can_advise(profile))
+            // A planned maintenance window: expected-absent, never waited on.
+            .filter(|profile| !self.service.advisor_maintenance().excludes_profile(profile))
             .cloned()
         {
             let service = self.service.clone();
@@ -656,6 +658,48 @@ impl TradingAdvisor {
             self.prompt_settings.advisor_identity(profile)
         })
     }
+}
+
+/// The advisors a round would consult with a maintenance window open on
+/// `endpoint`, with each one's health, in selection order (the admission
+/// check for `crate::advisor_maintenance`).
+pub(crate) async fn advisors_present_without(
+    service: &GailService,
+    endpoint: &str,
+    max: usize,
+) -> Vec<(String, bool)> {
+    let settings = AdvisorPromptSettings::from_config(&service.config().trading);
+    let maintenance = service.advisor_maintenance();
+    let mut ranked = Vec::new();
+    for profile in service
+        .config()
+        .providers
+        .iter()
+        .filter(|profile| provider_can_advise(profile))
+        .filter(|profile| !maintenance.window_covers(endpoint, profile))
+        .filter(|profile| !maintenance.excludes_profile(profile))
+        .cloned()
+    {
+        if !service.trained_candidate_is_admitted(&profile).await {
+            continue;
+        }
+        let advisory_score = provider_advisor_score(&profile);
+        let (profile, runtime_score, healthy) = service
+            .provider_runtime_routing_score(profile, "trading", "assistant")
+            .await;
+        ranked.push((profile, advisory_score + runtime_score, healthy));
+    }
+    let health: HashMap<String, bool> = ranked
+        .iter()
+        .map(|(profile, _, healthy)| (profile.name.clone(), *healthy))
+        .collect();
+    select_ranked_trading_profiles(ranked, max, |profile| settings.advisor_identity(profile))
+        .into_iter()
+        .map(|profile| {
+            let healthy = health.get(&profile.name).copied().unwrap_or(false);
+            (profile.name, healthy)
+        })
+        .collect()
 }
 
 /// Ask one advisor about every chunk of its prompt plan.
@@ -2812,6 +2856,85 @@ mod tests {
         let selected = advisor.select_providers(3).await;
         let names: Vec<&str> = selected.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["LlamaCpp"]);
+    }
+
+    /// Two advisors serving the same model on different hosts; SM01 ranks
+    /// first. `state` opens a maintenance window on SM01 first.
+    async fn advisors_with_window(
+        temp: &std::path::Path,
+        state: Option<crate::advisor_maintenance::WindowState>,
+    ) -> GailService {
+        let mut config = crate::config::GailConfig::default();
+        config.storage.metrics_path = temp.join("metrics.json").display().to_string();
+        config.storage.adaptive_schema_path = temp.join("adaptive.json").display().to_string();
+        config.storage.api_issues_path = temp.join("issues.json").display().to_string();
+        config.storage.llm_ledger_path = temp.join("ledger.jsonl").display().to_string();
+        config.storage.trainer_output_path = temp.join("training").display().to_string();
+        let advisor = |name: &str, host: &str, weight: f64| ProviderProfile {
+            name: name.to_string(),
+            provider_type: "openai".to_string(),
+            model: Some("qwen4:35b-a3b".to_string()),
+            // Unroutable: health checks fail fast.
+            base_url: Some(format!("http://{host}:9/v1")),
+            api_key: Some("test-key".to_string()),
+            source: Some("ansible_llamacpp".to_string()),
+            weight,
+            ..ProviderProfile::default()
+        };
+        config.providers = vec![
+            advisor("LlamaCppSM01", "127.0.0.2", 0.9),
+            advisor("LlamaCppSM00", "127.0.0.3", 0.1),
+        ];
+        config.advisor_maintenance.allowed_endpoints = vec!["LlamaCppSM01".to_string()];
+        let registry = crate::advisor_maintenance::AdvisorMaintenance::memory(&config, "serve");
+        if let Some(state) = state {
+            registry.memory_put_window(crate::advisor_maintenance::test_window(
+                "w1",
+                "LlamaCppSM01",
+                state,
+            ));
+        }
+        GailService::new_with_advisor_maintenance(config, registry)
+            .await
+            .expect("service")
+    }
+
+    #[tokio::test]
+    async fn an_advisor_in_maintenance_is_not_selected_and_its_twin_takes_the_slot() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let names = |selected: Vec<ProviderProfile>| -> Vec<String> {
+            selected.into_iter().map(|profile| profile.name).collect()
+        };
+        let serving = advisors_with_window(temp.path(), None).await;
+        let before = names(
+            TradingAdvisor::new(serving, 30.0, 60.0, 1, 8)
+                .select_providers(3)
+                .await,
+        );
+        assert!(before.contains(&"LlamaCppSM01".to_string()), "{before:?}");
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let held_out = advisors_with_window(
+            temp.path(),
+            Some(crate::advisor_maintenance::WindowState::Absent),
+        )
+        .await;
+        let during = names(
+            TradingAdvisor::new(held_out, 30.0, 60.0, 1, 8)
+                .select_providers(3)
+                .await,
+        );
+        assert!(!during.contains(&"LlamaCppSM01".to_string()), "{during:?}");
+        assert!(during.contains(&"LlamaCppSM00".to_string()), "{during:?}");
+    }
+
+    #[tokio::test]
+    async fn admission_sees_the_round_a_window_would_leave() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let service = advisors_with_window(temp.path(), None).await;
+        let present = advisors_present_without(&service, "LlamaCppSM01", 3).await;
+        let names: Vec<&str> = present.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["LlamaCppSM00"], "SM00 takes SM01's slot");
     }
 
     #[tokio::test]

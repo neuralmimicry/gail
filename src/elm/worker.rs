@@ -59,6 +59,14 @@ pub async fn run(config: GailConfig) -> anyhow::Result<()> {
         crate::app::shutdown_signal().await;
         return Ok(());
     }
+    // This worker routes no LLM calls, but it loads and acknowledges the
+    // maintenance state like every Gail process, so a window's
+    // acknowledgement covers it too.
+    let _maintenance = crate::advisor_maintenance::AdvisorMaintenance::start_for_role(
+        &config,
+        "elm-trainer-worker",
+    )
+    .await;
     let registry_path = config.elm.registry_path.clone();
     let registry = Arc::new(
         task::spawn_blocking(move || {

@@ -157,6 +157,9 @@ struct GailServiceInner {
     /// gate is shared by the preliminary service the trading bridge holds
     /// and the final service, so advisor calls preempt teacher calls too.
     teacher_gate: Arc<crate::teacher_gateway::TeacherGate>,
+    /// Planned advisor maintenance windows (`crate::advisor_maintenance`),
+    /// loaded before the trading bridge makes its first routing decision.
+    advisor_maintenance: crate::advisor_maintenance::AdvisorMaintenance,
     #[cfg(feature = "elm")]
     elm_runtime: Option<Arc<ElmRuntime>>,
 }
@@ -576,9 +579,31 @@ impl GailService {
     /// Creates the service with a runtime encryption key for model-provider
     /// credentials. The key is not read from Gail's YAML configuration.
     pub async fn new_with_model_credential_key(
+        config: GailConfig,
+        encryption_key: Option<String>,
+    ) -> Result<Self> {
+        let maintenance = crate::advisor_maintenance::AdvisorMaintenance::open(&config, "serve");
+        Self::build(config, encryption_key, maintenance).await
+    }
+
+    /// The service with a given maintenance registry (tests share an
+    /// in-memory one between several simulated processes).
+    pub async fn new_with_advisor_maintenance(
+        config: GailConfig,
+        maintenance: crate::advisor_maintenance::AdvisorMaintenance,
+    ) -> Result<Self> {
+        Self::build(config, None, maintenance).await
+    }
+
+    async fn build(
         mut config: GailConfig,
         mut encryption_key: Option<String>,
+        advisor_maintenance: crate::advisor_maintenance::AdvisorMaintenance,
     ) -> Result<Self> {
+        // Before anything routes (the trading bridge starts below), so a
+        // restart in the middle of a window never sends work to a stopped
+        // endpoint.
+        advisor_maintenance.load_before_routing().await;
         config.elm.normalize()?;
         #[cfg(feature = "elm")]
         let elm_runtime = if config.elm.enabled() {
@@ -745,6 +770,7 @@ impl GailService {
                 request_endpoints: request_endpoints.clone(),
                 model_rotation: None,
                 teacher_gate: teacher_gate.clone(),
+                advisor_maintenance: advisor_maintenance.clone(),
                 #[cfg(feature = "elm")]
                 elm_runtime: elm_runtime.clone(),
             }),
@@ -770,8 +796,16 @@ impl GailService {
                 endpoints = runtime.config().endpoints.len(),
                 "model rotation: runtime enabled"
             );
+            // No probe, eval, canary, swap or alias route touches an
+            // endpoint while a maintenance window holds it out.
+            let maintenance = advisor_maintenance.clone();
+            runtime.set_exclusion(Arc::new(move |profile: &ProviderProfile| {
+                maintenance.excludes_profile(profile)
+            }));
             runtime.spawn();
         }
+        advisor_maintenance.set_probe(crate::advisor_maintenance::http_probe(client.clone()));
+        advisor_maintenance.spawn(true);
         let service = Self {
             inner: Arc::new(GailServiceInner {
                 governance,
@@ -796,6 +830,7 @@ impl GailService {
                 request_endpoints,
                 model_rotation,
                 teacher_gate,
+                advisor_maintenance,
                 #[cfg(feature = "elm")]
                 elm_runtime,
             }),
@@ -2048,6 +2083,29 @@ impl GailService {
         self.inner.model_rotation.as_ref()
     }
 
+    /// Planned advisor maintenance windows of this process.
+    pub fn advisor_maintenance(&self) -> &crate::advisor_maintenance::AdvisorMaintenance {
+        &self.inner.advisor_maintenance
+    }
+
+    /// Requests in flight to `profile` and requests waiting for its capacity.
+    pub(crate) async fn profile_load(&self, profile: &ProviderProfile) -> (usize, usize) {
+        let candidate_id = ProviderCandidate::from_profile(profile.clone()).candidate_id();
+        let tracker = self.inner.load_tracker.lock().await;
+        (
+            tracker
+                .candidate_in_flight
+                .get(&candidate_id)
+                .copied()
+                .unwrap_or(0),
+            tracker
+                .candidate_waiting
+                .get(&candidate_id)
+                .copied()
+                .unwrap_or(0),
+        )
+    }
+
     /// Requests Gail has in flight or waiting on a configured profile's
     /// endpoint (the model-rotation quiet gate).
     pub async fn profile_in_flight(&self, profile: &ProviderProfile) -> usize {
@@ -2096,7 +2154,7 @@ impl GailService {
             .api_tokens
             .iter()
             .find(|config| {
-                config.token == token
+                crate::advisor_maintenance::token_matches(&config.token, token)
                     && config
                         .scopes
                         .iter()
@@ -2219,6 +2277,21 @@ impl GailService {
         // Refuse a caller endpoint before governance, accounting or any
         // outbound request (GAIL-G01).
         request.base_url = self.admit_request_endpoint(request.base_url.as_deref())?;
+        // An endpoint in a planned maintenance window is expected-absent:
+        // refuse at once, before accounting, so no timeout is waited on and
+        // nothing counts against it.
+        if let Ok(profile) = self.direct_provider_profile(&request)
+            && let Some(excluded) = self
+                .inner
+                .advisor_maintenance
+                .exclusion_for_profile(&profile)
+        {
+            return Err(GailError::upstream(
+                profile.provider_type.as_str(),
+                Some(StatusCode::SERVICE_UNAVAILABLE),
+                excluded.message(),
+            ));
+        }
         // Trading advisors and other direct callers preempt teacher work
         // exactly like orchestrated completions (`crate::teacher_gateway`).
         let _live_request = (!crate::teacher_gateway::is_teacher_traffic())
@@ -2333,6 +2406,19 @@ impl GailService {
         info!(request_id = %request_id, workflow = ?effective_request.workflow, role = ?effective_request.role, request_category = ?effective_request.request_category, source = ?effective_request.source, lifecycle = "received", "GAIL_ORCHESTRATION_LIFECYCLE");
         info!(request_id = %request_id, lifecycle = "queued", "GAIL_ORCHESTRATION_LIFECYCLE");
         let profile = self.direct_provider_profile(&effective_request)?;
+        // Counted in flight for the maintenance drain; refused if a window
+        // opened after the early check.
+        let _maintenance_call = self
+            .inner
+            .advisor_maintenance
+            .guard_profile(&profile)
+            .map_err(|excluded| {
+                GailError::upstream(
+                    profile.provider_type.as_str(),
+                    Some(StatusCode::SERVICE_UNAVAILABLE),
+                    excluded.message(),
+                )
+            })?;
         if let Some(restriction) = self.workload_restriction(&profile, workload_class) {
             return Err(workload_excluded_error(&restriction, workload_class));
         }
@@ -3474,6 +3560,17 @@ impl GailService {
         // about how the endpoint serves live traffic.
         let record_candidate_telemetry = !crate::teacher_gateway::is_teacher_traffic();
         for result in results.iter_mut() {
+            // An endpoint held out for maintenance is expected-absent: its
+            // outcome is not evidence about its health or score.
+            let record_candidate_telemetry = record_candidate_telemetry
+                && !result
+                    .error
+                    .as_deref()
+                    .is_some_and(crate::advisor_maintenance::is_maintenance_error)
+                && !self
+                    .inner
+                    .advisor_maintenance
+                    .suppresses_telemetry(&result.candidate.profile);
             if result.response.is_some() && result.quality < early_success_min_quality {
                 result.error = Some(format!(
                     "response quality {:.3} was below the useful-response threshold {:.3}",
@@ -4160,7 +4257,19 @@ impl GailService {
             // As in `probe_health`: do not queue a completion probe behind
             // Gail's own work on a local llama.cpp host, and do not record
             // the timeout that it would produce.
-            let busy_health = if probe_health {
+            let maintenance = self
+                .inner
+                .advisor_maintenance
+                .exclusion_for_profile(&profile)
+                .map(|excluded| ProviderHealth {
+                    ok: false,
+                    message: Some(excluded.message()),
+                    mode: Some("maintenance".to_string()),
+                    ..ProviderHealth::default()
+                });
+            let busy_health = if maintenance.is_some() {
+                maintenance
+            } else if probe_health {
                 self.busy_local_llamacpp_health_if_in_flight(&ProviderCandidate::from_profile(
                     profile.clone(),
                 ))
@@ -4571,7 +4680,7 @@ impl GailService {
             return None;
         }
         self.inner.config.security.api_tokens.iter().find(|config| {
-            config.token == token
+            crate::advisor_maintenance::token_matches(&config.token, token)
                 && (config.scopes.is_empty()
                     || config
                         .scopes
@@ -4739,6 +4848,14 @@ impl GailService {
         dedupe_candidates(candidates)
             .into_iter()
             .filter(provider_candidate_is_usable)
+            // A planned maintenance window: expected-absent, so skipped
+            // without a timeout or a health penalty.
+            .filter(|candidate| {
+                !self
+                    .inner
+                    .advisor_maintenance
+                    .excludes_profile(&candidate.profile)
+            })
             .collect()
     }
 
@@ -5352,6 +5469,20 @@ impl GailService {
         candidate: &ProviderCandidate,
         probe_timeout: Duration,
     ) -> ProviderHealth {
+        // Never probe (or record) an endpoint held out for maintenance.
+        if let Some(excluded) = self
+            .inner
+            .advisor_maintenance
+            .exclusion_for_profile(&candidate.profile)
+        {
+            return ProviderHealth {
+                ok: false,
+                status_code: None,
+                latency_ms: None,
+                message: Some(excluded.message()),
+                mode: Some("maintenance".to_string()),
+            };
+        }
         let cached = self
             .inner
             .metrics
@@ -5897,6 +6028,24 @@ impl GailService {
             expected_json
         };
         self.prepare_provider_request(&candidate.profile, &mut provider_request);
+        let _maintenance_call = match self
+            .inner
+            .advisor_maintenance
+            .guard_profile(&candidate.profile)
+        {
+            Ok(guard) => guard,
+            Err(excluded) => {
+                return InvocationResult {
+                    candidate,
+                    response: None,
+                    error: Some(excluded.message()),
+                    latency_ms: None,
+                    queue_wait_ms: None,
+                    quality: -1.0,
+                    score: f64::NEG_INFINITY,
+                };
+            }
+        };
         if let Some(signal) = self.nmc_signal_for_candidate(&candidate).await
             && signal.constrained
         {
@@ -12496,5 +12645,240 @@ Return only a JSON data instance that satisfies this schema:
                 .workload_capabilities(&opted_in, WorkloadClass::Solver)
                 .native_tools
         );
+    }
+
+    // ----- Advisor maintenance windows -----
+
+    /// SM01 is named `localhost` and SM00 `127.0.0.1`: two hosts, so a
+    /// window on SM01 covers SM01 only. `state` opens a window on SM01
+    /// before the service starts.
+    async fn maintenance_service(
+        sm01: &wiremock::MockServer,
+        sm00: &wiremock::MockServer,
+        state: Option<crate::advisor_maintenance::WindowState>,
+    ) -> (
+        GailService,
+        crate::advisor_maintenance::AdvisorMaintenance,
+        tempfile::TempDir,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let sm01_url = sm01.uri().replace("127.0.0.1", "localhost");
+        let mut config = isolated_test_config(
+            temp.path(),
+            vec![
+                local_llamacpp_profile("LlamaCppSM01", &sm01_url),
+                local_llamacpp_profile("LlamaCppSM00", &sm00.uri()),
+            ],
+        );
+        config.advisor_maintenance.allowed_endpoints = vec!["LlamaCppSM01".to_string()];
+        let registry = crate::advisor_maintenance::AdvisorMaintenance::memory(&config, "serve");
+        if let Some(state) = state {
+            registry.memory_put_window(crate::advisor_maintenance::test_window(
+                "w1",
+                "LlamaCppSM01",
+                state,
+            ));
+        }
+        let service = GailService::new_with_advisor_maintenance(config, registry.clone())
+            .await
+            .expect("service");
+        (service, registry, temp)
+    }
+
+    async fn sm01_health(service: &GailService) -> HealthBucket {
+        let candidate = ProviderCandidate::from_profile(service.config().providers[0].clone());
+        service
+            .metrics()
+            .health_snapshot(&candidate.candidate_id())
+            .await
+    }
+
+    fn direct_to(base_url: &str) -> ProviderCompletionRequest {
+        serde_json::from_value(json!({
+            "provider": "openai",
+            "model": "qwen3.5:9b",
+            "api_key": "llamacpp-local",
+            "base_url": base_url,
+            "messages": [{"role": "user", "content": "BTC/USDT outlook?"}],
+            "workflow": "trading",
+            "role": "assistant",
+            "request_category": "trading_advisory",
+        }))
+        .expect("direct request")
+    }
+
+    #[tokio::test]
+    async fn serve_loads_maintenance_state_before_its_first_routing_decision() {
+        let sm01 = replying_backend("Hello from sm01.").await;
+        let sm00 = replying_backend("Hello from sm00.").await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut config = isolated_test_config(
+            temp.path(),
+            vec![local_llamacpp_profile("LlamaCppSM01", &sm01.uri())],
+        );
+        config.advisor_maintenance.allowed_endpoints = vec!["LlamaCppSM01".to_string()];
+        let registry = crate::advisor_maintenance::AdvisorMaintenance::memory(&config, "serve");
+        registry.memory_put_window(crate::advisor_maintenance::test_window(
+            "w1",
+            "LlamaCppSM01",
+            crate::advisor_maintenance::WindowState::Absent,
+        ));
+        assert!(!registry.is_loaded());
+        let service = GailService::new_with_advisor_maintenance(config, registry)
+            .await
+            .expect("service");
+        // No sync was awaited by the test: construction loaded the window.
+        assert!(service.advisor_maintenance().is_loaded());
+        assert_eq!(
+            service
+                .advisor_maintenance()
+                .exclusion_for_profile(&service.config().providers[0])
+                .and_then(|excluded| excluded.state),
+            Some(crate::advisor_maintenance::WindowState::Absent)
+        );
+        drop(sm00);
+    }
+
+    #[tokio::test]
+    async fn gail_auto_routing_skips_an_endpoint_in_maintenance_without_penalty() {
+        let sm01 = replying_backend("Hello from sm01.").await;
+        let sm00 = replying_backend("Hello from sm00.").await;
+        let (service, _registry, _temp) = maintenance_service(
+            &sm01,
+            &sm00,
+            Some(crate::advisor_maintenance::WindowState::Absent),
+        )
+        .await;
+        let response = service
+            .complete(interactive_request("Say hello."))
+            .await
+            .expect("the other advisor answers");
+        assert!(response.text.contains("Hello from sm00"), "{response:?}");
+        assert!(
+            sm01.received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "nothing (not even a health probe) is sent to the held-out host"
+        );
+        assert!(completion_posts(&sm00).await >= 1);
+        assert_eq!(sm01_health(&service).await.ok, None, "no health recorded");
+    }
+
+    #[tokio::test]
+    async fn teacher_calls_skip_an_endpoint_in_maintenance() {
+        let sm01 = replying_backend("Hello from sm01.").await;
+        let sm00 = replying_backend("Hello from sm00.").await;
+        let (service, _registry, _temp) = maintenance_service(
+            &sm01,
+            &sm00,
+            Some(crate::advisor_maintenance::WindowState::Absent),
+        )
+        .await;
+        let response = crate::teacher_gateway::as_teacher_traffic(
+            service.complete(interactive_request("Teach: say hello.")),
+        )
+        .await
+        .expect("the other advisor teaches");
+        assert!(response.text.contains("Hello from sm00"), "{response:?}");
+        assert_eq!(completion_posts(&sm01).await, 0);
+    }
+
+    #[tokio::test]
+    async fn direct_calls_to_an_endpoint_in_maintenance_fail_fast_without_penalty() {
+        let sm01 = replying_backend(r#"{"action":"hold","confidence":0.5}"#).await;
+        let sm00 = replying_backend(r#"{"action":"hold","confidence":0.5}"#).await;
+        let (service, _registry, _temp) = maintenance_service(
+            &sm01,
+            &sm00,
+            Some(crate::advisor_maintenance::WindowState::Draining),
+        )
+        .await;
+        let sm01_url = service.config().providers[0].base_url.clone().unwrap();
+        let started = std::time::Instant::now();
+        let error = service
+            .direct_complete(direct_to(&sm01_url))
+            .await
+            .expect_err("held out");
+        assert!(
+            crate::advisor_maintenance::is_maintenance_error(&error.to_string()),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "no timeout waited"
+        );
+        assert_eq!(completion_posts(&sm01).await, 0);
+        assert_eq!(sm01_health(&service).await.ok, None, "no health recorded");
+        // The other advisor is unaffected.
+        service
+            .direct_complete(direct_to(&sm00.uri()))
+            .await
+            .expect("sm00 serves");
+    }
+
+    #[tokio::test]
+    async fn health_probes_skip_an_endpoint_in_maintenance() {
+        let sm01 = replying_backend("ok").await;
+        let sm00 = replying_backend("ok").await;
+        let (service, _registry, _temp) = maintenance_service(
+            &sm01,
+            &sm00,
+            Some(crate::advisor_maintenance::WindowState::Absent),
+        )
+        .await;
+        let candidate = ProviderCandidate::from_profile(service.config().providers[0].clone());
+        let health = service
+            .probe_health_within(&candidate, Duration::from_secs(5))
+            .await;
+        assert!(!health.ok);
+        assert_eq!(health.mode.as_deref(), Some("maintenance"));
+        let summaries = service.provider_summaries(true).await;
+        let sm01_summary = summaries
+            .iter()
+            .find(|summary| summary["name"] == "LlamaCppSM01")
+            .expect("summary");
+        assert_eq!(
+            sm01_summary["health"]["mode"], "maintenance",
+            "{sm01_summary}"
+        );
+        assert!(
+            sm01.received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "nothing is sent to a stopped endpoint"
+        );
+        assert_eq!(sm01_health(&service).await.ok, None);
+    }
+
+    #[tokio::test]
+    async fn calls_in_flight_are_counted_for_the_drain() {
+        let sm01 = wiremock::MockServer::start().await;
+        mount_llamacpp_models(&sm01).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(chat_completion_body(r#"{"action":"hold"}"#))
+                    .set_delay(Duration::from_millis(600)),
+            )
+            .mount(&sm01)
+            .await;
+        let sm00 = replying_backend("ok").await;
+        let (service, registry, _temp) = maintenance_service(&sm01, &sm00, None).await;
+        let sm01_url = service.config().providers[0].base_url.clone().unwrap();
+        let call = {
+            let service = service.clone();
+            tokio::spawn(async move { service.direct_complete(direct_to(&sm01_url)).await })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while registry.local_in_flight("LlamaCppSM01") == 0 {
+            assert!(std::time::Instant::now() < deadline, "call never counted");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(registry.local_in_flight("LlamaCppSM01"), 1);
+        call.await.expect("join").expect("served");
+        assert_eq!(registry.local_in_flight("LlamaCppSM01"), 0);
     }
 }
