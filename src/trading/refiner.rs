@@ -224,7 +224,8 @@ fn parse_timestamp_string(raw: &str) -> Option<i64> {
     parse_yyyy_mm_dd_timestamp(trimmed)
 }
 
-fn parse_yyyy_mm_dd_timestamp(text: &str) -> Option<i64> {
+/// Midnight UTC of the first `YYYY-MM-DD` or `YYYY/MM/DD` date in `text`.
+pub(super) fn parse_yyyy_mm_dd_timestamp(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     if bytes.len() < 10 {
         return None;
@@ -458,7 +459,8 @@ fn merge_research_contexts(
 
     let recency_blocks = deduped_matches
         .iter()
-        .filter_map(|m| {
+        .enumerate()
+        .filter_map(|(index, m)| {
             let content = m.content.trim();
             if content.is_empty() {
                 return None;
@@ -471,17 +473,21 @@ fn merge_research_contexts(
             let line = match m.published_at_unix {
                 Some(ts) => {
                     let age_days = now_ts.saturating_sub(ts).max(0) / 86_400;
+                    // The position, not the raw retrieval score: a BM25
+                    // number reads like a sentiment or quality score to an
+                    // advisor and means neither.
                     format!(
-                        "score={:.3} date={} age_days={} source={}",
-                        m.score,
+                        "rank={} date={} age_days={} source={}",
+                        index + 1,
                         format_match_timestamp(ts),
                         age_days,
                         source_label
                     )
                 }
                 None => format!(
-                    "score={:.3} date=unknown age_days=unknown source={}",
-                    m.score, source_label
+                    "rank={} date=unknown age_days=unknown source={}",
+                    index + 1,
+                    source_label
                 ),
             };
             Some(format!("[{line}]\n{content}"))

@@ -22,10 +22,9 @@ ambiguous response keeps the lease so another request cannot duplicate it.
 
 The production inventory at
 `swarmhpc/ansible/continuum_tenant_gail_site.yml` currently configures a
-900-second evaluation interval and a 900-second advisory round. At review,
-the deployed controller reported `QUANT_SHADOW_RESTORED` and its latest native
-backtest had not qualified. A short network path cannot turn this configuration
-into Jev Trader's 300 ms block cadence while shadow mode remains primary.
+900-second evaluation interval and a 900-second advisory round. A short network
+path cannot turn this configuration into Jev Trader's 300 ms block cadence while
+shadow mode remains primary.
 
 ## Useful Jev Trader patterns
 
@@ -77,6 +76,6 @@ imports it into k3s and rolls out `deployment/gail`. OctoBot is built by its
 own Ansible role from pinned source with a compatibility patch; its local
 source checkout is read-only for this change. Production validation should
 check `QUANT_LLM_RISK_OVERLAY_REFRESHED`, order-path debug timings when orders
-qualify, and the existing intent-lease and quant promotion markers. The
-currently shadowed production controller will not exercise the new primary
-advisory path until its evidence gates promote it.
+qualify, and the existing intent-lease and quant promotion markers. A controller
+in shadow mode does not exercise the new primary advisory path until its
+evidence gates promote it.

@@ -213,10 +213,10 @@ mod tests {
     }
 
     #[test]
-    fn power_rows_matches_the_trainer_example() {
-        // sigma 80.6 bps, delta 10 bps -> 402 rows (trainer's 30 Dec figure).
-        assert_eq!(power_rows(80.6, 10.0), Some(402));
-        assert_eq!(power_rows(80.6, 0.0), None);
+    fn power_rows_matches_the_formula() {
+        // One-sided 5 %, 80 % power: (2.4865 * sigma / delta)^2 rows.
+        assert_eq!(power_rows(80.0, 10.0), Some(396));
+        assert_eq!(power_rows(80.0, 0.0), None);
     }
 
     #[test]

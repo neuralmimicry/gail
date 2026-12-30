@@ -99,7 +99,7 @@ pub(super) fn overlay_holdings(portfolio: &OctobotPortfolio) -> Vec<OverlayHoldi
 
 /// Free USDT that the overlay's `{asset}/USDT` re-entries can spend: the free
 /// USDT on every venue, since execution routes a buy to a venue holding free
-/// quote (2026-12: Bitget's alone; Binance holds none). Only USDT counts, as
+/// quote. Only USDT counts, as
 /// every re-entry is quoted in it. `None` without a snapshot.
 pub(super) fn reentry_cash_usd(portfolio: &OctobotPortfolio) -> Option<f64> {
     let free_usdt = |balances: &std::collections::HashMap<String, CurrencyBalance>| {
@@ -596,6 +596,15 @@ pub(super) async fn plan_decisions(
         .collect::<Vec<_>>();
     let snapshots = octobot.get_market_snapshots_for_targets(&targets).await;
     let now = now_ts();
+    {
+        // Execution checks these prices against each pair's staleness limit.
+        let mut current = state.0.lock().await;
+        for snapshot in &snapshots {
+            current
+                .observations
+                .observe_payload(snapshot, snapshot.fetched_at.min(now));
+        }
+    }
     let fresh = |action: &OverlayAction| -> Option<MarketSnapshot> {
         snapshots
             .iter()
@@ -1316,8 +1325,8 @@ mod tests {
     use super::*;
     use crate::trading::backtest::{ApproachAssessment, BacktestSummary};
     use crate::trading::economics::TradeEconomics;
+    use crate::trading::evidence::SOURCE_OVERLAY;
     use crate::trading::octobot::CurrencyBalance;
-    use crate::trading::qualification::PaperQualificationPolicy;
     use crate::trading::quantitative::regime::{RegimeOverlayConfig, RegimeOverlayMode};
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1469,22 +1478,14 @@ mod tests {
         super::super::paper_decision_fingerprint(crate::build_info::revision(), None, config)
     }
 
-    fn paper_policy(config: &TradingConfig) -> PaperQualificationPolicy {
-        PaperQualificationPolicy {
-            min_evaluations: config.paper_qualification_min_evaluations,
-            min_validated_intents: config.paper_qualification_min_validated_intents,
-            validity_seconds: config.paper_qualification_validity_seconds as f64,
-            intent_lease_seconds: config.execution_lease_seconds,
-        }
-    }
-
     /// Paper-qualify the fixture build so only the gates under test remain.
     async fn qualify_paper(state: &SharedTradingState, config: &TradingConfig) {
         let revision = paper_revision(config);
-        let policy = paper_policy(config);
+        let policy = super::super::paper_qualification_policy(config);
         let mut current = state.0.lock().await;
         for index in 0..config.paper_qualification_min_validated_intents {
             current.paper_qualification.observe_intent(
+                SOURCE_OVERLAY,
                 &revision,
                 &format!("fixture:{index}"),
                 (index + 1) * (config.paper_qualification_min_evaluations + 1),
@@ -1698,7 +1699,7 @@ mod tests {
         state.0.lock().await.evaluation_count = 35_000;
         start_exits(&state, &config, &OFF_BOOK).await;
         let revision = paper_revision(&config);
-        let policy = paper_policy(&config);
+        let policy = super::super::paper_qualification_policy(&config);
 
         for (index, asset) in OFF_BOOK.iter().enumerate() {
             if index == OFF_BOOK.len() - 1 {
@@ -1867,7 +1868,7 @@ mod tests {
         assert!(!current.paper_qualification.is_qualified(
             &paper_revision(&config),
             now_ts(),
-            paper_policy(&config)
+            super::super::paper_qualification_policy(&config)
         ));
         assert!(
             !current
@@ -1903,7 +1904,7 @@ mod tests {
         state.0.lock().await.evaluation_count = 35_000;
         start_exits(&state, &config, &OFF_BOOK).await;
         let revision = paper_revision(&config);
-        let policy = paper_policy(&config);
+        let policy = super::super::paper_qualification_policy(&config);
         let exit = |asset| {
             staged_overlay_order(asset, OverlayActionKind::Exit, RegimeOverlayMode::Live, 1)
         };
@@ -1970,6 +1971,71 @@ mod tests {
                 .any(|entry| entry.message == "LIVE_EXECUTION_AUTO_ENABLED")
         );
         drop(current);
+        assert_eq!(order_posts(&server).await, 1);
+        server.verify().await;
+    }
+
+    /// Evaluations completed before the first overlay order count, so the
+    /// distinct intents are all that is left to collect. They stay paper.
+    #[tokio::test]
+    async fn evaluations_before_the_first_held_back_exit_count_towards_the_window() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let mut config = overlay_config(&server, &storage, RegimeOverlayMode::Live);
+        config.live_execution_enabled = false;
+        config.live_execution_auto_gate_enabled = true;
+        // Exactly one order reaches OctoBot: the BTC exit after qualification.
+        mount_octobot_book(&server, 1, &OFF_BOOK).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        // Earlier builds completed these; none of them may count.
+        state.0.lock().await.evaluation_count = 35_000;
+        start_exits(&state, &config, &OFF_BOOK).await;
+        let revision = paper_revision(&config);
+        let policy = super::super::paper_qualification_policy(&config);
+        for _ in 0..=config.paper_qualification_min_evaluations {
+            super::super::record_completed_evaluation(&state, &config, None, now_ts(), now_ts())
+                .await;
+        }
+        {
+            let current = state.0.lock().await;
+            let window = &current.paper_qualification;
+            assert_eq!(window.build_revision, revision);
+            assert_eq!(window.evaluation_count_at_start, 35_001);
+            assert_eq!(
+                window.observed_evaluations,
+                config.paper_qualification_min_evaluations
+            );
+            assert!(!window.is_qualified(&revision, now_ts(), policy));
+        }
+
+        let exit = |asset| {
+            staged_overlay_order(asset, OverlayActionKind::Exit, RegimeOverlayMode::Live, 1)
+        };
+        for (index, asset) in OFF_BOOK.iter().enumerate() {
+            let outcome = execute(&client, &exit(asset), &state, &config, None).await;
+            assert!(
+                matches!(outcome, ExecutionOutcome::Paper { .. }),
+                "{asset} is one of the intents the window needs: {outcome:?}"
+            );
+            assert_eq!(
+                state
+                    .0
+                    .lock()
+                    .await
+                    .paper_qualification
+                    .is_qualified(&revision, now_ts(), policy),
+                index == OFF_BOOK.len() - 1,
+                "{asset}"
+            );
+        }
+        assert_eq!(order_posts(&server).await, 0);
+
+        let outcome = execute(&client, &exit("BTC"), &state, &config, None).await;
+        assert!(
+            matches!(&outcome, ExecutionOutcome::Placed { order_id, .. } if order_id == "fixture-order"),
+            "{outcome:?}"
+        );
         assert_eq!(order_posts(&server).await, 1);
         server.verify().await;
     }
@@ -2263,12 +2329,12 @@ mod tests {
         server.verify().await;
     }
 
-    /// ZEC/USDT on 29 Dec 2026, about $845.
+    /// Fixture price of ZEC/USDT.
     const ZEC_PRICE: f64 = 845.0;
 
     /// OctoBot on bitget holding 1000 USDT, ZEC priced at 845 with an
     /// activated ZEC/USDT market, and Bitget's public ZEC/USDT symbol rules
-    /// (29 Dec 2026) served by the same loopback mock. Its order endpoint
+    /// served by the same loopback mock. Its order endpoint
     /// answers `order_reply` and must be called `expected_orders` times.
     async fn mount_bitget_zec(
         server: &MockServer,
@@ -2432,10 +2498,9 @@ mod tests {
             .count()
     }
 
-    /// Regression, 29 Dec 2026: the overlay re-bought $2.21 of ZEC/USDT on
-    /// bitget. OctoBot rounded it to 0.002 ZEC (1.69 USDT), Bitget refused it
-    /// (45110), and OctoBot reported a 1 USDT minimum, so larger re-entries
-    /// kept being sent. Gail now holds it before calling OctoBot.
+    /// Regression: OctoBot rounds a small re-entry down, Bitget refuses it
+    /// (45110), and OctoBot reports a minimum of 1 USDT, so larger re-entries
+    /// would keep being sent. Gail holds it before calling OctoBot.
     #[tokio::test]
     async fn a_bitget_reentry_below_the_venue_minimum_is_held_without_calling_octobot() {
         let server = MockServer::start().await;
@@ -3307,8 +3372,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_excluded_holding_is_left_alone_and_reported_as_excluded() {
-        // 4 Dec 2026: the owner bought ZEC by hand while it was below its
-        // 50-day SMA; the overlay queued it for exit in $60 chunks.
+        // A coin bought by hand while its signal is off.
         let server = MockServer::start().await;
         let storage = tempfile::tempdir().unwrap();
         let config = excluding_config(&server, &storage, RegimeOverlayMode::Live, &["zec"]);

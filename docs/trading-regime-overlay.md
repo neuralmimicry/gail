@@ -7,8 +7,8 @@ between the coin and USDT with one rule:
 > 50-day simple moving average. Otherwise hold USDT.
 
 Gail evaluates the rule after each daily close and acts after that close, so
-the position takes effect for the next day. Per-trade signals have shown no
-edge after costs. This overlay is the main lever on USDT return.
+the position takes effect for the next day. It acts on the whole book, not on
+single trades.
 
 It is **off by default**. When it is enabled it starts in **paper** mode:
 its own exits and re-entries are recorded as paper intents and never reach
@@ -25,97 +25,52 @@ execution bookkeeping, status and metrics).
 |---|---|
 | `close_above_sma` (default) | `on` when the newest completed close is strictly above the mean of the last `lookback_days` completed closes, that close included. Equal to the mean is `off`. |
 | `tsmom` | `on` when the close divided by the close `lookback_days` bars earlier, minus 1, is strictly above 0. It needs `lookback_days + 1` bars. |
-| Daily close | A Bitget `1day` bar closes at 16:00 UTC (midnight UTC+8). These are the bars the research used. A Binance `1d` bar closes at 00:00 UTC. |
+| Daily close | A Bitget `1day` bar closes at 16:00 UTC (midnight UTC+8). A Binance `1d` bar closes at 00:00 UTC. |
 | Day in progress | Never used. Both venues return today's unfinished candle as the newest row, and Gail drops every bar whose close time is still in the future. |
-| `unknown` | No action. This happens with fewer consecutive completed bars than the rule needs, a missing day in the series (the run restarts after a gap, as the research's moving average did), a newest bar more than 30 h old (one day plus 6 h of publication slack), or a failed download. |
-| Hysteresis | None. The research rule had none. |
-| `cadence: weekly` | Gail uses the bar that closes on a Monday (UTC), so the signal can change at most once a week. The research also tested this variant. |
+| `unknown` | No action. This happens with fewer consecutive completed bars than the rule needs, a missing day in the series (the run restarts after a gap), a newest bar more than 30 h old (one day plus 6 h of publication slack), or a failed download. |
+| Hysteresis | None. |
+| `cadence: weekly` | Gail uses the bar that closes on a Monday (UTC), so the signal can change at most once a week. |
 
-## Evidence
+## Testing the rule
 
-**Source.** The research used public Bitget daily bars from 2019 to 1 Dec
-2026, kept on qc01 in
-`/home/srv-archive/gail-edge-research-20261201/regime/` (`regime.py`,
-`regime_out.txt`, `regime_yearly.txt`).
+Test the rule on your own data before you enable it live, and keep these
+conditions:
 
-**Method.**
-
-- The rules were fixed in advance. There was no parameter search.
-- A signal uses closes up to day t and sets the position for day t+1.
-- Each switch costs 15 bps of the notional switched, or 30 bps for a round
-  trip. This is the measured cost.
-- Closes from 1 Oct 2026 onwards are a holdout. They were reported but never
-  used to choose anything.
-
-**Per coin, daily rebalance, 50-day SMA against buy-and-hold.**
-
-| Coins | Better CAGR | Smaller max drawdown | Better holdout (Oct-Nov 2026) |
-|---|---|---|---|
-| 20 coins with at least 2 years of history | 18 / 20 | 18 / 20 | 20 / 20 |
-| All 24 symbols | 21 / 24 | 21 / 24 | 23 / 24 |
-
-Across the 24 symbols, the median research-period CAGR was +20.0 % with the
-rule and −16.0 % with buy-and-hold. The median holdout return was −16.1 %
-with the rule and −38.6 % with buy-and-hold.
-
-**Gail's own book.** These figures use the 1 Dec 2026 value weights without
-PUFFER, over a research window from 18 Nov 2023 to 30 Sep 2026.
-
-| Strategy | Research CAGR | Max drawdown | Months positive | Holdout |
-|---|---|---|---|---|
-| Buy and hold | +25.2 % | −72.9 % | 54 % | −34.8 % |
-| 50-day SMA, daily | +44.5 % | −38.6 % | 43 % | −15.0 % |
-| 50-day SMA, weekly | +42.6 % | −51.5 % | 40 % | −14.4 % |
-| 30-day momentum, daily | +42.3 % | −51.8 % | 49 % | −17.2 % |
-
-**In dollars.** On the 30 Sep 2026 close the book was worth $341.87. With the
-rule switched on from 1 Oct it would have ended 1 Dec 2026 at **$302.61**.
-Buy-and-hold ended at **$223.48**. The rule made 18 switches in that period.
-
-**Calendar years for the book.**
-
-| Year | Buy and hold | 50-day SMA |
-|---|---|---|
-| 2023 | +39 % | +37 % |
-| 2024 | +162 % | +78 % |
-| 2025 | −40 % | +7 % |
-| 2026 (to 1 Dec) | −43 % | −7 % |
+- Fix the rule and its parameters in advance. Do not search for the best ones.
+- Use closes up to day t for the signal, and set the position for day t+1.
+- Charge fees and slippage on the notional of every switch.
+- Hold back the most recent period, report it, and never use it to choose
+  anything.
+- Compare with holding the same coins, on return and on drawdown.
 
 ## Risks and limitations
 
 - **Whipsaw in V-shaped recoveries.** The rule sells into a sharp fall and
   buys back only after the close has recovered above a 50-day average. A fast
-  V-shaped recovery is missed and costs two switches. In 2024 the book made
-  +78 % with the rule against +162 % with buy-and-hold. Each coin switched
-  about 18 to 32 times a year, so expect roughly one round trip a month per
-  coin in choppy markets, at about 30 bps each.
-- **Fewer positive months.** The book had positive months 43 % of the time
-  with the rule, against 54 % with buy-and-hold. The rule beat buy-and-hold in
-  only about 40 % of individual months. The gain comes from avoiding large
-  drawdowns, not from winning most months. Several flat or slightly negative
-  months in a row are expected, and are not a malfunction.
-- **Survivorship bias.** The 24 symbols are coins Gail holds or has held, and
-  every one still trades on Bitget. Coins that were delisted or went to zero
-  are missing, and the book weights are today's holdings. Real results are
-  likely to be worse than the back-test.
-- **Short holdout.** The untouched holdout covers only October and November
-  2026. That is two months, in one falling market. A 20 / 20 result in a
-  single regime is weak evidence for how the rule behaves in a rising or
-  sideways market.
+  V-shaped recovery is missed and costs two switches. Choppy markets cause
+  repeated round trips, each paying fees and slippage twice.
+- **Uneven months.** A trend filter aims to avoid large drawdowns, not to win
+  every month. Several flat or slightly negative months in a row are possible,
+  and are not a malfunction.
+- **Survivorship bias.** A test on coins that still trade leaves out coins that
+  were delisted or went to zero. Real results are likely to be worse than such
+  a back-test.
+- **Short holdouts.** A holdout of a few months covers one market regime. It is
+  weak evidence for how the rule behaves in another.
 - **No protection within a day.** The rule acts once a day, after the close.
   An intraday crash is fully absorbed until that close.
-- **Correlated switches.** Crypto coins move together. On 1 Dec 2026 every
-  holding was below its 50-day SMA, so the first live cycle sells the whole
-  book (see below). Exposure therefore moves in large steps.
-- **Costs and venue differences.** Gail models 10 bps of fees plus 12 bps of
-  slippage per side, close to the 15 bps used in the research. Bitget and
-  Binance daily closes are 8 hours apart, so a coin can be `on` on one venue
-  and `off` on the other near the threshold. Gail uses the venue that holds
-  the coin, falling back to the other.
+- **Correlated switches.** Crypto coins move together. If every holding is below
+  its average when the overlay goes live, the first cycle sells the whole book.
+  Exposure therefore moves in large steps.
+- **Costs and venue differences.** Gail models fees and slippage per side
+  (`estimated_fee_bps`, `estimated_slippage_bps`). Bitget and Binance daily
+  closes are 8 hours apart, so a coin can be `on` on one venue and `off` on the
+  other near the threshold. Gail uses the venue that holds the coin, falling
+  back to the other.
 - **Live re-entry needs the backtest gate.** The exemption covers exits only.
-  While the backtest-profitability gate is closed, as it was on 1 Dec 2026, a
-  live overlay sells `off` coins but records re-entries as paper intents. The
-  book then drifts towards USDT until the gate opens or an operator acts.
+  While the backtest-profitability gate is closed, a live overlay sells `off`
+  coins but records re-entries as paper intents. The book then drifts towards
+  USDT until the gate opens or an operator acts.
 
 ## How it works in Gail
 
@@ -161,9 +116,8 @@ Buy-and-hold ended at **$223.48**. The rule made 18 switches in that period.
      venue's step at the order price and holds the order when that quantity
      is zero, below the venue's minimum quantity, or costs less than the
      largest of the venue's published minimum cost, its minimum quantity at
-     the price, and `trading.venue_min_order_cost_usd` (Bitget 10 USDT; on
-     29 Dec 2026 Bitget refused a $2.21 ZEC re-entry that OctoBot had rounded
-     to 0.002 ZEC, 1.69 USDT, although it publishes a 1 USDT minimum). The
+     the price, and `trading.venue_min_order_cost_usd` (Bitget 10 USDT,
+     a safety floor above the minimum it publishes). The
      held order never reaches OctoBot and is logged once, at info
      (`checked_by: "gail"`). OctoBot checks the minimum too (overlay patch
      0050) and refuses an order below it with HTTP 422 and
@@ -201,9 +155,8 @@ Buy-and-hold ended at **$223.48**. The rule made 18 switches in that period.
      sleeves together, each coin re-buys that share of its sleeve
      (`reentry_scale` in the status). Every open exit record claims its
      share, `off` ones too, so the coin that turns back on first cannot
-     spend the cash the other sleeves need. On 23 Dec 2026, $428 of sleeves
-     (ZEC $210) stood against $180 of USDT: ZEC alone would have taken the
-     whole book.
+     spend the cash the other sleeves need. For example, with $400 of open
+     sleeves and $200 of USDT, each coin re-buys half of its sleeve.
    - The share stays the same as stages fill, because bought value moves
      from cash to the coin. The record is retired on the full sleeve, so a
      sleeve restored only in part waits for cash.
@@ -261,20 +214,18 @@ Buy-and-hold ended at **$223.48**. The rule made 18 switches in that period.
 ## Leaving coins alone
 
 `excluded_assets` names coins the overlay must not trade, such as a coin the
-owner bought by hand. On 4 Dec 2026 the owner bought about $212 of ZEC on the
-exchange website while ZEC was below its 50-day SMA. The overlay picked the
-new holding up at once and queued the whole position for exit in $60 orders,
-which would have undone the owner's decision.
+operator bought by hand. Without an exclusion, the overlay picks up a new `off`
+holding at once and queues it for exit, which undoes the operator's decision.
 
 For an excluded coin:
 
 - no exit and no re-entry order is planned, in either mode;
 - an overlay order already planned for it is dropped at execution
-  (`overlay exit of ZEC dropped: ZEC is excluded from the regime overlay`).
+  (`overlay exit of ABC dropped: ABC is excluded from the regime overlay`).
   It never reaches OctoBot and never counts as a paper intent for paper
   qualification;
 - an exit record it had is dropped at the next review or refresh, with a log
-  line (`ZEC: excluded from the overlay; dropped its exit record …`);
+  line (`ABC: excluded from the overlay; dropped its exit record …`);
 - its signal is still evaluated and shown;
 - `/v1/trading/status` shows it with `state: excluded`, its regime in
   `signal`, `excluded: true` and `excluded_reason`, and no `pending` order.
@@ -297,8 +248,8 @@ What it does not change:
 - Limits, order sizes, gates, `mode` and the other coins are unchanged. With
   the list empty (the default) the overlay behaves exactly as before.
 
-**Codes.** Base-asset codes such as `ZEC`, in any case: 1-32 letters or
-digits, at most 64 of them. A pair such as `ZEC/USDT` is not a code. In the
+**Codes.** Base-asset codes such as `ABC`, in any case: 1-32 letters or
+digits, at most 64 of them. A pair such as `ABC/USDT` is not a code. In the
 configuration, an invalid entry is ignored and reported in `config_errors`,
 and the overlay falls back to `mode: paper`, so a mistyped exclusion can never
 let it sell that coin live. Blank entries are skipped.
@@ -309,7 +260,7 @@ let it sell that coin live. Blank entries are skipped.
 trading:
   quantitative:
     regime_overlay:
-      excluded_assets: [ZEC]
+      excluded_assets: [ABC]
 ```
 
 The configured list is part of the trading configuration, so changing it opens
@@ -337,7 +288,7 @@ settings (`trading` scope and, when `admin_client_ids` is set, an admin client).
 ```bash
 # TOKEN: a trading-admin bearer token; GAIL: the Gail base URL.
 curl -fsS -H "Authorization: Bearer $TOKEN" "$GAIL/v1/trading/config" \
-  | jq '(.overrides // {}) | .regime_overlay_excluded_assets = ["ZEC"]' > overrides.json
+  | jq '(.overrides // {}) | .regime_overlay_excluded_assets = ["ABC"]' > overrides.json
 curl -fsS -X POST -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' --data @overrides.json \
   "$GAIL/v1/trading/config"
@@ -349,8 +300,19 @@ Live orders, from the overlay or from signals, need a paper-qualified build.
 The current build fingerprint needs `paper_qualification_min_evaluations`
 (100) evaluations and `paper_qualification_min_validated_intents` (5) distinct
 validated paper intents. The fingerprint covers the build revision, the
-decision-affecting model fingerprint and the trading configuration. The window
-opens, or resets for a new fingerprint, only when a paper intent is observed.
+decision-affecting model fingerprint and the trading configuration.
+
+The window opens at the first evaluation a new fingerprint completes. That
+evaluation is the start of the count, and each later one adds to it, whether or
+not it produces a paper intent. A cycle that stops early, for example for lack
+of fresh market data, is not a completed evaluation. The counts are kept across
+restarts of the same build, and nothing carries over to another fingerprint,
+including a return to an earlier build.
+
+Evaluations alone never qualify a build. Qualification is granted when a paper
+intent is observed and both counts are met, and it lasts
+`paper_qualification_validity_seconds` (7 days). The first evaluation completed
+after it expires opens an empty window that needs both counts again in full.
 
 With `paper_intents_qualify: true` (the default), an overlay order recorded as
 a paper intent counts towards that window:
@@ -363,10 +325,9 @@ a paper intent counts towards that window:
 **Why.** Paper qualification verifies that this build's decision and execution
 pipeline reaches a valid order end to end. Overlay orders go through the same
 `execute_if_warranted` gates as signal orders. Without them, a build whose
-signal path holds on every evaluation never records a paper intent. That
-happened on 2 Dec 2026, in a bearish market. The window never opens, so live
-permission can never be granted, not even for the overlay exits that the
-research supports.
+signal path holds on every evaluation never records a paper intent. Its window
+opens and its evaluations count, but the distinct intents never arrive, so live
+permission can never be granted, not even for overlay exits.
 
 **Gates before the paper stage.**
 
@@ -378,7 +339,7 @@ research supports.
 | Net edge before repricing | yes | **no** |
 | Buy rerouting and asset exclusions (buys only) | yes | yes (re-entries) |
 | Free balance, venue rerouting, 99 % sell cap | yes | yes |
-| Minimum order | yes | yes |
+| Minimum order, Gail's and the venue's | yes | yes |
 | Fresh repricing snapshot, its age, a reference price, adverse drift within `max_reprice_drift_bps` | yes | yes |
 | Net edge after repricing | yes | **no** |
 | Duplicate key | `BUY\|pair` or `SELL\|venue\|pair` | `regime_<kind>\|venue\|pair\|stage` |
@@ -401,8 +362,13 @@ therefore covers exactly the gates that an overlay order faces live.
   instead. As with signal intents, a key counts again after its lease has
   expired. A duplicate still updates the evaluation count, so a window that
   has reached its evaluations is recognised at the next observation.
+- An order below the venue's own minimum size never counts: the venue would
+  refuse it. The overlay still records it, with `below_venue_minimum`.
 - Exits and re-entries both count.
-- The evidence is shared with signal intents for the same fingerprint.
+- The evidence is shared with signal intents, and with decisions that the
+  advisor gate stopped ([gated shadows](trading-effectiveness.md#the-advisor-risk-gate)),
+  for the same fingerprint. `paper_qualification_require_ungated_intent: true`
+  also demands one signal intent that no gate stopped.
   Changing any overlay setting, `mode` included, opens a fresh window.
 
 **What does not change.** Operator permission
@@ -432,17 +398,19 @@ count signal intents only, as before.
 **How long it takes.**
 
 - **`mode: paper`.** A paper exit runs to completion once and is not
-  repeated. On 2 Dec 2026 all eight `off` holdings had already completed
-  their paper exits. A paper-mode overlay therefore adds no new evidence
-  until a coin switches, a new holding turns `off`, or an exited coin is
-  re-entered.
+  repeated. A paper-mode overlay therefore adds no new evidence until a coin
+  switches, a new holding turns `off`, or an exited coin is re-entered.
 - **`mode: live`.** Until the build qualifies, each overlay order is held back
-  as a paper intent and its asset retries every 30 minutes. With eight `off`
-  holdings, the first overlay review records eight distinct intents, more
-  than the five needed. At about 3 minutes per evaluation, 100 evaluations
-  take about 5 hours. The first retry after that qualifies the build, and the
-  remaining orders of that review go live through the auto gate. Expect
-  about 5 to 6 hours from the first overlay review after the deployment.
+  as a paper intent and its asset retries every 30 minutes. The window needs
+  `paper_qualification_min_evaluations` evaluations after the build's first,
+  one every `evaluation_interval_seconds`: with 100 evaluations and an interval
+  of 900 s, about 25 hours from the deployment. The first intent or retry after
+  that qualifies the build if enough distinct intents were seen, and the
+  remaining orders of that review go live through the auto gate.
+- **A build that holds for longer than that.** The evaluations are already
+  there, so the distinct intents decide: with a minimum of 5, the first four
+  only count, the fifth qualifies the build and is itself still a paper intent,
+  and later orders go live through the auto gate.
 
 ## Configuration
 
@@ -588,35 +556,3 @@ quantitative settings keep their defaults when they are omitted.
   configuration and the state file. Builds before `excluded_assets` also
   ignore it and the `regime_overlay_excluded_assets` override, so after such
   a rollback the overlay manages, and may exit, excluded coins again.
-
-## First live cycle on 1 Dec 2026
-
-This was computed from the public Bitget daily bars (latest completed close
-2026-12-01 16:00 UTC) and the read-only portfolio at 22:28 UTC, with the
-default configuration (`close_above_sma`, 50, daily, `exit_order_max_usd` 60,
-minimum order $1).
-
-All eight holdings worth at least $1 were `off`. Binance agreed for each one;
-PUFFER is not listed there. BTC, held only as dust, was `off` as well.
-
-| Asset | Holding | Close | 50-day SMA | First exit order |
-|---|---|---|---|---|
-| SOL | $57.32 | 73.45 | 87.94 | $57.32 (about $56.74 after the 99 % sell cap) |
-| SUI | $37.99 | 0.6808 | 0.8375 | $37.99 |
-| XRP | $35.61 | 0.9568 | 1.1404 | $35.61 |
-| ETH | $19.38 | 1,699.49 | 2,093.34 | $19.38 |
-| ADA | $18.42 | 0.1512 | 0.1823 | $18.42 |
-| BNB | $15.30 | 563.08 | 660.47 | about $11.8 on Bitget, then about $3.3 on Binance in the next review |
-| PUFFER | $10.52 | 0.01867 | 0.02672 | $10.52 |
-| DOGE | $1.12 | 0.05929 | 0.06937 | $1.12 |
-
-In total, about $195.6 of coins would be sold to USDT, almost all of it in one
-review, at about $0.3 per side in modelled costs. With
-`exit_order_max_usd: 25` instead, the sales would be staged as follows:
-
-- SOL: $25, $25, then the rest;
-- SUI: $25, then the rest;
-- XRP: $25, then the rest;
-- every other holding: one order.
-
-In paper mode, all of this is logged as paper intents only.

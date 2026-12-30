@@ -183,6 +183,12 @@ pub struct MarketHistoricalFeatures {
     pub volatility_pct: Option<f64>,
     pub drawdown_pct: Option<f64>,
     pub volume_ratio_short_long: Option<f64>,
+    /// [`Self::volatility_pct`] over the last day instead of the long window.
+    /// Not shown to advisors or models; the risk gate and the reversal shadow
+    /// arms read it.
+    pub volatility_day_pct: Option<f64>,
+    /// Price change over the last four hours, for the reversal shadow arms.
+    pub momentum_four_hour_pct: Option<f64>,
 }
 
 impl MarketHistoricalFeatures {
@@ -1131,6 +1137,11 @@ fn compute_features(
         volatility_pct,
         drawdown_pct,
         volume_ratio_short_long,
+        volatility_day_pct: realized_volatility_pct(window_slice(samples, anchor_ts, 86_400.0)),
+        momentum_four_hour_pct: {
+            let window = window_slice(samples, anchor_ts, 4.0 * 3_600.0);
+            window_change_pct(window).filter(|_| window_covers(window, anchor_ts, 4.0 * 3_600.0))
+        },
     })
 }
 

@@ -37,14 +37,13 @@ rows, and the change requests a fresh history bootstrap.
 
 ## Market coverage and comparable statistics
 
-The 1 December 2026 discovery and pruning scorecards showed five input defects.
-None of the fixes below changes a threshold, gate, horizon, cost assumption,
-risk limit or the live/paper setting.
+These rules keep market inputs comparable. None of them changes a threshold,
+gate, horizon, cost assumption, risk limit or the live/paper setting.
 
 **Venue 24h statistics.** OctoBot's `/api/market/ticker` returns a mark price
 only, and its dashboard graph has 24h statistics only for the pairs it watches.
-Every other scored market had a null 24h change and volume, so its opportunity
-score collapsed to 0.003-0.09. Gail now reads each venue's public bulk ticker
+Every other scored market would have a null 24h change and volume, and so an
+opportunity score near zero. Gail therefore reads each venue's public bulk ticker
 once per `trading.venue_ticker_refresh_seconds`, default 300 (Binance
 `/api/v3/ticker/24hr?type=MINI`, about 1 MB, and Bitget
 `/api/v2/spot/market/tickers`, about 1.2 MB; unauthenticated, read-only). The tickers fill only the 24h change, base and quote volume, high
@@ -58,9 +57,9 @@ stay missing as before. The decision, discovery and pruning logs carry a
 `venue_statistics` summary (`filled`, `not_listed`, `stale`, `price_mismatch`,
 `venue_unavailable`, `unsupported_venue`).
 
-**Quote-currency volume.** `volume_24h` is base-asset volume: about 4,868 for
-BTC and 85.5 billion for SHIB on 1 December. Every place that ranks, scores or
-compares liquidity now uses `MarketSnapshot::quote_volume_24h()`: the venue's
+**Quote-currency volume.** `volume_24h` is base-asset volume, so its size
+depends on the coin's unit price and cannot be compared between coins. Every
+place that ranks, scores or compares liquidity uses `MarketSnapshot::quote_volume_24h()`: the venue's
 or candles' exact quote volume, else base volume at the current price. That
 covers market and composite scores, the market-evidence liquidity term, the
 advisory row ranking and prompt (`quote_vol24h=`), the quant liquidity input and
@@ -78,16 +77,12 @@ absolute volume divided by a constant. It uses the row's relative volume when
 present and is otherwise neutral, with the lake's short/long volume ratio
 blended in as before.
 
-**History window coverage.** XRP's `history_momentum_long_pct` of -35.4 % and
-`history_drawdown_pct` of -38.3 % next to a +3.47 % day were not corrupt. The
-bitget and binance series agree with each other and with the venue: XRP fell
-from about 1.47 on 2 October to about 0.95 on 1 December. XRP was one of only
-eight symbols in the build bootstrap (`market_datalake_bootstrap_symbol_limit`
-is 8 in production), so it had 300 days of history. ADA, BTC and the rest had
-only about 21 hours of live samples, and their "60-day" momentum and drawdown
-were computed over those 21 hours. A windowed momentum, and the drawdown from
-the long-window peak, are now reported only when the samples in the window
-reach back over at least 90 % of it; otherwise they are `null`. Realised
+**History window coverage.** Only the first
+`market_datalake_bootstrap_symbol_limit` symbols get a long history at build
+time. Every other symbol starts with the hours of live samples Gail has seen,
+and a "60-day" momentum computed over a few hours would mislead. A windowed
+momentum, and the drawdown from the long-window peak, are therefore reported
+only when the samples in the window reach back over at least 90 % of it; otherwise they are `null`. Realised
 volatility and the short/long volume ratio do not depend on the span and are
 still reported. `MarketHistoricalFeatures.span_seconds` (scorecard
 `history_span_hours`) shows how far back the history reaches. The same features
@@ -95,13 +90,10 @@ feed native replay, so replay frames before a window is covered no longer carry
 that window's momentum either. Long-window features for a symbol appear once
 its lake history spans 54 days, or after a bootstrap that includes it.
 
-**Discovery universe.** Discovery scored OctoBot's rolling scan: a 20-symbol
-window that walks each venue's listing alphabetically and is shared with the
-evaluation cycle, so on 1 December the only newcomers were TMFB, TAO, THETA,
-TOWNS, TNSR, THE and TLM. Every holding was also merged in, and dust holdings
-below the buy floor were admitted for a possible top-up. Because they had lake
-history and the newcomers had none, 13 of the 20 "non-portfolio" scorecards
-were holdings. Discovery now ranks OctoBot's listed spot universe by venue
+**Discovery universe.** OctoBot's rolling scan is a 20-symbol window that walks
+each venue's listing alphabetically and is shared with the evaluation cycle, so
+it says nothing about liquidity, and merging in every holding would crowd out
+new markets. Discovery therefore ranks OctoBot's listed spot universe by venue
 quote volume, keeps the most liquid pairs Gail does not hold (one venue per base
 asset, at most `token_discovery_snapshot_limit`, never more than OctoBot's
 20-snapshot cap) and fetches them from OctoBot as explicit targets. Stablecoin
@@ -115,13 +107,11 @@ tickers, discovery falls back to the rolling scan. The log line reads
 `universe_source` (`venue_quote_volume` or `rolling_scan`).
 
 **Adviser replies without a target.** The advisory schema allows
-`"target_symbol": null` only for a hold. `gail-inhouse:latest` omitted the key
-on 237 of its 310 holds in the six hours to 21:10 UTC on 1 December (`qwen3.5:9b` on
-41 of 545). Each was a complete, valid hold, but it was counted as
-`incomplete_json` and as an adviser failure, which halved round coverage and
-raised the adaptive confidence threshold from 0.70 to 0.75. An omitted
-`target_symbol` on a literal `"hold"` now means `null`. Buy and sell replies
-must still include the key.
+`"target_symbol": null` only for a hold, and some models omit the key instead.
+Such a reply is a complete, valid hold. Counting it as `incomplete_json` and as
+an adviser failure would lower round coverage and raise the adaptive confidence
+threshold. An omitted `target_symbol` on a literal `"hold"` therefore means
+`null`. Buy and sell replies must still include the key.
 
 A partial bootstrap persists successful rows but remains failed/retryable until
 every requested venue/symbol/timeframe has returned nonempty history. This
@@ -156,43 +146,33 @@ deployment YAML. Operators should review and
 back up the complete overrides before selectively clearing a drifted field
 through the administrator-only configuration API.
 
-The 29 October audit found declared capacity 40 versus persisted capacity 4,
-with 11 open positions; declared confidence 0.65 versus persisted 0.77; and
-declared maximum notional 25 versus persisted 28.5. These are concrete policy
-differences, not evidence that markets offered no opportunities. The latest
-retained native validation selected cash and did not qualify. Fixing data or
-policy does not make that result profitable or replace clean paper evidence.
+An override persisted long ago can differ from the declared limits. Such a
+difference is a policy setting, not evidence about market opportunities. Fixing
+data or policy does not make a strategy profitable or replace clean paper
+evidence.
 
 ## Crypto-only universe: tokenized stocks and ETFs
 
-Gail is a crypto spot trader. On 2 December 2026 at 01:57 UTC the first
-venue-ranked discovery review put six Bitget pairs at the top: RSOXL, RAMD,
-RANT, RMU, RAVGO and RNVDA, all `/USDT`. They are Bitget's tokenized stocks
-(RSOXL tracks a 3x leveraged semiconductor ETF). Bitget reported $5.7-21.8
-billion of 24h quote volume for them, against about $0.26 billion for BTC/USDT.
-Quant-shadow targets had also included Binance's tokenized ETF TQQQB and the
-stablecoin pairs TUSD and RLUSD, because `evaluate_universe` had no stablecoin
-filter. Until this change the only defence was a runtime `target_currencies`
-allowlist of 61 crypto symbols.
+Gail is a crypto spot trader. Both venues also list tokenized stocks and ETFs,
+and their reported 24h quote volume can put them at the top of a ranking by
+volume. The universe therefore excludes them, and stablecoin pairs, by rule.
 
 **Identification.** OctoBot (ccxt) shows these pairs in the same upper-case
 form as crypto, so neither the symbol nor the ticker can tell them apart. Each
 venue's public listing metadata can:
 
-| Venue | Source (public, unauthenticated) | Tokenized equity when | 2 Dec 2026 |
-| --- | --- | --- | --- |
-| Bitget | `GET https://api.bitget.com/api/v2/spot/public/symbols` | `areaSymbol` is `"yes"` and the case-preserved `baseCoin` has a lower-case prefix (`rNVDA`, `rSOXL`, pre-IPO `preSPCX`) | 3,093 of 3,657 pairs |
-| Binance | `GET https://www.binance.com/bapi/asset/v2/public/asset-service/product/get-products` | the product's `tags` include `bStocks` (`NVDAB`, "NVIDIA (bStocks)") | 122 pairs |
+| Venue | Source (public, unauthenticated) | Tokenized equity when |
+| --- | --- | --- |
+| Bitget | `GET https://api.bitget.com/api/v2/spot/public/symbols` | `areaSymbol` is `"yes"` and the case-preserved `baseCoin` has a lower-case prefix (`rNVDA`, `rSOXL`, pre-IPO `preSPCX`) |
+| Binance | `GET https://www.binance.com/bapi/asset/v2/public/asset-service/product/get-products` | the product's `tags` include `bStocks` (`NVDAB`, "NVIDIA (bStocks)") |
 
 Neither signal works alone. On Bitget, `areaSymbol: "yes"` also marks the
 crypto coins PI and SOPH, the USDGO stablecoin and fiat pairs. On Binance,
-`/api/v3/exchangeInfo` has no asset class: the 122 bStocks are exactly its
-undocumented `TRD_GRP_261` permission group, and their `*B` suffix also ends
-BNB, ARB and SHIB. On the day, no listed crypto base collided with a stock
-base on either venue, and no crypto base matched the leveraged-token pattern.
-FRAX is not a dollar stablecoin on Binance today (it is listed as "Frax
-Finance", tagged `defi`, at $0.19), so it is not excluded. TUSD and RLUSD were already stablecoins
-to `is_stablecoin`; the quant universe now applies that filter too.
+`/api/v3/exchangeInfo` has no asset class: the bStocks are in its undocumented
+`TRD_GRP_261` permission group, and their `*B` suffix also ends BNB, ARB and
+SHIB. FRAX on Binance is the governance token "Frax Finance", tagged `defi`,
+not a dollar stablecoin, so it is not excluded. The quant universe applies the
+`is_stablecoin` filter as well.
 
 **Never buy one.** One exclusion set covers the configured denylist, the
 venue-identified tokenized stocks and ETFs, leveraged tokens, and every venue
@@ -219,11 +199,8 @@ Sells are not affected. A held excluded asset leaves the evaluation universe,
 but portfolio pruning and the regime overlay still review it and can sell it.
 Venue tickers whose quote volume breaks the bound still fill a snapshot's 24h
 change, high and low, but not its volumes, so the figure cannot inflate a
-liquidity score. On 2 December no non-stablecoin pair on either venue exceeded
-BTC/USDT's volume (ETH/USDT on Bitget was 0.81x; Binance's USDC/USDT was
-1.28x), while 250 Bitget stock pairs reported more than 2x, up to 91x. The bound
-alone would not stop Binance's bStocks, which report plausible volume (NVDAB
-about 4 % of BTC), so the metadata is the primary control.
+liquidity score. The bound alone would not stop a tokenized stock that reports
+a plausible volume, so the metadata is the primary control.
 
 **Logs.** The decision log and discovery logs carry `excluded_markets` (counts
 by reason: `denylisted`, `tokenized_equity`, `leveraged_token`,

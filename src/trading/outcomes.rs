@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use super::{octobot::MarketSnapshot, state::TradeAction};
+use super::{octobot::MarketSnapshot, regime_tags::RegimeTags, state::TradeAction};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -29,6 +29,30 @@ pub struct TradeMarkout {
     pub regime: String,
     pub gross_directional_return_bps: Option<f64>,
     pub net_directional_return_bps: Option<f64>,
+    /// Where the intent came from ([`super::evidence`]); empty for orders
+    /// placed before this was recorded, all of them live signals.
+    pub source: String,
+    pub regime_tags: RegimeTags,
+    /// Percentile the calibrated advisor risk gate compared, if it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_percentile: Option<f64>,
+    /// Why the advisor gate stopped the intent (gated shadows only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_reason: Option<String>,
+    /// How the intent travelled to the point of being sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<ExecutionPath>,
+}
+
+/// Execution-path measurements of one intent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExecutionPath {
+    /// Age of the decision when it was ready to send.
+    pub decision_age_seconds: f64,
+    /// Price move against the intent between decision and repricing.
+    pub adverse_drift_bps: f64,
+    pub round_trip_cost_bps: f64,
 }
 
 impl Default for TradeMarkout {
@@ -48,6 +72,11 @@ impl Default for TradeMarkout {
             regime: "unknown".to_string(),
             gross_directional_return_bps: None,
             net_directional_return_bps: None,
+            source: String::new(),
+            regime_tags: RegimeTags::default(),
+            gate_percentile: None,
+            gate_reason: None,
+            path: None,
         }
     }
 }
