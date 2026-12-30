@@ -2541,7 +2541,7 @@ mod tests {
                 let mut state = RegimeOverlayState::default();
                 state.apply_evaluation("ZEC", None, off_evaluation(), None, T0);
                 state.apply_evaluation("SOL", None, off_evaluation(), None, T0);
-                let holdings = vec![zec(3.0, 70.7), sol(0.8, 71.25)];
+                let holdings = vec![zec(4.0, 50.0), sol(0.8, 71.25)];
 
                 let events = state.sync_exit_records(&holdings, &config, &limits(), T0);
                 assert_eq!(events.len(), 1, "{events:?}");
@@ -2568,12 +2568,12 @@ mod tests {
         let config = excluding(RegimeOverlayMode::Live, &["zec"]);
         let mut state = RegimeOverlayState::default();
         state.apply_evaluation("ZEC", None, off_evaluation(), None, T0);
-        let held = [zec(3.0, 70.7)]; // $212.10
+        let held = [zec(4.0, 50.0)]; // $200
         state.sync_exit_records(&held, &managed, &limits(), T0);
         assert!(state.assets["ZEC"].exit.is_some());
         // One exit stage completed before the coin was excluded.
-        state.record_execution("ZEC", OverlayActionKind::Exit, 25.0, 70.7, false, T0);
-        let held = [zec(3.0 - 25.0 / 70.7, 70.7)];
+        state.record_execution("ZEC", OverlayActionKind::Exit, 25.0, 50.0, false, T0);
+        let held = [zec(3.5, 50.0)];
         assert_eq!(
             state.plan_actions(&held, &managed, &limits())[0].stage,
             2,
@@ -2597,7 +2597,7 @@ mod tests {
         state.assets.get_mut("ZEC").unwrap().exit = Some(RegimeExitRecord {
             mode: "live".into(),
             exchange: "binance".into(),
-            pre_exit_value_usd: 212.1,
+            pre_exit_value_usd: 200.0,
             ..RegimeExitRecord::default()
         });
         assert!(
@@ -2619,13 +2619,13 @@ mod tests {
         let events = state.sync_exit_records(&held, &managed, &limits(), T0);
         assert!(events[0].contains("recorded pre-exit sleeve"));
         let record = state.assets["ZEC"].exit.as_ref().unwrap();
-        assert!((record.pre_exit_value_usd - (212.1 - 25.0)).abs() < 1e-6);
+        assert!((record.pre_exit_value_usd - (200.0 - 25.0)).abs() < 1e-6);
         assert_eq!(record.exit_orders, 0);
     }
 
     #[test]
     fn an_empty_or_unrelated_exclusion_list_changes_nothing() {
-        let holdings = vec![zec(3.0, 70.7), sol(0.8, 71.25)];
+        let holdings = vec![zec(4.0, 50.0), sol(0.8, 71.25)];
         let run = |config: &RegimeOverlayConfig| {
             let mut state = RegimeOverlayState::default();
             state.apply_evaluation("ZEC", None, off_evaluation(), None, T0);

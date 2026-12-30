@@ -1926,18 +1926,59 @@ async fn run_single_evaluation(
         }
     }
 
-    // Increment evaluation counter.
-    {
-        let mut s = state.0.lock().await;
-        s.evaluation_count += 1;
-        s.last_evaluation_at = Some(eval_start);
-        s.last_error = None; // Clear previous error on successful cycle.
-    }
+    // Only a cycle that got this far counts as a completed evaluation.
+    record_completed_evaluation(
+        state,
+        config,
+        advisor.qualification_fingerprint().as_deref(),
+        eval_start,
+        now_ts(),
+    )
+    .await;
 
     debug!(
         "trading: evaluation cycle complete in {:.1}ms",
         (now_ts() - eval_start) * 1000.0
     );
+}
+
+/// Advance the lifetime evaluation counter and the running build's paper
+/// window, which opens at the build's first completed evaluation. The caller
+/// persists the state, so the counter and the window stay in step on disk.
+async fn record_completed_evaluation(
+    state: &SharedTradingState,
+    config: &TradingConfig,
+    elm_model_fingerprint: Option<&str>,
+    started_at: f64,
+    completed_at: f64,
+) {
+    let build_revision =
+        paper_decision_fingerprint(crate::build_info::revision(), elm_model_fingerprint, config);
+    let policy = paper_qualification_policy(config);
+    let mut current = state.0.lock().await;
+    current.evaluation_count += 1;
+    current.last_evaluation_at = Some(started_at);
+    current.last_error = None; // Clear previous error on successful cycle.
+    let evaluation_count = current.evaluation_count;
+    let opened = current.paper_qualification.observe_evaluation(
+        &build_revision,
+        evaluation_count,
+        completed_at,
+        policy,
+    );
+    if opened {
+        current.log(
+            "info",
+            "paper",
+            "Paper qualification window opened",
+            json!({
+                "build_revision": build_revision,
+                "evaluation_count_at_start": evaluation_count,
+                "min_evaluations": policy.min_evaluations,
+                "min_validated_intents": policy.min_validated_intents,
+            }),
+        );
+    }
 }
 
 /// Resolve due shadow observations before selecting this cycle's primary

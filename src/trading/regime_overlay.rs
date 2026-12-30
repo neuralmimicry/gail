@@ -1975,6 +1975,71 @@ mod tests {
         server.verify().await;
     }
 
+    /// Evaluations completed before the first overlay order count, so the
+    /// distinct intents are all that is left to collect. They stay paper.
+    #[tokio::test]
+    async fn evaluations_before_the_first_held_back_exit_count_towards_the_window() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let mut config = overlay_config(&server, &storage, RegimeOverlayMode::Live);
+        config.live_execution_enabled = false;
+        config.live_execution_auto_gate_enabled = true;
+        // Exactly one order reaches OctoBot: the BTC exit after qualification.
+        mount_octobot_book(&server, 1, &OFF_BOOK).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        // Earlier builds completed these; none of them may count.
+        state.0.lock().await.evaluation_count = 35_000;
+        start_exits(&state, &config, &OFF_BOOK).await;
+        let revision = paper_revision(&config);
+        let policy = super::super::paper_qualification_policy(&config);
+        for _ in 0..=config.paper_qualification_min_evaluations {
+            super::super::record_completed_evaluation(&state, &config, None, now_ts(), now_ts())
+                .await;
+        }
+        {
+            let current = state.0.lock().await;
+            let window = &current.paper_qualification;
+            assert_eq!(window.build_revision, revision);
+            assert_eq!(window.evaluation_count_at_start, 35_001);
+            assert_eq!(
+                window.observed_evaluations,
+                config.paper_qualification_min_evaluations
+            );
+            assert!(!window.is_qualified(&revision, now_ts(), policy));
+        }
+
+        let exit = |asset| {
+            staged_overlay_order(asset, OverlayActionKind::Exit, RegimeOverlayMode::Live, 1)
+        };
+        for (index, asset) in OFF_BOOK.iter().enumerate() {
+            let outcome = execute(&client, &exit(asset), &state, &config, None).await;
+            assert!(
+                matches!(outcome, ExecutionOutcome::Paper { .. }),
+                "{asset} is one of the intents the window needs: {outcome:?}"
+            );
+            assert_eq!(
+                state
+                    .0
+                    .lock()
+                    .await
+                    .paper_qualification
+                    .is_qualified(&revision, now_ts(), policy),
+                index == OFF_BOOK.len() - 1,
+                "{asset}"
+            );
+        }
+        assert_eq!(order_posts(&server).await, 0);
+
+        let outcome = execute(&client, &exit("BTC"), &state, &config, None).await;
+        assert!(
+            matches!(&outcome, ExecutionOutcome::Placed { order_id, .. } if order_id == "fixture-order"),
+            "{outcome:?}"
+        );
+        assert_eq!(order_posts(&server).await, 1);
+        server.verify().await;
+    }
+
     #[tokio::test]
     async fn live_backtest_exemption_applies_to_overlay_exits_only() {
         let server = MockServer::start().await;

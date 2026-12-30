@@ -10,6 +10,11 @@
 //! Qualification belongs to the running build revision, so deploying new code
 //! deliberately requires a fresh paper observation window.
 //!
+//! The window opens at the build's first completed evaluation, not at its
+//! first paper intent, so the evaluations of a build whose signals hold count
+//! too. Evaluations alone never qualify a build: the distinct intents are
+//! still needed, and only an observed intent grants the qualification.
+//!
 //! A decision the advisor risk gate stopped runs the same read-only checks as
 //! a *gated shadow* and counts too: it proves the same path. Set
 //! `trading.paper_qualification_require_ungated_intent` to demand at least one
@@ -29,8 +34,9 @@ pub struct PaperQualificationState {
     pub started_at: Option<f64>,
     pub last_observation_at: Option<f64>,
     pub qualified_at: Option<f64>,
-    /// Lifetime evaluation counter captured when this build is first observed.
-    /// Only evaluations completed by the current build count toward qualification.
+    /// Lifetime evaluation counter captured when this build is first observed:
+    /// at its first completed evaluation, or at an intent before that. Only
+    /// evaluations completed by the current build count toward qualification.
     pub evaluation_count_at_start: u64,
     pub observed_evaluations: u64,
     pub validated_intents: u64,
@@ -51,6 +57,21 @@ pub struct PaperQualificationPolicy {
 }
 
 impl PaperQualificationState {
+    /// Records a completed evaluation of `revision`; `evaluation_count` is the
+    /// lifetime counter with that evaluation included. Returns `true` when it
+    /// opened a window: at the first evaluation of a new revision, or at the
+    /// first one after the qualification expired. It never grants
+    /// qualification, which takes an observed intent.
+    pub fn observe_evaluation(
+        &mut self,
+        revision: &str,
+        evaluation_count: u64,
+        now: f64,
+        policy: PaperQualificationPolicy,
+    ) -> bool {
+        self.advance_window(revision, evaluation_count, now, policy)
+    }
+
     /// Records an intent after every read-only execution gate has succeeded.
     /// Returns `true` for a new paper intent and `false` for a duplicate.
     pub fn observe_intent(
@@ -62,18 +83,7 @@ impl PaperQualificationState {
         now: f64,
         policy: PaperQualificationPolicy,
     ) -> bool {
-        self.reset_for_revision(revision, evaluation_count, now);
-        if self
-            .qualified_at
-            .is_some_and(|qualified_at| now - qualified_at > policy.validity_seconds.max(1.0))
-        {
-            // Expired evidence may be renewed only by completing a fresh paper
-            // window; historical counts never roll into the replacement window.
-            self.start_window(revision, evaluation_count, now);
-        }
-        self.observed_evaluations = self
-            .observed_evaluations
-            .max(evaluation_count.saturating_sub(self.evaluation_count_at_start));
+        self.advance_window(revision, evaluation_count, now, policy);
         self.last_observation_at = Some(now);
         self.recent_intents
             .retain(|_, expires_at| *expires_at > now);
@@ -113,11 +123,28 @@ impl PaperQualificationState {
                 || self.validated_by_source.contains_key(SOURCE_SIGNAL))
     }
 
-    fn reset_for_revision(&mut self, revision: &str, evaluation_count: u64, now: f64) {
-        if self.build_revision == revision {
-            return;
+    /// Opens a fresh window for a new revision or after expiry, else advances
+    /// the evaluations seen in the current one. Returns `true` for a new window.
+    fn advance_window(
+        &mut self,
+        revision: &str,
+        evaluation_count: u64,
+        now: f64,
+        policy: PaperQualificationPolicy,
+    ) -> bool {
+        // Expired evidence may be renewed only by completing a fresh paper
+        // window; historical counts never roll into the replacement window.
+        let expired = self
+            .qualified_at
+            .is_some_and(|qualified_at| now - qualified_at > policy.validity_seconds.max(1.0));
+        let opened = self.build_revision != revision || expired;
+        if opened {
+            self.start_window(revision, evaluation_count, now);
         }
-        self.start_window(revision, evaluation_count, now);
+        self.observed_evaluations = self
+            .observed_evaluations
+            .max(evaluation_count.saturating_sub(self.evaluation_count_at_start));
+        opened
     }
 
     fn start_window(&mut self, revision: &str, evaluation_count: u64, now: f64) {
@@ -213,5 +240,119 @@ mod tests {
 
         state.observe_intent(SOURCE_SIGNAL, "rev-a", "sell:z", 203, 113.0, policy());
         assert!(state.is_qualified("rev-a", 113.0, policy()));
+    }
+
+    #[test]
+    fn the_window_opens_at_the_first_completed_evaluation() {
+        let mut state = PaperQualificationState::default();
+        assert!(state.observe_evaluation("rev-a", 41, 10.0, policy()));
+        assert_eq!(state.build_revision, "rev-a");
+        assert_eq!(state.started_at, Some(10.0));
+        assert_eq!(state.evaluation_count_at_start, 41);
+        assert_eq!(state.observed_evaluations, 0);
+        // Later evaluations count, and do not move the start.
+        assert!(!state.observe_evaluation("rev-a", 42, 11.0, policy()));
+        assert!(!state.observe_evaluation("rev-a", 43, 12.0, policy()));
+        assert_eq!(state.started_at, Some(10.0));
+        assert_eq!(state.evaluation_count_at_start, 41);
+        assert_eq!(state.observed_evaluations, 2);
+
+        // The first intent joins the open window. The evaluations are there,
+        // the second distinct intent is not.
+        assert!(state.observe_intent(SOURCE_SIGNAL, "rev-a", "buy:x", 44, 13.0, policy()));
+        assert_eq!(state.evaluation_count_at_start, 41);
+        assert_eq!(state.observed_evaluations, 3);
+        assert!(!state.is_qualified("rev-a", 13.0, policy()));
+        assert!(!state.observe_intent(SOURCE_SIGNAL, "rev-a", "buy:x", 44, 14.0, policy()));
+        assert!(!state.is_qualified("rev-a", 14.0, policy()), "a duplicate");
+        assert!(state.observe_intent(SOURCE_SIGNAL, "rev-a", "sell:y", 44, 15.0, policy()));
+        assert!(state.is_qualified("rev-a", 15.0, policy()));
+        assert_eq!(state.qualified_at, Some(15.0));
+    }
+
+    #[test]
+    fn evaluations_alone_never_qualify() {
+        let mut state = PaperQualificationState::default();
+        for count in 1..=500 {
+            state.observe_evaluation("rev-a", count, count as f64, policy());
+            assert!(!state.is_qualified("rev-a", count as f64, policy()));
+        }
+        assert_eq!(state.observed_evaluations, 499);
+        assert_eq!(state.qualified_at, None);
+
+        // Enough intents but one evaluation short: not qualified either, and
+        // the evaluation that completes the count leaves it to an intent.
+        let mut state = PaperQualificationState::default();
+        state.observe_evaluation("rev-a", 10, 1.0, policy());
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "buy:x", 12, 2.0, policy());
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "sell:y", 12, 3.0, policy());
+        assert_eq!(state.observed_evaluations, 2);
+        assert!(!state.is_qualified("rev-a", 3.0, policy()));
+        state.observe_evaluation("rev-a", 13, 4.0, policy());
+        assert_eq!(state.observed_evaluations, 3);
+        assert!(!state.is_qualified("rev-a", 4.0, policy()));
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "sell:y", 13, 5.0, policy());
+        assert!(state.is_qualified("rev-a", 5.0, policy()));
+    }
+
+    #[test]
+    fn evaluations_and_intents_of_the_previous_build_never_count() {
+        let mut state = PaperQualificationState::default();
+        state.observe_evaluation("rev-a", 1, 1.0, policy());
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "buy:x", 50, 2.0, policy());
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "sell:y", 90, 3.0, policy());
+        assert!(state.is_qualified("rev-a", 3.0, policy()));
+
+        // The lifetime counter carries on; the new build starts from it.
+        assert!(state.observe_evaluation("rev-b", 91, 4.0, policy()));
+        assert_eq!(state.evaluation_count_at_start, 91);
+        assert_eq!(state.observed_evaluations, 0);
+        assert_eq!(state.validated_intents, 0);
+        assert!(state.validated_by_source.is_empty());
+        assert_eq!(state.qualified_at, None);
+        assert!(!state.is_qualified("rev-a", 4.0, policy()));
+        assert!(!state.is_qualified("rev-b", 4.0, policy()));
+
+        // The same keys are new intents for the new build, and it still needs
+        // its own evaluations.
+        assert!(state.observe_intent(SOURCE_SIGNAL, "rev-b", "buy:x", 93, 5.0, policy()));
+        assert!(state.observe_intent(SOURCE_SIGNAL, "rev-b", "sell:y", 93, 6.0, policy()));
+        assert_eq!(state.observed_evaluations, 2);
+        assert!(!state.is_qualified("rev-b", 6.0, policy()));
+        state.observe_intent(SOURCE_SIGNAL, "rev-b", "sell:y", 94, 7.0, policy());
+        assert!(state.is_qualified("rev-b", 7.0, policy()));
+
+        // Going back to the old build is a new revision again.
+        assert!(state.observe_evaluation("rev-a", 95, 8.0, policy()));
+        assert_eq!(state.observed_evaluations, 0);
+        assert!(!state.is_qualified("rev-a", 8.0, policy()));
+    }
+
+    #[test]
+    fn an_expired_window_is_replaced_by_a_complete_fresh_one() {
+        let mut state = PaperQualificationState::default();
+        state.observe_evaluation("rev-a", 10, 9.0, policy());
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "buy:x", 12, 10.0, policy());
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "sell:y", 13, 11.0, policy());
+        assert!(state.is_qualified("rev-a", 111.0, policy()));
+
+        // Within the validity an evaluation neither renews nor extends it.
+        assert!(!state.observe_evaluation("rev-a", 60, 111.0, policy()));
+        assert_eq!(state.qualified_at, Some(11.0));
+        assert!(!state.is_qualified("rev-a", 111.5, policy()));
+
+        // The first evaluation after expiry opens an empty window.
+        assert!(state.observe_evaluation("rev-a", 61, 112.0, policy()));
+        assert_eq!(state.evaluation_count_at_start, 61);
+        assert_eq!(state.observed_evaluations, 0);
+        assert_eq!(state.validated_intents, 0);
+        assert_eq!(state.qualified_at, None);
+
+        // Both counts are needed again in full.
+        state.observe_evaluation("rev-a", 90, 113.0, policy());
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "buy:x", 90, 114.0, policy());
+        assert!(!state.is_qualified("rev-a", 114.0, policy()));
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "sell:y", 90, 115.0, policy());
+        assert!(state.is_qualified("rev-a", 115.0, policy()));
     }
 }

@@ -50,7 +50,7 @@ checks as live mode, stopping immediately before external mutation.
 
 The default qualification requires:
 
-- 100 completed evaluations;
+- 100 completed evaluations, counted from the build's first one;
 - 5 distinct actionable intents that passed every read-only gate (gated
   regime-overlay paper intents count too; see
   [the overlay's paper qualification](trading-regime-overlay.md#paper-qualification));

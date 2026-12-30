@@ -1400,6 +1400,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restarts_neither_reset_nor_shorten_the_paper_window() {
+        let storage = tempfile::tempdir().unwrap();
+        let mut config = default_config();
+        config.data_path = storage.path().join("state.json").display().to_string();
+        config.paper_qualification_min_evaluations = 4;
+        config.paper_qualification_min_validated_intents = 2;
+        let path = PathBuf::from(&config.data_path);
+        let policy = super::super::paper_qualification_policy(&config);
+        let revision =
+            super::super::paper_decision_fingerprint(crate::build_info::revision(), None, &config);
+        let now = super::super::now_ts();
+        let window = |state: &crate::trading::state::TradingState| {
+            serde_json::to_value(&state.paper_qualification).unwrap()
+        };
+
+        let mut state = SharedTradingState::new(100, 50);
+        {
+            // An earlier build left a large counter and a qualified window.
+            let mut current = state.0.lock().await;
+            current.evaluation_count = 1_000;
+            for (count, key) in [(900, "old:x"), (1_000, "old:y")] {
+                current.paper_qualification.observe_intent(
+                    SOURCE_SIGNAL,
+                    "previous-build",
+                    key,
+                    count,
+                    now,
+                    policy,
+                );
+            }
+            assert!(
+                current
+                    .paper_qualification
+                    .is_qualified("previous-build", now, policy)
+            );
+        }
+
+        let mut started_at = None;
+        for completed in 0..=config.paper_qualification_min_evaluations {
+            super::super::record_completed_evaluation(&state, &config, None, now, now).await;
+            {
+                let mut current = state.0.lock().await;
+                let count = current.evaluation_count;
+                let paper = &mut current.paper_qualification;
+                assert_eq!(paper.build_revision, revision);
+                assert_eq!(paper.evaluation_count_at_start, 1_001);
+                assert_eq!(paper.observed_evaluations, completed);
+                assert!(paper.started_at.is_some());
+                if completed == 0 {
+                    started_at = paper.started_at;
+                    assert_eq!(paper.validated_intents, 0, "nothing carried over");
+                    paper.observe_intent(SOURCE_SIGNAL, &revision, "new:x", count, now, policy);
+                    paper.observe_intent(SOURCE_SIGNAL, &revision, "new:y", count, now, policy);
+                }
+                assert_eq!(paper.started_at, started_at, "the window did not restart");
+                assert_eq!(paper.validated_intents, 2);
+                assert!(!paper.is_qualified(&revision, now, policy));
+            }
+
+            // The process restarts after every single evaluation.
+            state.persist_checked(&path).await.unwrap();
+            let restarted = SharedTradingState::new(100, 50);
+            restarted.restore(&path).await;
+            assert_eq!(
+                window(&*restarted.0.lock().await),
+                window(&*state.0.lock().await),
+                "a restart changes nothing"
+            );
+            state = restarted;
+        }
+
+        let mut current = state.0.lock().await;
+        assert_eq!(
+            current
+                .activity_log
+                .iter()
+                .filter(|entry| entry.message == "Paper qualification window opened")
+                .count(),
+            1
+        );
+        let count = current.evaluation_count;
+        let paper = &mut current.paper_qualification;
+        paper.observe_intent(SOURCE_SIGNAL, &revision, "new:x", count, now, policy);
+        assert!(paper.is_qualified(&revision, now, policy));
+        drop(current);
+
+        // A changed decision setting is a new revision: nothing carries over.
+        config.fuzzy_weight /= 2.0;
+        let changed =
+            super::super::paper_decision_fingerprint(crate::build_info::revision(), None, &config);
+        assert_ne!(changed, revision);
+        super::super::record_completed_evaluation(&state, &config, None, now, now).await;
+        let current = state.0.lock().await;
+        let paper = &current.paper_qualification;
+        assert_eq!(paper.build_revision, changed);
+        assert_eq!(paper.evaluation_count_at_start, current.evaluation_count);
+        assert_eq!(
+            (paper.observed_evaluations, paper.validated_intents),
+            (0, 0)
+        );
+        assert!(!paper.is_qualified(&revision, now, policy));
+        assert!(!paper.is_qualified(&changed, now, policy));
+    }
+
+    #[tokio::test]
     async fn shared_state_persist_includes_null_log_context_field() {
         let state = SharedTradingState::new(100, 50);
         state.log_info("startup", "no context payload").await;

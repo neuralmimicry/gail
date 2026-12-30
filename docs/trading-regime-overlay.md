@@ -300,8 +300,19 @@ Live orders, from the overlay or from signals, need a paper-qualified build.
 The current build fingerprint needs `paper_qualification_min_evaluations`
 (100) evaluations and `paper_qualification_min_validated_intents` (5) distinct
 validated paper intents. The fingerprint covers the build revision, the
-decision-affecting model fingerprint and the trading configuration. The window
-opens, or resets for a new fingerprint, only when a paper intent is observed.
+decision-affecting model fingerprint and the trading configuration.
+
+The window opens at the first evaluation a new fingerprint completes. That
+evaluation is the start of the count, and each later one adds to it, whether or
+not it produces a paper intent. A cycle that stops early, for example for lack
+of fresh market data, is not a completed evaluation. The counts are kept across
+restarts of the same build, and nothing carries over to another fingerprint,
+including a return to an earlier build.
+
+Evaluations alone never qualify a build. Qualification is granted when a paper
+intent is observed and both counts are met, and it lasts
+`paper_qualification_validity_seconds` (7 days). The first evaluation completed
+after it expires opens an empty window that needs both counts again in full.
 
 With `paper_intents_qualify: true` (the default), an overlay order recorded as
 a paper intent counts towards that window:
@@ -314,9 +325,9 @@ a paper intent counts towards that window:
 **Why.** Paper qualification verifies that this build's decision and execution
 pipeline reaches a valid order end to end. Overlay orders go through the same
 `execute_if_warranted` gates as signal orders. Without them, a build whose
-signal path holds on every evaluation never records a paper intent. The window
-never opens, so live permission can never be granted, not even for overlay
-exits.
+signal path holds on every evaluation never records a paper intent. Its window
+opens and its evaluations count, but the distinct intents never arrive, so live
+permission can never be granted, not even for overlay exits.
 
 **Gates before the paper stage.**
 
@@ -391,11 +402,15 @@ count signal intents only, as before.
   switches, a new holding turns `off`, or an exited coin is re-entered.
 - **`mode: live`.** Until the build qualifies, each overlay order is held back
   as a paper intent and its asset retries every 30 minutes. The window needs
-  `paper_qualification_min_evaluations` evaluations after the first intent, one
-  every `evaluation_interval_seconds`: with 100 evaluations and an interval of
-  900 s, about 25 hours. The first intent or retry after that qualifies the
-  build if enough distinct intents were seen, and the remaining orders of that
-  review go live through the auto gate.
+  `paper_qualification_min_evaluations` evaluations after the build's first,
+  one every `evaluation_interval_seconds`: with 100 evaluations and an interval
+  of 900 s, about 25 hours from the deployment. The first intent or retry after
+  that qualifies the build if enough distinct intents were seen, and the
+  remaining orders of that review go live through the auto gate.
+- **A build that holds for longer than that.** The evaluations are already
+  there, so the distinct intents decide: with a minimum of 5, the first four
+  only count, the fifth qualifies the build and is itself still a paper intent,
+  and later orders go live through the auto gate.
 
 ## Configuration
 
