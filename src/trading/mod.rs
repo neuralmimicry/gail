@@ -32,6 +32,7 @@ pub mod quantitative;
 pub mod refiner;
 pub mod regime_overlay;
 mod review_worker;
+pub mod slippage;
 pub mod state;
 pub mod venue_assets;
 pub mod venue_candles;
@@ -3194,7 +3195,16 @@ fn quant_net_edge_features(
     snapshot: &MarketSnapshot,
     historical: Option<&MarketHistoricalFeatures>,
 ) -> (Vec<f64>, u64) {
-    let now = now_ts();
+    quant_net_edge_features_at(snapshot, historical, now_ts())
+}
+
+/// The `quant_net_edge` feature vector as it would have been computed at
+/// `now` (the ELM dataset builder replays past decisions with it).
+pub(crate) fn quant_net_edge_features_at(
+    snapshot: &MarketSnapshot,
+    historical: Option<&MarketHistoricalFeatures>,
+    now: f64,
+) -> (Vec<f64>, u64) {
     let mut values = Vec::with_capacity(33);
     push_optional_feature(&mut values, snapshot.price_change_pct_1h, |value| value);
     push_optional_feature(&mut values, snapshot.price_change_pct_24h, |value| value);
@@ -3267,7 +3277,7 @@ fn push_optional_feature(
     values.push(f64::from(transformed.is_none()));
 }
 
-fn quant_net_edge_feature_schema() -> crate::elm_config::FeatureSchema {
+pub(crate) fn quant_net_edge_feature_schema() -> crate::elm_config::FeatureSchema {
     crate::elm_config::FeatureSchema {
         // v2: `log_volume_24h` carries quote (USD) volume as its unit always
         // declared. v1 vectors held base-asset volume and must not be mixed

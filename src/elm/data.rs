@@ -13,6 +13,7 @@ use super::{
     ElmArtifact, ElmError, Result,
     model::{AlgorithmFamily, EvaluationSummary, FeatureSchema, FitOptions, TaskKind},
 };
+use crate::personal_data::{PERSONAL_TRADING_ONLY, effective_restriction, is_restricted_venue};
 
 pub const DATASET_FORMAT_VERSION: u32 = 1;
 
@@ -34,6 +35,10 @@ pub struct DatasetManifest {
     pub class_mapping: Vec<String>,
     pub horizon_seconds: Option<u64>,
     pub provenance: String,
+    /// Use restriction on the dataset and every model fitted to it
+    /// (`crate::personal_data`). Absent only for unrestricted data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restriction: Option<String>,
     pub records: Vec<DatasetRecord>,
 }
 
@@ -130,6 +135,26 @@ impl DatasetManifest {
         Ok(manifest)
     }
 
+    /// The restriction this dataset is under, tagged or not: a trading task
+    /// or domain, or a record from a venue the policy names, is
+    /// personal trading data.
+    pub fn effective_restriction(&self) -> Option<&str> {
+        effective_restriction(
+            self.restriction.as_deref(),
+            &self.task_id,
+            &self.domain_scope,
+        )
+        .or_else(|| {
+            self.records
+                .iter()
+                .any(|record| {
+                    is_restricted_venue(&record.subgroup_id)
+                        || is_restricted_venue(&record.group_id)
+                })
+                .then_some(PERSONAL_TRADING_ONLY)
+        })
+    }
+
     pub fn digest(&self) -> Result<String> {
         let bytes =
             serde_json::to_vec(self).map_err(|error| ElmError::Artifact(error.to_string()))?;
@@ -157,6 +182,13 @@ impl DatasetManifest {
             return Err(ElmError::InvalidInput(
                 "dataset identity, scope and provenance are required".into(),
             ));
+        }
+        if self.restriction.is_none()
+            && let Some(restriction) = self.effective_restriction()
+        {
+            return Err(ElmError::InvalidInput(format!(
+                "dataset holds {restriction} data but carries no restriction tag"
+            )));
         }
         self.feature_schema.validate()?;
         if self.records.len() > max_samples || self.feature_schema.names.len() > max_features {
@@ -943,6 +975,7 @@ fn fit_options(
         domain_scope: manifest.domain_scope.clone(),
         horizon_seconds: manifest.horizon_seconds,
         fixture_only: manifest.fixture_only,
+        restriction: manifest.effective_restriction().map(str::to_string),
     }
 }
 
@@ -997,6 +1030,7 @@ mod tests {
             class_mapping: Vec::new(),
             horizon_seconds: None,
             provenance: "unit test fixture".into(),
+            restriction: None,
             records,
         }
     }
@@ -1033,6 +1067,40 @@ mod tests {
                 .contains(&"fixture_only_artifact".into())
         );
         result.artifact.verify().unwrap();
+    }
+
+    #[test]
+    fn trading_data_must_be_tagged_and_the_tag_reaches_the_model() {
+        let mut dataset = fixture();
+        assert_eq!(dataset.effective_restriction(), None);
+        // One Bitget record is enough to restrict the whole dataset.
+        dataset.records[3].subgroup_id = "bitget".into();
+        assert_eq!(dataset.effective_restriction(), Some(PERSONAL_TRADING_ONLY));
+        let error = dataset
+            .validate(1_000.0, 1_000, 8, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(PERSONAL_TRADING_ONLY), "{error}");
+        dataset.restriction = Some(PERSONAL_TRADING_ONLY.into());
+        let result = train_and_evaluate(
+            &dataset,
+            1_000.0,
+            &TrainingLimits {
+                max_samples: 1_000,
+                max_features: 8,
+                max_hidden_units: 32,
+                max_memory_mb: 64,
+                max_training_threads: 2,
+                max_training_seconds: 900,
+                minimum_label_age_seconds: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(result.artifact.restriction(), Some(PERSONAL_TRADING_ONLY));
+        // The tag is inside the artefact digest: it cannot be edited out.
+        let mut stripped = result.artifact.clone();
+        stripped.metadata.restriction = None;
+        assert!(stripped.verify().is_err());
     }
 
     #[test]

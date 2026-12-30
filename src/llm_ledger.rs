@@ -379,63 +379,65 @@ pub async fn initialize_schema(dsn: &str) -> Result<(), tokio_postgres::Error> {
     }
 }
 
+/// The mirror worker replays any row not marked mirrored yet where either
+/// prompt or response text is available and the retry schedule is due, and
+/// re-samples answered rows whose comparative validation is due.
+///
+/// Undelivered rows come first, then validation samples least recently taken
+/// first. Ordering everything by id let the oldest rows, which are due for
+/// re-validation again by the time a full batch has finished, take every
+/// batch: production replayed the same 84 rows (ids 3-432) about six times
+/// each in two hours while newer rows waited.
+///
+/// Every workflow is replayed. The personal-trading-only screen
+/// (`crate::personal_data`) deliberately does not apply here.
+const PENDING_MIRROR_QUERY: &str = r#"
+    SELECT
+        id,
+        request_id,
+        conversation_id,
+        workflow,
+        role,
+        provider_requested,
+        model_requested,
+        provider_resolved,
+        model_resolved,
+        request_category,
+        system_prompt,
+        prompt_text,
+        response_text,
+        message_roles,
+        status,
+        error_text,
+        latency_ms,
+        usage,
+        raw,
+        metadata,
+        mirror_status,
+        mirror_attempts,
+        validation_status,
+        created_ts
+    FROM gail_llm_interactions
+    WHERE (
+            (mirrored_at IS NULL AND (next_mirror_at IS NULL OR next_mirror_at <= now()))
+         OR (COALESCE(response_text, '') <> ''
+             AND (next_validation_at IS NULL OR next_validation_at <= now()))
+      )
+    ORDER BY
+        (mirrored_at IS NULL
+         AND (next_mirror_at IS NULL OR next_mirror_at <= now())) DESC,
+        next_validation_at ASC NULLS FIRST,
+        id ASC
+    LIMIT $1
+    "#;
+
 pub async fn fetch_pending_mirror(
     dsn: &str,
     batch_size: usize,
 ) -> Result<Vec<LedgerInteraction>, tokio_postgres::Error> {
     let client = connect_client(dsn).await?;
-    // Mirror worker replays any row not marked mirrored yet where either prompt
-    // or response text is available and the retry schedule is due, and
-    // re-samples answered rows whose comparative validation is due.
-    //
-    // Undelivered rows come first, then validation samples least recently
-    // taken first. Ordering everything by id let the oldest rows, which are
-    // due for re-validation again by the time a full batch has finished,
-    // take every batch: production replayed the same 84 rows (ids 3-432)
-    // about six times each in two hours while newer rows waited.
     let rows = client
-        .query(
-            r#"
-            SELECT
-                id,
-                request_id,
-                conversation_id,
-                workflow,
-                role,
-                provider_requested,
-                model_requested,
-                provider_resolved,
-                model_resolved,
-                request_category,
-                system_prompt,
-                prompt_text,
-                response_text,
-                message_roles,
-                status,
-                error_text,
-                latency_ms,
-                usage,
-                raw,
-                metadata,
-                mirror_status,
-                mirror_attempts,
-                validation_status,
-                created_ts
-            FROM gail_llm_interactions
-            WHERE (
-                    (mirrored_at IS NULL AND (next_mirror_at IS NULL OR next_mirror_at <= now()))
-                 OR (COALESCE(response_text, '') <> ''
-                     AND (next_validation_at IS NULL OR next_validation_at <= now()))
-              )
-            ORDER BY
-                (mirrored_at IS NULL
-                 AND (next_mirror_at IS NULL OR next_mirror_at <= now())) DESC,
-                next_validation_at ASC NULLS FIRST,
-                id ASC
-            LIMIT $1
-            "#,
-            &[&(batch_size as i64)],
-        )
+        .query(PENDING_MIRROR_QUERY, &[&(batch_size as i64)])
         .await?;
     Ok(rows
         .into_iter()
@@ -598,20 +600,21 @@ fn excluded_training_providers(providers: &[String]) -> Vec<String> {
         .collect()
 }
 
-pub async fn fetch_pending_training(
-    dsn: &str,
-    batch_size: usize,
-    include_degraded: bool,
-    exclude_providers: &[String],
-) -> Result<Vec<LedgerInteraction>, tokio_postgres::Error> {
-    let client = connect_client(dsn).await?;
-    let excluded = excluded_training_providers(exclude_providers);
+/// `train_status` of a row whose text is under a use restriction. Terminal:
+/// the row is never selected for training again.
+const TRAIN_STATUS_RESTRICTED: &str = "restricted";
+
+/// Rows the trainer may learn from. Its model answers every client, so rows
+/// under a use restriction (`crate::personal_data`) never qualify. This skips
+/// them by name; [`fetch_pending_training`] screens the text of the others.
+fn pending_training_query(include_degraded: bool) -> String {
     let status_filter = if include_degraded {
         "status IN ('ok', 'degraded')"
     } else {
         "status = 'ok'"
     };
-    let query = format!(
+    let trading = crate::personal_data::TRADING_PREFIX;
+    format!(
         r#"
         SELECT
             id,
@@ -635,10 +638,14 @@ pub async fn fetch_pending_training(
             raw
         FROM gail_llm_interactions
         WHERE trained_at IS NULL
-          AND COALESCE(train_status, '') <> 'failed'
+          AND COALESCE(train_status, '') NOT IN ('failed', '{TRAIN_STATUS_RESTRICTED}')
           AND (next_train_at IS NULL OR next_train_at <= now())
           AND COALESCE(response_text, '') <> ''
           AND {status_filter}
+          -- The trained model serves everybody; trading exchanges are the
+          -- operator's own data.
+          AND lower(btrim(COALESCE(workflow, ''))) NOT LIKE '{trading}%'
+          AND lower(btrim(COALESCE(request_category, ''))) NOT LIKE '{trading}%'
           AND NOT (lower(COALESCE(provider_resolved, provider_requested, '')) = ANY($2))
         -- Retries represent already-spent training work and must not be
         -- starved by a continuous stream of new interactions.
@@ -647,41 +654,83 @@ pub async fn fetch_pending_training(
             id ASC
         LIMIT $1
         "#
-    );
-    let rows = client
-        .query(query.as_str(), &[&(batch_size as i64), &excluded])
-        .await?;
-    Ok(rows
+    )
+}
+
+/// Select the next training batch. A row that turns out to hold restricted
+/// text is marked and the batch is selected again, so such rows neither reach
+/// the trainer nor hold back the rows behind them.
+pub async fn fetch_pending_training(
+    dsn: &str,
+    batch_size: usize,
+    include_degraded: bool,
+    exclude_providers: &[String],
+) -> Result<Vec<LedgerInteraction>, tokio_postgres::Error> {
+    let client = connect_client(dsn).await?;
+    let excluded = excluded_training_providers(exclude_providers);
+    let query = pending_training_query(include_degraded);
+    loop {
+        let rows = client
+            .query(query.as_str(), &[&(batch_size as i64), &excluded])
+            .await?;
+        let (batch, restricted) =
+            screen_training_rows(rows.iter().map(training_interaction).collect());
+        if restricted.is_empty() {
+            return Ok(batch);
+        }
+        client
+            .execute(
+                "UPDATE gail_llm_interactions \
+                 SET train_status = $2, next_train_at = NULL \
+                 WHERE id = ANY($1)",
+                &[&restricted, &TRAIN_STATUS_RESTRICTED],
+            )
+            .await?;
+        tracing::info!(
+            rows = restricted.len(),
+            "ledger rows under a use restriction excluded from training"
+        );
+    }
+}
+
+/// Split `rows` into those a shared model may learn from and the ids of those
+/// it may not.
+fn screen_training_rows(rows: Vec<LedgerInteraction>) -> (Vec<LedgerInteraction>, Vec<i64>) {
+    let (open, restricted): (Vec<_>, Vec<_>) = rows
         .into_iter()
-        .map(|row| LedgerInteraction {
-            id: row.get("id"),
-            request_id: row.get("request_id"),
-            conversation_id: row.get("conversation_id"),
-            workflow: row.get("workflow"),
-            role: row.get("role"),
-            provider_requested: row.get("provider_requested"),
-            model_requested: row.get("model_requested"),
-            provider_resolved: row.get("provider_resolved"),
-            model_resolved: row.get("model_resolved"),
-            request_category: row.get("request_category"),
-            system_prompt: row.get("system_prompt"),
-            prompt_text: row.get("prompt_text"),
-            response_text: row.get("response_text"),
-            message_roles: json_array_to_strings(row.get("message_roles")),
-            status: row.get("status"),
-            error_text: row.get("error_text"),
-            latency_ms: row
-                .get::<_, Option<i64>>("latency_ms")
-                .and_then(|value| value.try_into().ok()),
-            usage: row.get("usage"),
-            raw: row.get("raw"),
-            metadata: None,
-            mirror_status: None,
-            mirror_attempts: 0,
-            validation_status: None,
-            created_ts: 0.0,
-        })
-        .collect())
+        .partition(|row| crate::personal_data::ledger_restriction(row).is_none());
+    (open, restricted.into_iter().map(|row| row.id).collect())
+}
+
+fn training_interaction(row: &tokio_postgres::Row) -> LedgerInteraction {
+    LedgerInteraction {
+        id: row.get("id"),
+        request_id: row.get("request_id"),
+        conversation_id: row.get("conversation_id"),
+        workflow: row.get("workflow"),
+        role: row.get("role"),
+        provider_requested: row.get("provider_requested"),
+        model_requested: row.get("model_requested"),
+        provider_resolved: row.get("provider_resolved"),
+        model_resolved: row.get("model_resolved"),
+        request_category: row.get("request_category"),
+        system_prompt: row.get("system_prompt"),
+        prompt_text: row.get("prompt_text"),
+        response_text: row.get("response_text"),
+        message_roles: json_array_to_strings(row.get("message_roles")),
+        status: row.get("status"),
+        error_text: row.get("error_text"),
+        latency_ms: row
+            .get::<_, Option<i64>>("latency_ms")
+            .and_then(|value| value.try_into().ok()),
+        usage: row.get("usage"),
+        raw: row.get("raw"),
+        metadata: None,
+        mirror_status: None,
+        mirror_attempts: 0,
+        validation_status: None,
+        created_ts: 0.0,
+    }
 }
 
 /// Hold a database-scoped lease for the lifetime of the trainer worker. This
@@ -1053,7 +1102,9 @@ fn now_ts() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::is_recoverable_training_infrastructure_error;
-    use super::{LlmLedgerRecord, apply_ledger_annotation, with_ledger_annotation};
+    use super::{
+        LedgerInteraction, LlmLedgerRecord, apply_ledger_annotation, with_ledger_annotation,
+    };
     use serde_json::json;
 
     fn annotation() -> serde_json::Map<String, serde_json::Value> {
@@ -1102,6 +1153,79 @@ mod tests {
                 "source": "annotation",
             }))
         );
+    }
+
+    #[test]
+    fn the_trainer_never_selects_trading_exchanges() {
+        for include_degraded in [false, true] {
+            let query = super::pending_training_query(include_degraded);
+            for column in ["workflow", "request_category"] {
+                let condition =
+                    format!("AND lower(btrim(COALESCE({column}, ''))) NOT LIKE 'trading%'");
+                assert!(query.contains(&condition), "{query}");
+            }
+            assert!(query.contains("NOT IN ('failed', 'restricted')"), "{query}");
+        }
+    }
+
+    fn training_row(id: i64, workflow: &str, prompt: &str, response: &str) -> LedgerInteraction {
+        LedgerInteraction {
+            id,
+            request_id: format!("req-{id}"),
+            conversation_id: format!("conv-{id}"),
+            workflow: workflow.to_string(),
+            role: "general".to_string(),
+            provider_requested: None,
+            model_requested: None,
+            provider_resolved: None,
+            model_resolved: None,
+            request_category: None,
+            system_prompt: None,
+            prompt_text: prompt.to_string(),
+            response_text: Some(response.to_string()),
+            message_roles: Vec::new(),
+            status: "ok".to_string(),
+            error_text: None,
+            latency_ms: None,
+            usage: None,
+            raw: None,
+            metadata: None,
+            mirror_status: None,
+            mirror_attempts: 0,
+            validation_status: None,
+            created_ts: 0.0,
+        }
+    }
+
+    /// Workflow names do not tell which rows quote venue data: planners,
+    /// approvals and direct calls do so under their own names.
+    #[test]
+    fn rows_quoting_venue_data_are_screened_whatever_their_workflow() {
+        let (open, restricted) = super::screen_training_rows(vec![
+            training_row(1, "general", "Plan the next release", "Done"),
+            training_row(2, "direct", "Holdings on BINANCE: 3 coins", "hold"),
+            training_row(
+                3,
+                "conductor_improvement_planner",
+                "Findings",
+                "OctoBot is idle",
+            ),
+            training_row(4, "general", "Research ZEC/USDT", "No news"),
+            training_row(5, "trading", "Anything", "hold"),
+            training_row(6, "project_solver", "Fix the parser", "Fixed"),
+        ]);
+        assert_eq!(open.iter().map(|row| row.id).collect::<Vec<_>>(), [1, 6]);
+        assert_eq!(restricted, [2, 3, 4, 5]);
+    }
+
+    /// The mirror to the shared network replays trading exchanges on purpose;
+    /// the trainer's screen must not be copied into its selection.
+    #[test]
+    fn the_mirror_selects_every_workflow() {
+        let (_, conditions) = super::PENDING_MIRROR_QUERY.split_once("WHERE").unwrap();
+        for screened in ["workflow", "request_category", "train_status", "trading"] {
+            assert!(!conditions.contains(screened), "{conditions}");
+        }
     }
 
     #[test]

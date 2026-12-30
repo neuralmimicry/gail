@@ -39,6 +39,9 @@ pub struct ElmConfig {
     pub mode: ElmMode,
     pub registry_path: PathBuf,
     pub dataset_manifest: Option<PathBuf>,
+    /// Where `--role elm-dataset-build` writes dataset versions. Unset
+    /// means the builder refuses to run.
+    pub dataset_root: Option<PathBuf>,
     pub tasks: BTreeMap<String, ElmTaskConfig>,
     pub promotion_policies: BTreeMap<String, PromotionPolicy>,
     pub budgets: ElmBudgets,
@@ -53,6 +56,7 @@ impl Default for ElmConfig {
             mode: ElmMode::Off,
             registry_path: PathBuf::from("data/elm"),
             dataset_manifest: None,
+            dataset_root: None,
             tasks: BTreeMap::new(),
             promotion_policies: BTreeMap::new(),
             budgets: ElmBudgets::default(),

@@ -1778,6 +1778,69 @@ fn normalize_symbol(symbol: &str) -> String {
     symbol.trim().to_ascii_uppercase()
 }
 
+/// Point-in-time replay of stored lake rows, for offline datasets.
+///
+/// It applies the live loader's rules (trusted contracts, normalised keys,
+/// price-only fields cleared, one row per pair and bucket) and computes the
+/// historical features Gail would have computed at a past instant from the
+/// rows captured at or before it.
+#[derive(Clone)]
+pub struct HistoryReplay {
+    config: MarketDataLakeConfig,
+}
+
+impl HistoryReplay {
+    pub fn from_trading_config(trading_config: &TradingConfig) -> Self {
+        Self {
+            config: MarketDataLakeConfig::from_trading_config(trading_config, None),
+        }
+    }
+
+    /// Seconds of history the long-window features read.
+    pub fn long_window_seconds(&self) -> f64 {
+        self.config.long_window_seconds as f64
+    }
+
+    /// Stored rows as the live loader would hold them, sorted by pair, bucket
+    /// and time.
+    pub fn prepare(&self, samples: Vec<MarketSample>) -> Vec<MarketSample> {
+        let loaded = samples
+            .into_iter()
+            .filter(|sample| sample.is_full_observation() || sample.is_price_only())
+            .map(|mut sample| {
+                sample.exchange = normalize_exchange(&sample.exchange);
+                sample.symbol = normalize_symbol(&sample.symbol);
+                sample
+            })
+            .filter_map(history_sample)
+            .collect();
+        dedupe_samples_by_symbol(loaded)
+    }
+
+    /// Features at `now` from one pair's prepared rows; rows after `now` are
+    /// ignored.
+    pub fn features_at(
+        &self,
+        samples: &[MarketSample],
+        now: f64,
+    ) -> Option<MarketHistoricalFeatures> {
+        let end = samples.partition_point(|sample| sample.captured_ts <= now);
+        let horizon = self.config.cache_horizon_seconds();
+        let start = samples[..end].partition_point(|sample| sample.captured_ts < now - horizon);
+        compute_features(&samples[start..end], now, &self.config)
+    }
+
+    /// The decision snapshot a stored row stands for.
+    pub fn snapshot(sample: &MarketSample) -> MarketSnapshot {
+        replay_snapshot(sample)
+    }
+
+    /// Whether a row carries every field its contract vouches for.
+    pub fn is_full_observation(sample: &MarketSample) -> bool {
+        sample.is_full_observation()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

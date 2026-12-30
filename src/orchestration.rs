@@ -40,6 +40,7 @@ use crate::{
         TranscriptionResponse,
     },
     nmc_telemetry::{NmcAgentSignal, NmcTelemetryClient},
+    personal_data::Principal,
     prompt_budget::{PromptCompactionReport, compact_provider_request},
     provider_admission::{
         admission_endpoint_matches, admission_model_matches, admitted_for_kind, admitted_for_model,
@@ -864,7 +865,25 @@ impl GailService {
             })
     }
 
-    pub(crate) fn elm_status_value(&self) -> Value {
+    /// Whether the caller acts for the operator's own trading: a client
+    /// named in `trading.admin_client_ids`. An empty list names nobody.
+    pub(crate) fn personal_data_principal(&self, auth: &AuthContext) -> Principal {
+        let operator = auth.client_id.as_deref().is_some_and(|client| {
+            self.inner
+                .config
+                .trading
+                .admin_client_ids
+                .iter()
+                .any(|id| id == client)
+        });
+        if operator {
+            Principal::Operator
+        } else {
+            Principal::Other
+        }
+    }
+
+    pub(crate) fn elm_status_value(&self, principal: Principal) -> Value {
         let mut status = json!({
             "build_supported": cfg!(feature = "elm"),
             "enabled": self.inner.config.elm.enabled(),
@@ -899,7 +918,7 @@ impl GailService {
             status["registry"] = runtime
                 .registry
                 .as_ref()
-                .map(|registry| registry.status_json())
+                .map(|registry| registry.status_json(principal))
                 .unwrap_or(Value::Null);
             status["ready"] = json!(runtime.registry.is_some() && runtime.inference.is_some());
             if let Some(error) = runtime.error.as_ref() {
@@ -910,6 +929,7 @@ impl GailService {
         }
         #[cfg(not(feature = "elm"))]
         {
+            let _ = principal;
             status["ready"] = json!(!self.inner.config.elm.enabled());
             if self.inner.config.elm.enabled() {
                 status["error"] = json!(
@@ -1103,26 +1123,31 @@ impl GailService {
         output
     }
 
-    pub(crate) fn elm_models_value(&self) -> Value {
-        self.elm_status_value()
+    pub(crate) fn elm_models_value(&self, principal: Principal) -> Value {
+        self.elm_status_value(principal)
             .get("registry")
             .cloned()
             .unwrap_or(Value::Null)
     }
 
-    pub(crate) fn elm_evaluation_value(&self, model_id: &str) -> Option<Value> {
+    /// A model's evaluation report. A report on personal trading data is not
+    /// found for anybody but the operator.
+    pub(crate) fn elm_evaluation_value(
+        &self,
+        model_id: &str,
+        principal: Principal,
+    ) -> Option<Value> {
         #[cfg(feature = "elm")]
-        return self
-            .inner
-            .elm_runtime
-            .as_ref()?
-            .registry
-            .as_ref()?
-            .evaluation_json(model_id)
-            .ok();
+        {
+            let registry = self.inner.elm_runtime.as_ref()?.registry.as_ref()?;
+            registry
+                .may_serve(model_id, principal)
+                .then(|| registry.evaluation_json(model_id).ok())
+                .flatten()
+        }
         #[cfg(not(feature = "elm"))]
         {
-            let _ = model_id;
+            let _ = (model_id, principal);
             None
         }
     }
@@ -1203,6 +1228,7 @@ impl GailService {
         &self,
         decision_id: &str,
         task_id: &str,
+        principal: Principal,
         tenant_scope: &str,
         feature_schema: &crate::elm_config::FeatureSchema,
         feature_values: &[f64],
@@ -1233,6 +1259,7 @@ impl GailService {
             let context = DecisionContext {
                 decision_id,
                 task_id,
+                principal,
                 tenant_scope,
                 feature_schema,
                 feature_values,
@@ -1395,6 +1422,7 @@ impl GailService {
             let _ = (
                 decision_id,
                 task_id,
+                principal,
                 tenant_scope,
                 feature_schema,
                 feature_values,
@@ -5138,6 +5166,8 @@ impl GailService {
         let context = DecisionContext {
             decision_id: request_id,
             task_id: TASK,
+            // Routing serves every client, whatever the request says it is for.
+            principal: Principal::Other,
             tenant_scope: "local",
             feature_schema: &schema,
             feature_values: &values,

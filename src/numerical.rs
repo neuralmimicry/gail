@@ -80,6 +80,7 @@ pub async fn predict(
         .elm_advisory(
             &input.decision_id,
             &input.task,
+            crate::personal_data::Principal::Other,
             &input.tenant_scope,
             &input.feature_schema,
             &input.feature_values,

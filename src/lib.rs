@@ -25,6 +25,7 @@ pub mod models;
 pub mod nmc_telemetry;
 pub mod numerical;
 pub mod orchestration;
+pub mod personal_data;
 mod postgres_connection;
 pub mod prompt_budget;
 pub mod provider_admission;

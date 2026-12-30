@@ -398,6 +398,7 @@ impl TradingAdvisor {
             .elm_advisory(
                 decision_id,
                 task_id,
+                crate::personal_data::Principal::Operator,
                 "local",
                 feature_schema,
                 features,

@@ -8,6 +8,7 @@ use gail::{
 use tracing_subscriber::{EnvFilter, fmt};
 
 #[derive(Debug, Parser)]
+#[cfg_attr(not(feature = "elm"), allow(dead_code))]
 #[command(name = "gail")]
 #[command(about = "Gateway AI and neuromorphic middleware")]
 #[command(version)]
@@ -23,6 +24,37 @@ struct Cli {
     /// Publishes nothing and starts nothing, even when rotation is enabled.
     #[arg(long)]
     model_rotation_dry_run: bool,
+    /// `elm-dataset-build`: last ledger/lake time included (unix seconds or
+    /// YYYY-MM-DDTHH:MM:SSZ). Required for that role.
+    #[arg(long)]
+    as_of: Option<String>,
+    /// `elm-dataset-build`: first advisory time included (default: all).
+    #[arg(long)]
+    dataset_since: Option<String>,
+    /// `elm-dataset-build`: label horizon (default:
+    /// `trading.markout_horizon_seconds`).
+    #[arg(long)]
+    dataset_horizon_seconds: Option<f64>,
+    /// `elm-dataset-build`: read the ledger from a JSONL file instead of
+    /// PostgreSQL (give the lake file too).
+    #[arg(long)]
+    dataset_ledger_jsonl: Option<PathBuf>,
+    /// `elm-dataset-build`: read the market lake from a JSONL file.
+    #[arg(long)]
+    dataset_lake_jsonl: Option<PathBuf>,
+    /// `elm-dataset-build`: trading state JSON with realised fills (default:
+    /// `trading.data_path`).
+    #[arg(long)]
+    dataset_fills_json: Option<PathBuf>,
+    /// `elm-dataset-build`: a datasheet to include with its sha256
+    /// (repeatable).
+    #[arg(long)]
+    dataset_include_datasheet: Vec<PathBuf>,
+    /// `elm-dataset-build`: minimum per-decision effect (bps) the evaluation
+    /// splits are sized to detect (default: the served model's realised gap
+    /// to always-hold).
+    #[arg(long)]
+    dataset_min_effect_bps: Option<f64>,
 }
 
 #[derive(Clone, Debug, ValueEnum)]
@@ -31,6 +63,9 @@ enum RuntimeRole {
     MirrorWorker,
     TrainerWorker,
     ElmTrainerWorker,
+    /// Oneshot: build one ELM training dataset version under
+    /// `elm.dataset_root` (read-only on Gail's stores) and exit.
+    ElmDatasetBuild,
     /// Oneshot host executor for `model_rotation` (run from a systemd timer).
     ModelRotator,
 }
@@ -171,6 +206,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             #[cfg(not(feature = "elm"))]
             return Err(
                 "elm-trainer-worker requires a Gail binary built with --features elm".into(),
+            );
+        }
+        RuntimeRole::ElmDatasetBuild => {
+            #[cfg(feature = "elm")]
+            {
+                use gail::elm::dataset;
+                let as_of = cli
+                    .as_of
+                    .as_deref()
+                    .ok_or("elm-dataset-build requires --as-of")
+                    .and_then(|value| dataset::parse_time(value).map_err(|_| "invalid --as-of"))?;
+                let since = cli
+                    .dataset_since
+                    .as_deref()
+                    .map(dataset::parse_time)
+                    .transpose()?;
+                let options = dataset::BuildOptions {
+                    as_of,
+                    since,
+                    horizon_seconds: cli.dataset_horizon_seconds,
+                    ledger_jsonl: cli.dataset_ledger_jsonl.clone(),
+                    lake_jsonl: cli.dataset_lake_jsonl.clone(),
+                    fills_json: cli.dataset_fills_json.clone(),
+                    include_datasheets: cli.dataset_include_datasheet.clone(),
+                    command: std::env::args().collect::<Vec<_>>().join(" "),
+                    min_effect_bps: cli.dataset_min_effect_bps,
+                };
+                let directory = dataset::run(&config, options).await?;
+                println!("{}", directory.display());
+            }
+            #[cfg(not(feature = "elm"))]
+            return Err(
+                "elm-dataset-build requires a Gail binary built with --features elm".into(),
             );
         }
     }

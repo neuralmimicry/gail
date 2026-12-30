@@ -27,7 +27,7 @@ use crate::{
         classify_training_failure, upsert_training_observation,
     },
     model_credentials::ModelCredentialVault,
-    trainer_base_models, trainer_teacher,
+    personal_data, trainer_base_models, trainer_teacher,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -896,6 +896,7 @@ fn is_non_retryable_training_error(error: &str) -> bool {
         || error.contains("cannot be registered as safetensors")
         || error.contains("synthetic bootstrap")
         || error.contains("not a production")
+        || error.contains(personal_data::PERSONAL_TRADING_ONLY)
 }
 
 struct TrainingOutcome {
@@ -1764,6 +1765,13 @@ async fn ensure_active_serving_target(trainer: &TrainerConfig, metrics_path: &st
     let mut value: Value = serde_json::from_str(&raw).map_err(|error| {
         GailError::invalid_config(format!("invalid active training snapshot pointer: {error}"))
     })?;
+    if let Some(snapshot_id) = active_snapshot_id(trainer)? {
+        refuse_restricted_snapshot(
+            trainer,
+            &snapshot_id,
+            "serving-target reconciliation of the active snapshot",
+        )?;
+    }
     let selection = select_serving_target(trainer, metrics_path).await?;
     let target = json!({
         "host_id": selection.target.host_id,
@@ -2851,6 +2859,10 @@ async fn register_snapshot_with_ollama(
     snapshot_id: &str,
     snapshot_dir: &Path,
 ) -> Result<OllamaRegistrationMode> {
+    personal_data::refuse_release(
+        snapshot_restriction(snapshot_dir),
+        "registration of a trained model for serving",
+    )?;
     let tagged_model = format!("{}:{}", trainer.model_prefix, snapshot_id);
     let modelfile_path = snapshot_dir.join("Modelfile");
     let modelfile = if modelfile_path.exists() {
@@ -2917,6 +2929,10 @@ async fn register_snapshot_with_ollama(
 /// llama.cpp service.  The rename is atomic on the shared filesystem, so the
 /// watcher can never restart llama.cpp against a partially written GGUF.
 async fn publish_llama_cpp_adapter(snapshot_dir: &Path, snapshot_id: &str) -> Result<()> {
+    personal_data::refuse_release(
+        snapshot_restriction(snapshot_dir),
+        "publication of the llama.cpp adapter",
+    )?;
     let source = snapshot_dir.join("adapter.gguf");
     let metadata = fs::metadata(&source).await.map_err(|error| {
         GailError::invalid_config(format!(
@@ -3690,12 +3706,29 @@ async fn choose_training_targets(
 
 /// Write the snapshot dataset (one line per example, with its source) and
 /// its lineage file next to it (`<snapshot>.lineage.json`).
+///
+/// Refuses a restricted row and records in the lineage that every row was
+/// screened: without that record the snapshot cannot be published or resumed.
 async fn write_dataset(
     entries: &[llm_ledger::LedgerInteraction],
     examples: &[trainer_teacher::DatasetExample],
     lineage: &Value,
     path: &Path,
 ) -> Result<()> {
+    for example in examples {
+        personal_data::refuse_release(
+            entries
+                .get(example.entry_index)
+                .and_then(personal_data::ledger_restriction),
+            "training a shared model on a ledger row",
+        )?;
+    }
+    let mut lineage = lineage.clone();
+    lineage[PERSONAL_DATA_LINEAGE_KEY] = json!({
+        "screened": true,
+        "policy_date": personal_data::POLICY_DATE,
+        "restriction": Value::Null,
+    });
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).await?;
     }
@@ -3715,8 +3748,39 @@ async fn write_dataset(
         file.write_all(rendered.as_bytes()).await?;
     }
     file.flush().await?;
-    write_json(dataset_lineage_path(path).as_path(), lineage).await?;
+    write_json(dataset_lineage_path(path).as_path(), &lineage).await?;
     Ok(())
+}
+
+/// Lineage object [`write_dataset`] adds once every row passed the personal
+/// data screen.
+const PERSONAL_DATA_LINEAGE_KEY: &str = "personal_data";
+
+/// The use restriction on a trained snapshot. A snapshot whose lineage does
+/// not record the screen was trained before it existed, on whatever the ledger
+/// held (trading exchanges included), or resumed from such an adapter.
+fn snapshot_restriction(snapshot_dir: &Path) -> Option<&'static str> {
+    let screened = std::fs::read_to_string(snapshot_dir.join("dataset_lineage.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|lineage| lineage.get(PERSONAL_DATA_LINEAGE_KEY).cloned())
+        .is_some_and(|record| {
+            record.get("screened").and_then(Value::as_bool) == Some(true)
+                && record.get("restriction").is_some_and(Value::is_null)
+        });
+    (!screened).then_some(personal_data::PERSONAL_TRADING_ONLY)
+}
+
+/// Whether the named snapshot under `output_root` may leave the trainer.
+fn refuse_restricted_snapshot(
+    trainer: &TrainerConfig,
+    snapshot_id: &str,
+    path: &str,
+) -> Result<()> {
+    let snapshot_dir = PathBuf::from(&trainer.output_root)
+        .join("snapshots")
+        .join(snapshot_id);
+    personal_data::refuse_release(snapshot_restriction(&snapshot_dir), path)
 }
 
 /// Lineage file written next to a snapshot dataset.
@@ -3741,6 +3805,7 @@ async fn dataset_lineage_summary(snapshot_dir: &Path) -> Value {
         "teacher_mode": lineage.pointer("/teacher/mode"),
         "teacher_resolved_models": lineage.pointer("/teacher/resolved_models"),
         "teacher_served_models": lineage.pointer("/teacher/served_models"),
+        "personal_data": lineage.get(PERSONAL_DATA_LINEAGE_KEY),
     })
 }
 
@@ -3782,7 +3847,16 @@ fn active_adapter_path(trainer: &TrainerConfig) -> Result<Option<PathBuf>> {
         return Ok(None);
     };
     let root = PathBuf::from(&trainer.output_root);
-    let adapter = root.join("snapshots").join(snapshot).join("adapter");
+    let snapshot_dir = root.join("snapshots").join(&snapshot);
+    if let Some(restriction) = snapshot_restriction(&snapshot_dir) {
+        tracing::warn!(
+            snapshot = %snapshot,
+            restriction,
+            "not resuming from the active adapter: its training data was not screened for personal trading rows; training starts from the base model"
+        );
+        return Ok(None);
+    }
+    let adapter = snapshot_dir.join("adapter");
     let resolved_root = std::fs::canonicalize(&root).map_err(|error| {
         GailError::invalid_config(format!("failed to resolve training output root: {error}"))
     })?;
@@ -3803,6 +3877,10 @@ async fn publish_active_snapshot(
     snapshot_dir: &Path,
     serving_target: Option<&ServingTargetSelection>,
 ) -> Result<()> {
+    personal_data::refuse_release(
+        snapshot_restriction(snapshot_dir),
+        "publication of the active training snapshot",
+    )?;
     let adapter = snapshot_dir.join("adapter");
     let metadata = fs::metadata(&adapter).await.map_err(|error| {
         GailError::invalid_config(format!("trained snapshot adapter is unavailable: {error}"))
@@ -3850,6 +3928,7 @@ async fn rollback_ollama_alias(
     let Some(previous_snapshot) = previous_snapshot else {
         return Ok(());
     };
+    refuse_restricted_snapshot(trainer, previous_snapshot, "rollback of the serving alias")?;
     ollama_api_post(
         &ollama_api_client(),
         trainer,
@@ -4307,6 +4386,97 @@ mod tests {
                 .is_empty(),
             "an invalid teacher section never calls the gateway"
         );
+    }
+
+    #[tokio::test]
+    async fn personal_trading_data_never_reaches_a_served_model() {
+        use crate::personal_data::PERSONAL_TRADING_ONLY;
+        use crate::trainer_teacher::{TeacherStageReport, original_examples, snapshot_lineage};
+        let temp = tempfile::tempdir().expect("tempdir");
+        let teacher = crate::config::TrainerTeacherConfig::default();
+        let write = |entries: Vec<crate::llm_ledger::LedgerInteraction>, id: &'static str| {
+            let path = temp.path().join("datasets").join(format!("{id}.jsonl"));
+            let report = TeacherStageReport::new(&teacher);
+            async move {
+                let examples = original_examples(&entries);
+                let lineage = snapshot_lineage(id, &examples, &report);
+                super::write_dataset(&entries, &examples, &lineage, &path)
+                    .await
+                    .map(|()| path)
+            }
+        };
+        // A trading row cannot enter a dataset.
+        let mut trading = ledger_row(2, "hold");
+        trading.workflow = "trading".to_string();
+        let error = write(vec![ledger_row(1, "ok"), trading], "snap-mixed")
+            .await
+            .expect_err("a trading row is refused")
+            .to_string();
+        assert!(error.contains(PERSONAL_TRADING_ONLY), "{error}");
+        assert!(super::is_non_retryable_training_error(&error));
+        assert!(!temp.path().join("datasets/snap-mixed.jsonl").exists());
+
+        // An adapter trained before the screen existed cannot be resumed,
+        // registered, published, rolled back to or given a serving target.
+        let trainer = crate::config::TrainerConfig {
+            output_root: temp.path().to_string_lossy().into_owned(),
+            ..crate::config::TrainerConfig::default()
+        };
+        let legacy = temp.path().join("snapshots").join("snap-legacy");
+        std::fs::create_dir_all(legacy.join("adapter")).unwrap();
+        std::fs::write(legacy.join("adapter.gguf"), b"GGUF-legacy").unwrap();
+        std::fs::write(
+            legacy.join("dataset_lineage.json"),
+            r#"{"version":1,"snapshot_id":"snap-legacy","examples":256}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join("active_snapshot.json"),
+            r#"{"snapshot_id":"snap-legacy"}"#,
+        )
+        .unwrap();
+        assert_eq!(super::active_adapter_path(&trainer).unwrap(), None);
+        for refusal in [
+            super::register_snapshot_with_ollama(&trainer, "snap-legacy", &legacy)
+                .await
+                .err(),
+            super::publish_llama_cpp_adapter(&legacy, "snap-legacy")
+                .await
+                .err(),
+            super::publish_active_snapshot(&trainer, "snap-legacy", &legacy, None)
+                .await
+                .err(),
+            super::rollback_ollama_alias(&trainer, Some("snap-legacy"))
+                .await
+                .err(),
+            super::ensure_active_serving_target(&trainer, "")
+                .await
+                .err(),
+        ] {
+            let refusal = refusal.expect("refused").to_string();
+            assert!(refusal.contains(PERSONAL_TRADING_ONLY), "{refusal}");
+        }
+        assert!(!temp.path().join("serving").join("adapter.gguf").exists());
+
+        // A screened snapshot is published and resumed as before.
+        let dataset = write(vec![ledger_row(1, "ok")], "snap-clean")
+            .await
+            .expect("clean dataset");
+        let clean = temp.path().join("snapshots").join("snap-clean");
+        std::fs::create_dir_all(clean.join("adapter")).unwrap();
+        std::fs::write(clean.join("adapter.gguf"), b"GGUF-clean").unwrap();
+        std::fs::copy(
+            super::dataset_lineage_path(&dataset),
+            clean.join("dataset_lineage.json"),
+        )
+        .unwrap();
+        super::publish_llama_cpp_adapter(&clean, "snap-clean")
+            .await
+            .expect("clean adapter published");
+        super::publish_active_snapshot(&trainer, "snap-clean", &clean, None)
+            .await
+            .expect("clean snapshot published");
+        assert!(super::active_adapter_path(&trainer).unwrap().is_some());
     }
 
     #[tokio::test]

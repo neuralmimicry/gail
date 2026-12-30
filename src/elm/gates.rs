@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{ElmArtifact, LifecycleStage, ModelRegistry};
 use crate::elm_config::FeatureSchema;
 use crate::elm_config::{ElmConfig, ElmMode};
+use crate::personal_data::{Principal, may_serve};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -47,6 +48,9 @@ pub enum GateReason {
     BaselineAvailable,
     QualifiedModelUnavailable,
     TradingInfluenceDisabled,
+    /// The model learned from the operator's personal trading data and the
+    /// decision is not the operator's.
+    PersonalTradingOnly,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -103,6 +107,8 @@ pub fn active_gate_processes(task_id: &str) -> Vec<String> {
 pub struct DecisionContext<'a> {
     pub decision_id: &'a str,
     pub task_id: &'a str,
+    /// On whose behalf the decision is made.
+    pub principal: Principal,
     pub tenant_scope: &'a str,
     pub feature_schema: &'a FeatureSchema,
     pub feature_values: &'a [f64],
@@ -198,6 +204,9 @@ pub fn admit<'a>(
     }
     if artifact.metadata.fixture_only {
         return fail(GateReason::ModelUnqualified);
+    }
+    if !may_serve(artifact.restriction(), context.principal) {
+        return fail(GateReason::PersonalTradingOnly);
     }
     if artifact
         .metadata
@@ -377,6 +386,13 @@ mod tests {
     }
 
     fn registry_with_stage(target_stage: LifecycleStage) -> (tempfile::TempDir, ModelRegistry) {
+        registry_with(target_stage, None)
+    }
+
+    fn registry_with(
+        target_stage: LifecycleStage,
+        restriction: Option<&str>,
+    ) -> (tempfile::TempDir, ModelRegistry) {
         let directory = tempfile::tempdir().unwrap();
         let registry = ModelRegistry::open(directory.path(), 4 * 1024 * 1024).unwrap();
         let features = (0..32)
@@ -403,6 +419,7 @@ mod tests {
                 domain_scope: "test".into(),
                 horizon_seconds: None,
                 fixture_only: false,
+                restriction: restriction.map(str::to_string),
             },
         )
         .unwrap();
@@ -467,6 +484,7 @@ mod tests {
         DecisionContext {
             decision_id: "decision-1",
             task_id: "routing_candidate_utility",
+            principal: Principal::Other,
             tenant_scope: "local",
             feature_schema: schema,
             feature_values: values,
@@ -511,6 +529,24 @@ mod tests {
             admit(&config, &registry, &current).reason,
             Some(GateReason::StaleInput)
         );
+    }
+
+    #[test]
+    fn a_personal_trading_model_serves_nobody_but_the_operator() {
+        let (_directory, registry) = registry_with(
+            LifecycleStage::Active,
+            Some(crate::personal_data::PERSONAL_TRADING_ONLY),
+        );
+        let config = configured();
+        let schema = schema();
+        let values = [0.2];
+        let mut current = context(&schema, &values);
+        let refused = admit(&config, &registry, &current);
+        assert_eq!(refused.reason, Some(GateReason::PersonalTradingOnly));
+        assert!(refused.artifact.is_none());
+        assert_eq!(refused.influence_cap, 0.0);
+        current.principal = Principal::Operator;
+        assert!(admit(&config, &registry, &current).artifact.is_some());
     }
 
     #[test]

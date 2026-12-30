@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use gail::elm::ModelRegistry;
+use gail::{elm::ModelRegistry, personal_data::Principal};
 
 #[derive(Debug, Parser)]
 #[command(name = "gail-elm-admin")]
@@ -36,7 +36,10 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let registry = ModelRegistry::open(cli.registry, cli.maximum_artifact_bytes)?;
     match cli.command {
-        Command::Status => println!("{}", serde_json::to_string_pretty(&registry.status_json())?),
+        Command::Status => println!(
+            "{}",
+            serde_json::to_string_pretty(&registry.status_json(Principal::Operator))?
+        ),
         Command::Rollback {
             task,
             expected_revision,

@@ -4,6 +4,7 @@
 //! training admission, mirror delivery, or trading execution authority.
 
 pub mod data;
+pub mod dataset;
 pub mod executor;
 pub mod gates;
 pub mod integrations;
@@ -23,6 +24,8 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
+
+use crate::personal_data::{Principal, effective_restriction, may_serve};
 
 pub use model::{ElmArtifact, FeatureSchema, TaskKind};
 
@@ -73,6 +76,17 @@ pub struct RegistryRecord {
     pub reason: Option<String>,
     pub updated_at: u64,
     pub fixture_only: bool,
+    /// Use restriction of the model (`crate::personal_data`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restriction: Option<String>,
+}
+
+impl RegistryRecord {
+    /// The restriction the model is under. Records written before the tag
+    /// existed are judged by their task.
+    pub fn effective_restriction(&self) -> Option<&str> {
+        effective_restriction(self.restriction.as_deref(), &self.task_id, "")
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -452,6 +466,7 @@ impl ModelRegistry {
             ),
             updated_at: unix_seconds(),
             fixture_only: artifact.metadata.fixture_only,
+            restriction: artifact.restriction().map(str::to_string),
         };
         let mut next = state.file.clone();
         next.revision = revision;
@@ -477,6 +492,13 @@ impl ModelRegistry {
                 .join(format!("{}.json", record.model_id)),
             bytes,
         )
+    }
+
+    /// Whether `principal` may read or be served by `model_id`. An unknown
+    /// model is not servable.
+    pub fn may_serve(&self, model_id: &str, principal: Principal) -> bool {
+        self.record(model_id)
+            .is_some_and(|record| may_serve(record.effective_restriction(), principal))
     }
 
     pub fn evaluation_json(&self, model_id: &str) -> Result<serde_json::Value> {
@@ -772,11 +794,26 @@ impl ModelRegistry {
         Ok(event)
     }
 
-    pub fn status_json(&self) -> serde_json::Value {
-        serde_json::json!({ "revision": self.revision(), "models": self.records().iter().map(|record| serde_json::json!({
-            "model_id": record.model_id, "task_id": record.task_id, "digest": record.digest,
-            "stage": record.stage, "fixture_only": record.fixture_only, "reason": record.reason,
-        })).collect::<Vec<_>>() })
+    /// The registry as `principal` may see it. Restricted models are counted
+    /// but not described to anybody but the operator.
+    pub fn status_json(&self, principal: Principal) -> serde_json::Value {
+        let records = self.records();
+        let visible = records
+            .iter()
+            .filter(|record| may_serve(record.effective_restriction(), principal))
+            .map(|record| {
+                serde_json::json!({
+                    "model_id": record.model_id, "task_id": record.task_id, "digest": record.digest,
+                    "stage": record.stage, "fixture_only": record.fixture_only, "reason": record.reason,
+                    "restriction": record.effective_restriction(),
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "revision": self.revision(),
+            "withheld_personal_trading_only": records.len() - visible.len(),
+            "models": visible,
+        })
     }
 }
 
@@ -853,6 +890,10 @@ mod tests {
     use model::{AlgorithmFamily, FitOptions};
 
     fn artifact() -> ElmArtifact {
+        artifact_for("routing_candidate_utility", None)
+    }
+
+    fn artifact_for(task_id: &str, restriction: Option<&str>) -> ElmArtifact {
         let schema = FeatureSchema {
             id: "registry-test:v1".into(),
             version: 1,
@@ -870,7 +911,7 @@ mod tests {
             &targets,
             None,
             FitOptions {
-                task_id: "routing_candidate_utility".into(),
+                task_id: task_id.into(),
                 family: AlgorithmFamily::Ridge,
                 hidden_units: 0,
                 seed: 7,
@@ -884,9 +925,49 @@ mod tests {
                 domain_scope: "test".into(),
                 horizon_seconds: None,
                 fixture_only: false,
+                restriction: restriction.map(str::to_string),
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn restricted_models_are_listed_only_to_the_operator() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = ModelRegistry::open(directory.path(), 4 * 1024 * 1024).unwrap();
+        let open = artifact();
+        let open_id = open.metadata.model_id.clone();
+        registry
+            .publish_candidate(open, registry.revision())
+            .unwrap();
+        // One tagged model, and one trading model fitted before tags existed.
+        let tagged = artifact_for(
+            "routing_candidate_utility",
+            Some(crate::personal_data::PERSONAL_TRADING_ONLY),
+        );
+        let untagged = artifact_for("quant_net_edge", None);
+        let restricted = [
+            tagged.metadata.model_id.clone(),
+            untagged.metadata.model_id.clone(),
+        ];
+        for item in [tagged, untagged] {
+            registry
+                .publish_candidate(item, registry.revision())
+                .unwrap();
+        }
+        let others = registry.status_json(Principal::Other);
+        assert_eq!(others["withheld_personal_trading_only"], 2);
+        assert_eq!(others["models"].as_array().unwrap().len(), 1);
+        assert!(registry.may_serve(&open_id, Principal::Other));
+        for id in &restricted {
+            assert!(!others.to_string().contains(id.as_str()));
+            assert!(!registry.may_serve(id, Principal::Other));
+            assert!(registry.may_serve(id, Principal::Operator));
+        }
+        let operator = registry.status_json(Principal::Operator);
+        assert_eq!(operator["withheld_personal_trading_only"], 0);
+        assert_eq!(operator["models"].as_array().unwrap().len(), 3);
+        assert!(!registry.may_serve("no-such-model", Principal::Operator));
     }
 
     fn advance_to_evaluated(registry: &ModelRegistry) -> String {

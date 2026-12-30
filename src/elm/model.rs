@@ -157,6 +157,10 @@ pub struct ModelMetadata {
     pub horizon_seconds: Option<u64>,
     pub expiry_unix_seconds: Option<u64>,
     pub fixture_only: bool,
+    /// Use restriction inherited from the training data. Part of the
+    /// artefact digest; read it through [`ElmArtifact::restriction`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restriction: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -206,6 +210,7 @@ pub struct FitOptions {
     pub domain_scope: String,
     pub horizon_seconds: Option<u64>,
     pub fixture_only: bool,
+    pub restriction: Option<String>,
 }
 
 impl Default for FitOptions {
@@ -225,6 +230,7 @@ impl Default for FitOptions {
             domain_scope: "unspecified".into(),
             horizon_seconds: None,
             fixture_only: true,
+            restriction: None,
         }
     }
 }
@@ -443,6 +449,7 @@ impl ElmArtifact {
                 horizon_seconds: options.horizon_seconds,
                 expiry_unix_seconds: None,
                 fixture_only: options.fixture_only,
+                restriction: options.restriction,
             },
             target_schema_id: format!("{task_id}:v1"),
             feature_schema: schema,
@@ -595,6 +602,16 @@ impl ElmArtifact {
             serde_json::to_vec(self).map_err(|error| ElmError::Artifact(error.to_string()))?;
         self.content_sha256 = hex::encode(Sha256::digest(bytes));
         Ok(())
+    }
+
+    /// The restriction the model is under. A trading model fitted before the
+    /// tag existed is restricted all the same.
+    pub fn restriction(&self) -> Option<&str> {
+        crate::personal_data::effective_restriction(
+            self.metadata.restriction.as_deref(),
+            &self.metadata.task_id,
+            &self.metadata.domain_scope,
+        )
     }
 
     pub fn verify(&self) -> Result<()> {
