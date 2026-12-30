@@ -21,9 +21,11 @@ pub mod config;
 pub mod datalake;
 pub mod decision;
 pub mod economics;
+pub mod evidence;
 pub mod fuzzy;
 pub mod maker_grid;
 pub mod market_sampler;
+pub mod observation;
 pub mod octobot;
 pub mod outcomes;
 pub mod qualification;
@@ -31,9 +33,13 @@ pub mod quant;
 pub mod quantitative;
 pub mod refiner;
 pub mod regime_overlay;
+pub mod regime_tags;
+pub mod reversal;
 mod review_worker;
+pub mod risk_gate;
 pub mod slippage;
 pub mod state;
+pub mod stats;
 pub mod venue_assets;
 pub mod venue_candles;
 pub mod venue_order_rules;
@@ -69,12 +75,15 @@ use datalake::{
 };
 use decision::{DecisionEngine, TradeDecision};
 use economics::adverse_reprice_drift_bps;
+use evidence::{
+    AttemptResult, GateRecord, SOURCE_GATED_SHADOW, SOURCE_OVERLAY, SOURCE_OVERRIDE, SOURCE_SIGNAL,
+};
 use fuzzy::{FuzzyEngine, FuzzyInputs};
 use octobot::{
     MarketSnapshot, OCTOBOT_MARKET_SNAPSHOT_HARD_LIMIT, OctobotClient, OctobotExchange,
     OctobotLogEntry, OctobotPortfolio, OctobotTrade, OrderPlacementError, VenueMinimumRejection,
 };
-use outcomes::TradeMarkout;
+use outcomes::{ExecutionPath, TradeMarkout};
 use qualification::PaperQualificationPolicy;
 use quant::{QuantMode, evaluate_symbol as evaluate_quant_symbol, evaluate_universe};
 use quantitative::backtest::NativeBacktestReport;
@@ -82,6 +91,8 @@ use quantitative::regime::OverlayActionKind;
 use quantitative::sleeves::{evaluate_sleeves_async, market_key as sleeve_market_key};
 use quantitative::telemetry::reprice_net_edge;
 use refiner::RefinerClient;
+use regime_tags::RegimeTags;
+use risk_gate::{GateSide, GateVerdict, RiskSample};
 use state::{
     ExecutedTrade, ExecutionIntentClaim, SharedTradingState, TradeAction, TradeOverride,
     TradeRecordSource, TradingState,
@@ -349,20 +360,6 @@ async fn run_evaluation_loop(
         let mut state = state.0.lock().await;
         state.api_schema = restored_api_schema.clone();
     }
-    let octobot = OctobotClient::new_with_schema(
-        &config.octobot_base_url,
-        config.octobot_password.as_deref(),
-        config.octobot_timeout_seconds,
-        restored_api_schema,
-    )
-    .with_venue_order_rules(venue_order_rules::VenueOrderRules::from_config(&config));
-    let restored_exchange_circuit = {
-        let current = state.0.lock().await;
-        current.exchange_circuit.clone()
-    };
-    octobot
-        .restore_exchange_circuit(restored_exchange_circuit)
-        .await;
     let venue_tickers = VenueTickerClient::new(
         config.venue_tickers_enabled,
         &config.venue_ticker_endpoints,
@@ -370,6 +367,21 @@ async fn run_evaluation_loop(
         config.venue_ticker_timeout_seconds,
         config.venue_max_quote_volume_btc_multiple,
     );
+    let octobot = OctobotClient::new_with_schema(
+        &config.octobot_base_url,
+        config.octobot_password.as_deref(),
+        config.octobot_timeout_seconds,
+        restored_api_schema,
+    )
+    .with_venue_order_rules(venue_order_rules::VenueOrderRules::from_config(&config))
+    .with_market_screen(&config.excluded_markets, Some(venue_tickers.clone()));
+    let restored_exchange_circuit = {
+        let current = state.0.lock().await;
+        current.exchange_circuit.clone()
+    };
+    octobot
+        .restore_exchange_circuit(restored_exchange_circuit)
+        .await;
     let venue_assets = VenueAssetClient::new(
         &config.venue_asset_metadata_endpoints,
         config.venue_ticker_timeout_seconds,
@@ -733,6 +745,7 @@ async fn run_evaluation_loop(
                 // The evaluation snapshot is durable before slower maintenance
                 // cycles begin. Individual filled orders also persist eagerly.
                 state.persist(&data_path).await;
+                evidence::refresh_if_due(&config, &state, &data_path).await;
 
                 // Provider-heavy maintenance returns plans to this single
                 // execution owner. It cannot queue unbounded work or race the
@@ -1047,23 +1060,27 @@ async fn run_single_evaluation(
             evaluation_snapshot_limit,
         )
         .await;
-    let mut market_snapshots = filter_fresh_market_snapshots(
+    let fresh_market_snapshots = filter_fresh_market_snapshots(
         fetched_market_snapshots.clone(),
         config.market_snapshot_ttl_seconds,
     );
+    let fresh_count = fresh_market_snapshots.len();
+    // A price OctoBot stopped refreshing still carries a current fetch time;
+    // the observation screen catches it before anything reads it.
+    let (mut market_snapshots, stale_market_snapshots, observation_screen) =
+        screen_market_observations(state, venue_tickers, fresh_market_snapshots).await;
+    log_stale_observations(state, "Evaluation", &observation_screen).await;
     // OctoBot has 24h statistics only for the pairs it watches; the rest of
     // this cycle's sample had none, so their scores collapsed toward zero and
     // the watched pairs always won the advisory and decision ranking.
     let venue_statistics = enrich_with_venue_statistics(venue_tickers, &mut market_snapshots).await;
-    if market_snapshots.len() != fetched_market_snapshots.len() {
+    if fresh_count != fetched_market_snapshots.len() {
         state
             .log_warn(
                 "market_data",
                 format!(
                     "Discarded {} stale, future, invalid, or out-of-order market snapshots",
-                    fetched_market_snapshots
-                        .len()
-                        .saturating_sub(market_snapshots.len())
+                    fetched_market_snapshots.len().saturating_sub(fresh_count)
                 ),
             )
             .await;
@@ -1079,6 +1096,11 @@ async fn run_single_evaluation(
     }
     resolve_trade_markouts(state, &market_snapshots, config).await;
     let historical_features = if let Some(lake) = market_data_lake {
+        if !stale_market_snapshots.is_empty() {
+            // Kept as evidence, flagged `observation_stale`; history readers
+            // and the dataset builder see the flag.
+            lake.ingest_snapshots(&stale_market_snapshots).await;
+        }
         let ingest_summary = lake.ingest_snapshots(&market_snapshots).await;
         if ingest_summary.file_error.is_some() || ingest_summary.postgres_error.is_some() {
             state
@@ -1138,6 +1160,20 @@ async fn run_single_evaluation(
         task.abort();
     }
     let market_regime = compute_market_regime_contagion(&market_snapshots);
+    {
+        let now = now_ts();
+        let mut current = state.0.lock().await;
+        let regime_tags = current.evidence.regime_tags.clone();
+        current.reversal.observe(
+            &market_snapshots,
+            &historical_features,
+            &regime_tags,
+            assumed_round_trip_cost_bps(config),
+            markout_tolerance_seconds(config),
+            now,
+            &config.reversal,
+        );
+    }
 
     // --- 2. Build research query ---
     // Keep pre-consensus market ranking for research context only.
@@ -1173,6 +1209,20 @@ async fn run_single_evaluation(
         octobot.get_recent_logs(25),
         research_future,
     );
+
+    let regime_tags = {
+        let now = now_ts();
+        let mut current = state.0.lock().await;
+        let mut tags = current.evidence.regime_tags.refreshed(
+            &historical_features,
+            &current.regime_overlay,
+            now,
+        );
+        tags.observe_research(&research.context, now);
+        current.evidence.regime_tags = tags.clone();
+        tags
+    };
+    advisor.set_regime_tags(&regime_tags);
 
     // Portfolio.
     let portfolio = match portfolio_result {
@@ -1508,28 +1558,6 @@ async fn run_single_evaluation(
         consensus.action, consensus.signal, consensus.confidence, consensus.responders
     );
 
-    let execution_gate_reason = degraded_live_execution_reason(&consensus, config);
-    if let Some(reason) = execution_gate_reason.as_deref() {
-        warn!(
-            "trading: live execution gated by AI quality checks: {}",
-            reason
-        );
-        state
-            .log(
-                "warn",
-                "decision",
-                format!("Execution gated: {reason}"),
-                json!({
-                    "responders": consensus.responders,
-                    "failures": consensus.failures,
-                    "coverage": consensus_coverage(&consensus),
-                    "average_risk": consensus_average_risk(&consensus),
-                    "agreement": consensus_agreement(&consensus),
-                }),
-            )
-            .await;
-    }
-
     let effective_trade_floor = effective_micro_trade_floor_usd(state, config).await;
     let target_selection = if quant_primary {
         select_quant_primary_market(
@@ -1549,6 +1577,39 @@ async fn run_single_evaluation(
             &historical_features,
         )
     };
+    let risk_verdict = judge_advisor_risk(
+        config,
+        state,
+        &consensus,
+        target_selection.snapshot.as_ref(),
+        &historical_features,
+        &regime_tags,
+        quant_primary,
+    )
+    .await;
+    let execution_gate_reason = degraded_live_execution_reason(&consensus, config, &risk_verdict);
+    if let Some(reason) = execution_gate_reason.as_deref() {
+        warn!(
+            "trading: live execution gated by AI quality checks: {}",
+            reason
+        );
+        state
+            .log(
+                "warn",
+                "decision",
+                format!("Execution gated: {reason}"),
+                json!({
+                    "responders": consensus.responders,
+                    "failures": consensus.failures,
+                    "coverage": consensus_coverage(&consensus),
+                    "average_risk": consensus_average_risk(&consensus),
+                    "agreement": consensus_agreement(&consensus),
+                    "risk_gate": risk_verdict,
+                }),
+            )
+            .await;
+    }
+
     record_quant_evaluation(
         state,
         &quant_signal,
@@ -1560,6 +1621,7 @@ async fn run_single_evaluation(
             llm_snapshot: target_selection.snapshot.as_ref(),
             llm_evaluation_allowed: execution_gate_reason.is_none()
                 && target_selection.override_reason.is_none(),
+            regime_tags: &regime_tags,
             config,
             now: now_ts(),
         },
@@ -1574,6 +1636,8 @@ async fn run_single_evaluation(
     // The operator override `decide()` acted on, with its decision. It is
     // attempted once below and then cleared, whatever the outcome.
     let mut attempted_override: Option<(TradeOverride, TradeDecision)> = None;
+    // The decision the advisor gate stopped, before it became a hold.
+    let mut gated_shadow: Option<TradeDecision> = None;
 
     for snapshot in evaluation_targets {
         let snapshot_history = snapshot.and_then(|target| {
@@ -1603,10 +1667,24 @@ async fn run_single_evaluation(
             (decision, applied_override)
         };
 
+        if decision.exchange.trim().is_empty()
+            && let Some(target) = snapshot
+        {
+            decision.exchange = target.exchange.clone();
+        }
+        if decision.symbol.trim().is_empty()
+            && let Some(target) = snapshot
+        {
+            decision.symbol = target.symbol.clone();
+        }
+
         if !decision.override_applied
             && decision_is_actionable(&decision.action)
             && let Some(reason) = execution_gate_reason.as_deref()
         {
+            if target_selection.override_reason.is_none() {
+                gated_shadow = Some(decision.clone());
+            }
             decision = TradeDecision {
                 action: TradeAction::Hold,
                 amount_usd: 0.0,
@@ -1624,17 +1702,6 @@ async fn run_single_evaluation(
                 rationale: format!("Target validation failed: {reason}"),
                 ..decision
             };
-        }
-
-        if decision.exchange.trim().is_empty()
-            && let Some(target) = snapshot
-        {
-            decision.exchange = target.exchange.clone();
-        }
-        if decision.symbol.trim().is_empty()
-            && let Some(target) = snapshot
-        {
-            decision.symbol = target.symbol.clone();
         }
 
         let logged_exchange = if decision.exchange.trim().is_empty() {
@@ -1783,7 +1850,10 @@ async fn run_single_evaluation(
                     })
                 }),
                 "execution_gate_reason": execution_gate_reason,
+                "risk_gate": risk_verdict,
+                "regime_tags": regime_tags,
                 "venue_statistics": venue_statistics,
+                "observation_screen": observation_screen,
                 "excluded_markets": excluded_markets,
                 "asset_exclusions": asset_exclusions.summary(),
                 "target_selection": {
@@ -1815,15 +1885,19 @@ async fn run_single_evaluation(
         )
         .await;
     } else {
-        for candidate in deduped_actionables
+        let ungated = deduped_actionables
             .iter()
             .take(MAX_EXECUTIONS_PER_EVALUATION)
-        {
+            .map(|candidate| (&candidate.decision, None));
+        let gated = gated_shadow
+            .iter()
+            .map(|decision| (decision, execution_gate_reason.clone()));
+        for (decision, blocked) in ungated.chain(gated) {
+            let gate = GateRecord::new(&risk_verdict, blocked);
             // A coin the regime overlay has never tracked is checked before
             // it is bought; a tracked `off` coin is also refused at execution.
             if let Some(reason) =
-                regime_overlay::buy_block_reason(config, state, venue_candles, &candidate.decision)
-                    .await
+                regime_overlay::buy_block_reason(config, state, venue_candles, decision).await
             {
                 state
                     .log_skip(
@@ -1831,20 +1905,22 @@ async fn run_single_evaluation(
                         "regime_overlay",
                         format!("Trade skipped: {reason}"),
                         json!({
-                            "exchange": candidate.decision.exchange,
-                            "symbol": candidate.decision.symbol,
+                            "exchange": decision.exchange,
+                            "symbol": decision.symbol,
+                            "gate_reason": gate.blocked,
                         }),
                     )
                     .await;
                 continue;
             }
             let elm_fingerprint = advisor.qualification_fingerprint();
-            execute_if_warranted(
+            execute_with_gate_record(
                 octobot,
-                &candidate.decision,
+                decision,
                 state,
                 config,
                 elm_fingerprint.as_deref(),
+                &gate,
             )
             .await;
         }
@@ -2499,7 +2575,13 @@ async fn plan_non_portfolio_discovery_cycle(
             &target_exchanges,
         ))
         .await;
-    let mut snapshots = merge_market_snapshots(sampled_snapshots, required_portfolio_snapshots);
+    let (mut snapshots, _stale_snapshots, observation_screen) = screen_market_observations(
+        state,
+        venue_tickers,
+        merge_market_snapshots(sampled_snapshots, required_portfolio_snapshots),
+    )
+    .await;
+    log_stale_observations(state, "Discovery", &observation_screen).await;
     let venue_statistics = enrich_with_venue_statistics(venue_tickers, &mut snapshots).await;
     resolve_trade_markouts(state, &snapshots, config).await;
     let historical_features = if let Some(lake) = market_data_lake {
@@ -2809,7 +2891,13 @@ async fn plan_signal_pruning(
             &target_exchanges,
         ))
         .await;
-    let mut snapshots = merge_market_snapshots(sampled_snapshots, required_portfolio_snapshots);
+    let (mut snapshots, _stale_snapshots, observation_screen) = screen_market_observations(
+        state,
+        venue_tickers,
+        merge_market_snapshots(sampled_snapshots, required_portfolio_snapshots),
+    )
+    .await;
+    log_stale_observations(state, "Portfolio pruning", &observation_screen).await;
     let venue_statistics = enrich_with_venue_statistics(venue_tickers, &mut snapshots).await;
     resolve_trade_markouts(state, &snapshots, config).await;
     let historical_features = if let Some(lake) = market_data_lake {
@@ -3069,6 +3157,19 @@ async fn evaluate_symbol_candidate(
         }
         consensus
     };
+    // Reviews have never been subject to the advisor risk gate and still are
+    // not; the gate only learns from what the market did next.
+    if quant_parameters.is_none() && consensus.responders > 0 {
+        let mut current = state.0.lock().await;
+        let sample = risk_sample(
+            config,
+            snapshot,
+            historical_features,
+            &consensus,
+            &current.evidence.regime_tags,
+        );
+        current.risk_gate.record(sample, &config.risk_gate);
+    }
     let fuzzy_inputs = compute_fuzzy_inputs(
         Some(snapshot),
         historical_features,
@@ -4229,9 +4330,71 @@ fn adaptive_schema_has_observations(schema: &adaptive_schema::AdaptiveApiSchema)
         || !schema.recent_adjustments.is_empty()
 }
 
+/// What is known now about a market an advisory covered.
+fn risk_sample(
+    config: &TradingConfig,
+    snapshot: &MarketSnapshot,
+    features: Option<&MarketHistoricalFeatures>,
+    consensus: &advisor::AiConsensus,
+    regime: &RegimeTags,
+) -> RiskSample {
+    // The horizon runs from when the price was read, which can be a whole
+    // advisor round before now.
+    let at = snapshot.fetched_at;
+    RiskSample {
+        exchange: snapshot.exchange.clone(),
+        symbol: snapshot.symbol.clone(),
+        at,
+        due_at: at + config.markout_horizon_seconds as f64,
+        entry_price: snapshot.price,
+        low_price: snapshot.price,
+        high_price: snapshot.price,
+        advisor_risk: (consensus.responders > 0).then(|| consensus_average_risk(consensus)),
+        volatility_day_pct: features.and_then(|features| features.volatility_day_pct),
+        regime: regime.clone(),
+        cost_bps: assumed_round_trip_cost_bps(config),
+        min_edge_bps: config.minimum_net_edge_bps,
+        exit_price: None,
+    }
+}
+
+/// The advisor risk gate's verdict on this cycle's consensus and target. The
+/// target also becomes a sample the gate learns from.
+///
+/// With quant primary there is no advisor score: its own risk score keeps the
+/// rule it always had.
+async fn judge_advisor_risk(
+    config: &TradingConfig,
+    state: &SharedTradingState,
+    consensus: &advisor::AiConsensus,
+    target: Option<&MarketSnapshot>,
+    features: &HashMap<String, MarketHistoricalFeatures>,
+    regime: &RegimeTags,
+    quant_primary: bool,
+) -> GateVerdict {
+    let Some(target) = target.filter(|_| !quant_primary && consensus.responders > 0) else {
+        return GateVerdict::bootstrap(consensus_average_risk(consensus));
+    };
+    let features = features.get(&market_feature_key(&target.exchange, &target.symbol));
+    let sample = risk_sample(config, target, features, consensus, regime);
+    let side = if consensus.signal < 0.0 {
+        GateSide::Sell
+    } else {
+        GateSide::Buy
+    };
+    let mut current = state.0.lock().await;
+    let verdict = current.risk_gate.verdict(side, &sample, &config.risk_gate);
+    current.risk_gate.record(sample, &config.risk_gate);
+    verdict
+}
+
+/// Why the advisory round is not good enough to act on. `risk` is the
+/// calibrated risk gate's verdict; the checks of the round itself (responders,
+/// coverage, agreement) are apart from it.
 pub(crate) fn degraded_live_execution_reason(
     consensus: &advisor::AiConsensus,
     config: &TradingConfig,
+    risk: &GateVerdict,
 ) -> Option<String> {
     if consensus.responders == 0 {
         return Some("No advisor responses available".to_string());
@@ -4262,10 +4425,8 @@ pub(crate) fn degraded_live_execution_reason(
         ));
     }
 
-    if average_risk >= 0.72 {
-        return Some(format!(
-            "Consensus risk too high ({average_risk:.2} >= 0.72)"
-        ));
+    if let Some(reason) = risk.reason() {
+        return Some(reason);
     }
 
     if consensus.responders >= 3 && agreement < 0.30 {
@@ -4307,7 +4468,12 @@ fn consensus_average_risk(consensus: &advisor::AiConsensus) -> f64 {
 
     let mut weighted_risk = 0.0;
     let mut weighted_total = 0.0;
-    for advice in consensus.advices.iter().filter(|advice| advice.parsed_ok) {
+    for advice in consensus.advices.iter().filter(|advice| {
+        advice.parsed_ok
+            && !advisor::AdvisorPromptVariant::is_experimental_risk_rubric_name(
+                &advice.prompt_variant,
+            )
+    }) {
         let weight = advice.weight.max(0.05);
         weighted_risk += advice.risk_score.clamp(0.0, 1.0) * weight;
         weighted_total += weight;
@@ -4319,6 +4485,32 @@ fn consensus_average_risk(consensus: &advisor::AiConsensus) -> f64 {
     }
 }
 
+/// Round-trip cost assumed for a trade that was not (yet) made: fees and
+/// expected slippage on both sides.
+fn assumed_round_trip_cost_bps(config: &TradingConfig) -> f64 {
+    2.0 * (bgb_float::effective_fee_bps(config) + config.estimated_slippage_bps)
+}
+
+/// How long after its horizon a shadow outcome may still be read: a quarter
+/// of the horizon, or one evaluation interval if that is longer.
+fn markout_tolerance_seconds(config: &TradingConfig) -> f64 {
+    (config.markout_horizon_seconds as f64 / 4.0).max(config.evaluation_interval_seconds as f64)
+}
+
+/// Follow the risk gate's samples through fresh prices.
+async fn observe_risk_samples(
+    state: &SharedTradingState,
+    snapshots: &[MarketSnapshot],
+    config: &TradingConfig,
+) {
+    state.0.lock().await.risk_gate.observe(
+        snapshots,
+        now_ts(),
+        markout_tolerance_seconds(config),
+        &config.risk_gate,
+    );
+}
+
 async fn resolve_trade_markouts(
     state: &SharedTradingState,
     snapshots: &[MarketSnapshot],
@@ -4327,9 +4519,13 @@ async fn resolve_trade_markouts(
     if snapshots.is_empty() {
         return;
     }
-    let round_trip_cost_bps =
-        2.0 * (bgb_float::effective_fee_bps(config) + config.estimated_slippage_bps);
+    observe_risk_samples(state, snapshots, config).await;
+    let round_trip_cost_bps = assumed_round_trip_cost_bps(config);
     let mut state = state.0.lock().await;
+    state
+        .evidence
+        .shadow_outcomes
+        .resolve_due(snapshots, now_ts(), round_trip_cost_bps);
     let resolved = state
         .outcome_ledger
         .resolve_due(snapshots, now_ts(), round_trip_cost_bps);
@@ -4367,6 +4563,8 @@ fn paper_decision_fingerprint(
         // never touches the decision path, so switching it on or off must not
         // reset this build's qualification (and pause overlay orders).
         fields.remove("maker_grid");
+        // The reversal arms only write shadow records.
+        fields.remove("reversal");
     }
     let material = serde_json::json!({
         "fingerprint_version": 2,
@@ -4386,6 +4584,7 @@ fn paper_qualification_policy(config: &TradingConfig) -> PaperQualificationPolic
         min_validated_intents: config.paper_qualification_min_validated_intents,
         validity_seconds: config.paper_qualification_validity_seconds as f64,
         intent_lease_seconds: config.execution_lease_seconds,
+        require_ungated_intent: config.paper_qualification_require_ungated_intent,
     }
 }
 
@@ -4507,8 +4706,9 @@ struct PaperIntentObservation {
 /// A repeat of `intent_key` within its lease is rejected as a duplicate and
 /// does not count again; it still advances the observed evaluation count, so
 /// a qualifying window is recognised on the next observation. `context` adds
-/// caller-specific fields (source and live blockers) to the log entry.
+/// caller-specific fields (live blockers) to the log entry.
 async fn observe_paper_intent(
+    source: &str,
     state: &SharedTradingState,
     config: &TradingConfig,
     build_revision: &str,
@@ -4523,6 +4723,7 @@ async fn observe_paper_intent(
         let evaluation_count = current.evaluation_count.saturating_add(1);
         let now = now_ts();
         let is_new = current.paper_qualification.observe_intent(
+            source,
             build_revision,
             intent_key,
             evaluation_count,
@@ -4540,6 +4741,7 @@ async fn observe_paper_intent(
     };
     state.persist(&PathBuf::from(&config.data_path)).await;
     let mut details = json!({
+        "source": source,
         "build_revision": build_revision,
         "intent_key": intent_key,
         "qualified": observation.qualified,
@@ -4564,6 +4766,8 @@ async fn observe_paper_intent(
     observation
 }
 
+/// Execute a decision the advisor risk gate has not judged: an overlay order,
+/// a maintenance plan or an operator override.
 async fn execute_if_warranted(
     octobot: &OctobotClient,
     decision: &TradeDecision,
@@ -4571,6 +4775,37 @@ async fn execute_if_warranted(
     config: &TradingConfig,
     elm_model_fingerprint: Option<&str>,
 ) -> ExecutionOutcome {
+    execute_with_gate_record(
+        octobot,
+        decision,
+        state,
+        config,
+        elm_model_fingerprint,
+        &GateRecord::default(),
+    )
+    .await
+}
+
+/// Run every execution check, then record the intent on paper or place the
+/// order. A decision the gate stopped (`gate.blocked`) is only ever recorded.
+async fn execute_with_gate_record(
+    octobot: &OctobotClient,
+    decision: &TradeDecision,
+    state: &SharedTradingState,
+    config: &TradingConfig,
+    elm_model_fingerprint: Option<&str>,
+    gate: &GateRecord,
+) -> ExecutionOutcome {
+    let source = if gate.blocked.is_some() {
+        SOURCE_GATED_SHADOW
+    } else if decision.override_applied {
+        SOURCE_OVERRIDE
+    } else if decision.regime_overlay.is_some() {
+        SOURCE_OVERLAY
+    } else {
+        SOURCE_SIGNAL
+    };
+    let mut adverse_drift_bps = 0.0;
     let mut execution_amount_usd = decision.amount_usd;
     let mut execution_exchange = decision.exchange.clone();
     let mut execution_reference_price = decision.reference_price;
@@ -4686,6 +4921,34 @@ async fn execute_if_warranted(
                 .await;
             return ExecutionOutcome::NotExecuted;
         }
+        // The fetch time above is Gail's own clock. Whether the price itself
+        // is still current is the observation book's verdict.
+        let price_observation =
+            state
+                .0
+                .lock()
+                .await
+                .observations
+                .verdict(&decision.exchange, &decision.symbol, now);
+        if let Some(verdict) = price_observation.filter(observation::ObservationVerdict::is_stale) {
+            state
+                .log_skip(
+                    "warn",
+                    "execute",
+                    format!(
+                        "Trade skipped: market price stale ({:?}; unchanged for {:.0}s, limit {:.0}s from {:?})",
+                        verdict.stale, verdict.age_seconds, verdict.limit.seconds, verdict.limit.source
+                    ),
+                    json!({
+                        "exchange": decision.exchange,
+                        "symbol": decision.symbol,
+                        "side": side,
+                        "observation": verdict,
+                    }),
+                )
+                .await;
+            return ExecutionOutcome::NotExecuted;
+        }
         // Overlay orders are book-level rule actions with no per-trade edge
         // estimate; the net-edge gate applies to per-trade signals only.
         if overlay_intent.is_none() && !decision.economics.is_worthwhile() {
@@ -4766,6 +5029,20 @@ async fn execute_if_warranted(
                         "reason": reason,
                         "override_applied": decision.override_applied,
                     }),
+                )
+                .await;
+            return ExecutionOutcome::NotExecuted;
+        }
+        if let Some(reason) = octobot
+            .market_skip_reason(&execution_exchange, &decision.symbol)
+            .await
+        {
+            state
+                .log_skip(
+                    "warn",
+                    "execute",
+                    format!("Buy skipped: market {reason}"),
+                    json!({ "exchange": execution_exchange, "symbol": decision.symbol }),
                 )
                 .await;
             return ExecutionOutcome::NotExecuted;
@@ -5051,8 +5328,7 @@ async fn execute_if_warranted(
                 .await;
             return ExecutionOutcome::NotExecuted;
         };
-        let adverse_drift_bps =
-            adverse_reprice_drift_bps(side, reference_price, fresh_snapshot.price);
+        adverse_drift_bps = adverse_reprice_drift_bps(side, reference_price, fresh_snapshot.price);
         let fresh_cost = {
             let current = state.0.lock().await;
             current.execution_telemetry.estimate_round_trip(
@@ -5150,8 +5426,36 @@ async fn execute_if_warranted(
         profitability_gate_passed,
         overlay_paper_only,
     );
+    // The markout of this intent, live or on paper.
+    let holding_horizon_seconds = decision
+        .holding_horizon_seconds
+        .unwrap_or(config.markout_horizon_seconds)
+        .clamp(60, 30 * 86_400);
+    let regime_tags = state.0.lock().await.evidence.regime_tags.clone();
+    let markout = |order_id: String, executed_at: f64, entry_price: f64| TradeMarkout {
+        order_id,
+        executed_at,
+        due_at: executed_at + holding_horizon_seconds as f64,
+        exchange: execution_exchange.clone(),
+        symbol: decision.symbol.clone(),
+        action: decision.action.clone(),
+        amount_usd: execution_amount_usd,
+        entry_price,
+        providers: decision.provider_keys.clone(),
+        regime: decision.market_regime.clone(),
+        source: source.to_string(),
+        regime_tags: regime_tags.clone(),
+        gate_percentile: gate.percentile,
+        gate_reason: gate.blocked.clone(),
+        path: Some(ExecutionPath {
+            decision_age_seconds: (executed_at - decision.created_at).max(0.0),
+            adverse_drift_bps,
+            round_trip_cost_bps: execution_round_trip_cost_bps,
+        }),
+        ..TradeMarkout::default()
+    };
 
-    if !effective_live_execution {
+    if !effective_live_execution || gate.blocked.is_some() {
         if decision.override_applied {
             state
                 .log_skip(
@@ -5163,6 +5467,23 @@ async fn execute_if_warranted(
                 .await;
             return ExecutionOutcome::NotExecuted;
         }
+        // The venue minimum is the one check live orders face later that can
+        // be made without sending anything: an order the venue would refuse
+        // proves nothing about this build.
+        let below_minimum = match octobot.venue_order_rules() {
+            Some(rules) => rules
+                .preview(
+                    &execution_exchange,
+                    &decision.symbol,
+                    venue_order_rules::OrderSize::Notional {
+                        amount_usd: execution_amount_usd,
+                        price: execution_reference_price,
+                    },
+                )
+                .await
+                .rejection(&execution_exchange, &decision.symbol, side),
+            None => None,
+        };
         if let Some(intent) = overlay_intent {
             // This overlay order passed the same read-only execution gates as
             // a signal intent: freshness, repricing drift, venue routing,
@@ -5176,21 +5497,23 @@ async fn execute_if_warranted(
             // other live gate is unchanged. See `docs/trading-regime-overlay.md`.
             let priced =
                 execution_reference_price.is_some_and(|price| price.is_finite() && price > 0.0);
-            let qualification_key = (overlay_config.paper_intents_qualify && priced)
-                .then(|| {
-                    regime_overlay::paper_intent_key(intent, &execution_exchange, &decision.symbol)
-                })
-                .flatten();
+            let qualification_key = (overlay_config.paper_intents_qualify
+                && priced
+                && below_minimum.is_none())
+            .then(|| {
+                regime_overlay::paper_intent_key(intent, &execution_exchange, &decision.symbol)
+            })
+            .flatten();
             let qualification = match &qualification_key {
                 Some(key) => Some(
                     observe_paper_intent(
+                        source,
                         state,
                         config,
                         &build_revision,
                         key,
                         paper_policy,
                         json!({
-                            "source": "regime_overlay",
                             "overlay_kind": intent.kind.as_str(),
                             "overlay_stage": intent.stage,
                             "live_blockers": {
@@ -5229,6 +5552,7 @@ async fn execute_if_warranted(
                         "paper_qualification": {
                             "counted": qualification.is_some_and(|observed| observed.is_new),
                             "enabled": overlay_config.paper_intents_qualify,
+                            "below_venue_minimum": below_minimum,
                             "intent_key": qualification_key,
                             "validated_intents": qualification.map(|observed| observed.validated_intents),
                             "observed_evaluations": qualification.map(|observed| observed.observed_evaluations),
@@ -5242,14 +5566,39 @@ async fn execute_if_warranted(
                 price: execution_reference_price,
             };
         }
-        observe_paper_intent(
+        if let Some(rejection) = below_minimum {
+            state
+                .log_skip(
+                    "info",
+                    "paper",
+                    "Paper intent not counted: below the venue minimum order size",
+                    json!({
+                        "exchange": execution_exchange,
+                        "symbol": decision.symbol,
+                        "side": side,
+                        "source": source,
+                        "detail": rejection.message,
+                    }),
+                )
+                .await;
+            return ExecutionOutcome::RejectedBelowVenueMinimum(rejection);
+        }
+        // A shadow never takes the lease of an order that may still be sent.
+        let paper_key = if gate.blocked.is_some() {
+            format!("{SOURCE_GATED_SHADOW}|{intent_key}")
+        } else {
+            intent_key
+        };
+        let observation = observe_paper_intent(
+            source,
             state,
             config,
             &build_revision,
-            &intent_key,
+            &paper_key,
             paper_policy,
             json!({
-                "source": "signal",
+                "gate_reason": gate.blocked,
+                "gate_percentile": gate.percentile,
                 "live_permission": config.live_execution_enabled,
                 "profitability_qualified": profitability_qualified,
                 "live_blockers": {
@@ -5260,6 +5609,19 @@ async fn execute_if_warranted(
             }),
         )
         .await;
+        if observation.is_new
+            && let Some(entry_price) = execution_reference_price
+        {
+            let now = now_ts();
+            let markout = markout(format!("paper:{paper_key}:{now:.0}"), now, entry_price);
+            state
+                .0
+                .lock()
+                .await
+                .evidence
+                .shadow_outcomes
+                .record(markout, config.markout_ledger_size);
+        }
         return ExecutionOutcome::Paper {
             amount_usd: execution_amount_usd,
             price: execution_reference_price,
@@ -5380,6 +5742,7 @@ async fn execute_if_warranted(
             )
             .await;
         if let Some(rejection) = check.rejection(&execution_exchange, &decision.symbol, side) {
+            record_live_attempt(state, source, AttemptResult::BelowVenueMinimum).await;
             release_and_persist_execution_intent(state, &intent_key, config).await;
             if check.newly_held {
                 state
@@ -5417,6 +5780,7 @@ async fn execute_if_warranted(
     {
         Ok(status) => status,
         Err(err) => {
+            record_live_attempt(state, source, AttemptResult::PairInactive).await;
             release_and_persist_execution_intent(state, &intent_key, config).await;
             warn!(
                 "trading: {} skipped — failed to validate OctoBot market-status activation for {}/{}: {}",
@@ -5438,6 +5802,7 @@ async fn execute_if_warranted(
     };
 
     if !pair_activation.ready {
+        record_live_attempt(state, source, AttemptResult::PairInactive).await;
         release_and_persist_execution_intent(state, &intent_key, config).await;
         warn!(
             "trading: {} skipped — OctoBot pair activation pending for {}/{}: {}",
@@ -5495,6 +5860,8 @@ async fn execute_if_warranted(
             {
                 let mut s = state.0.lock().await;
                 s.in_flight_order_intents.remove(&intent_key);
+                s.evidence
+                    .record_attempt(source, AttemptResult::Placed, executed_at);
                 if let (Some(reference_price), Some(fill_price)) =
                     (execution_reference_price, order.price)
                 {
@@ -5518,24 +5885,8 @@ async fn execute_if_warranted(
                 if overlay_intent.is_none()
                     && let Some(entry_price) = order.price.or(execution_reference_price)
                 {
-                    let holding_horizon_seconds = decision
-                        .holding_horizon_seconds
-                        .unwrap_or(config.markout_horizon_seconds)
-                        .clamp(60, 30 * 86_400);
                     s.outcome_ledger.record(
-                        TradeMarkout {
-                            order_id: order.order_id.clone(),
-                            executed_at,
-                            due_at: executed_at + holding_horizon_seconds as f64,
-                            exchange: execution_exchange.clone(),
-                            symbol: decision.symbol.clone(),
-                            action: decision.action.clone(),
-                            amount_usd: execution_amount_usd,
-                            entry_price,
-                            providers: decision.provider_keys.clone(),
-                            regime: decision.market_regime.clone(),
-                            ..TradeMarkout::default()
-                        },
+                        markout(order.order_id.clone(), executed_at, entry_price),
                         config.markout_ledger_size,
                     );
                 }
@@ -5566,6 +5917,7 @@ async fn execute_if_warranted(
             }
         }
         Err(OrderPlacementError::BelowVenueMinimum(rejection)) => {
+            record_live_attempt(state, source, AttemptResult::BelowVenueMinimum).await;
             // OctoBot proved that the venue did not create this order and
             // would refuse it again, so no order is pending: release the
             // lease. Retrying the same order is pointless; the regime overlay
@@ -5604,6 +5956,7 @@ async fn execute_if_warranted(
             ExecutionOutcome::RejectedBelowVenueMinimum(rejection)
         }
         Err(OrderPlacementError::Failed(err)) => {
+            record_live_attempt(state, source, AttemptResult::Uncertain).await;
             // A transport failure after request submission is ambiguous: the
             // exchange may have accepted the order even though Gail never saw
             // the acknowledgement. Retain the durable lease until expiry so
@@ -5624,6 +5977,15 @@ async fn execute_if_warranted(
             ExecutionOutcome::Uncertain
         }
     }
+}
+
+async fn record_live_attempt(state: &SharedTradingState, source: &str, result: AttemptResult) {
+    state
+        .0
+        .lock()
+        .await
+        .evidence
+        .record_attempt(source, result, now_ts());
 }
 
 /// Result of one operator-override attempt, logged when it is cleared.
@@ -7497,6 +7859,66 @@ async fn fetch_discovery_snapshots(
         DiscoveryUniverseSource::VenueQuoteVolume,
         filter,
     )
+}
+
+/// Record when each market's payload was first seen, read the venue's own
+/// ticker where Gail has one, and split off stale prices (see
+/// [`observation`]). Call it on raw OctoBot snapshots, before venue
+/// enrichment fills gaps from the venue: enrichment would hide a repeat.
+///
+/// Returns `(fresh, stale, summary)`. Stale rows never feed an advisory, a
+/// gate, a markout or an order; callers keep them only as lake evidence.
+pub(crate) async fn screen_market_observations(
+    state: &SharedTradingState,
+    venue_tickers: &VenueTickerClient,
+    snapshots: Vec<MarketSnapshot>,
+) -> (
+    Vec<MarketSnapshot>,
+    Vec<MarketSnapshot>,
+    observation::ObservationScreenSummary,
+) {
+    let venues = snapshots
+        .iter()
+        .map(|snapshot| snapshot.exchange.trim().to_ascii_lowercase())
+        .filter(|exchange| venue_tickers.supports(exchange))
+        .collect::<HashSet<_>>();
+    let mut books = HashMap::new();
+    for venue in venues {
+        let book = venue_tickers.book(&venue).await;
+        books.insert(venue, book);
+    }
+    let now = now_ts();
+    let mut current = state.0.lock().await;
+    current.observations.screen(snapshots, now, |snapshot| {
+        books
+            .get(&snapshot.exchange.trim().to_ascii_lowercase())?
+            .as_ref()?
+            .get(&snapshot.symbol)
+            .cloned()
+    })
+}
+
+/// Log the stale prices one screening pass removed, if any.
+async fn log_stale_observations(
+    state: &SharedTradingState,
+    context: &str,
+    summary: &observation::ObservationScreenSummary,
+) {
+    let removed = summary.stale_venue_proof + summary.stale_exceeded_limit;
+    if removed == 0 {
+        return;
+    }
+    state
+        .log(
+            "warn",
+            "market_data",
+            format!(
+                "{context}: dropped {removed} stale market price(s) (venue proof {}, over the pair's limit {})",
+                summary.stale_venue_proof, summary.stale_exceeded_limit
+            ),
+            json!({ "observation_screen": summary }),
+        )
+        .await;
 }
 
 /// Fill missing 24h statistics from venue tickers and record the coverage.

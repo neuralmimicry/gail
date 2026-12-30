@@ -9,8 +9,16 @@
 //! overlay orders never face live either.
 //! Qualification belongs to the running build revision, so deploying new code
 //! deliberately requires a fresh paper observation window.
+//!
+//! A decision the advisor risk gate stopped runs the same read-only checks as
+//! a *gated shadow* and counts too: it proves the same path. Set
+//! `trading.paper_qualification_require_ungated_intent` to demand at least one
+//! intent that no gate stopped as well. It is off by default; the execution
+//! monitor ([`super::evidence`]) says when the data give a reason to use it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+use super::evidence::SOURCE_SIGNAL;
 
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +35,8 @@ pub struct PaperQualificationState {
     pub observed_evaluations: u64,
     pub validated_intents: u64,
     pub duplicate_intents_rejected: u64,
+    /// `validated_intents` per source (signal, regime overlay, gated shadow).
+    pub validated_by_source: BTreeMap<String, u64>,
     recent_intents: HashMap<String, f64>,
 }
 
@@ -36,6 +46,8 @@ pub struct PaperQualificationPolicy {
     pub min_validated_intents: u64,
     pub validity_seconds: f64,
     pub intent_lease_seconds: f64,
+    /// Also require one intent from a signal that no gate stopped.
+    pub require_ungated_intent: bool,
 }
 
 impl PaperQualificationState {
@@ -43,6 +55,7 @@ impl PaperQualificationState {
     /// Returns `true` for a new paper intent and `false` for a duplicate.
     pub fn observe_intent(
         &mut self,
+        source: &str,
         revision: &str,
         intent_key: &str,
         evaluation_count: u64,
@@ -68,6 +81,10 @@ impl PaperQualificationState {
         let is_new = !self.recent_intents.contains_key(intent_key);
         if is_new {
             self.validated_intents = self.validated_intents.saturating_add(1);
+            *self
+                .validated_by_source
+                .entry(source.to_string())
+                .or_default() += 1;
             self.recent_intents.insert(
                 intent_key.to_string(),
                 now + policy.intent_lease_seconds.max(1.0),
@@ -92,6 +109,8 @@ impl PaperQualificationState {
     fn meets_counts(&self, policy: PaperQualificationPolicy) -> bool {
         self.observed_evaluations >= policy.min_evaluations
             && self.validated_intents >= policy.min_validated_intents
+            && (!policy.require_ungated_intent
+                || self.validated_by_source.contains_key(SOURCE_SIGNAL))
     }
 
     fn reset_for_revision(&mut self, revision: &str, evaluation_count: u64, now: f64) {
@@ -121,18 +140,41 @@ mod tests {
             min_validated_intents: 2,
             validity_seconds: 100.0,
             intent_lease_seconds: 10.0,
+            require_ungated_intent: false,
         }
+    }
+
+    #[test]
+    fn the_strict_switch_wants_an_intent_no_gate_stopped() {
+        let strict = PaperQualificationPolicy {
+            require_ungated_intent: true,
+            ..policy()
+        };
+        let mut state = PaperQualificationState::default();
+        state.observe_intent("gated_shadow", "rev-a", "buy:x", 5, 10.0, strict);
+        state.observe_intent("regime_overlay", "rev-a", "sell:y", 9, 11.0, strict);
+        assert!(!state.is_qualified("rev-a", 11.0, strict));
+
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "buy:z", 10, 12.0, strict);
+        assert!(state.is_qualified("rev-a", 12.0, strict));
+        assert_eq!(state.validated_by_source["gated_shadow"], 1);
+
+        // Without the switch the substitutes are enough.
+        let mut state = PaperQualificationState::default();
+        state.observe_intent("gated_shadow", "rev-a", "buy:x", 5, 10.0, policy());
+        state.observe_intent("regime_overlay", "rev-a", "sell:y", 9, 11.0, policy());
+        assert!(state.is_qualified("rev-a", 11.0, policy()));
     }
 
     #[test]
     fn qualification_requires_counts_and_rejects_duplicate_intents() {
         let mut state = PaperQualificationState::default();
-        assert!(state.observe_intent("rev-a", "buy:x", 2, 10.0, policy()));
-        assert!(!state.observe_intent("rev-a", "buy:x", 5, 11.0, policy()));
+        assert!(state.observe_intent(SOURCE_SIGNAL, "rev-a", "buy:x", 2, 10.0, policy()));
+        assert!(!state.observe_intent(SOURCE_SIGNAL, "rev-a", "buy:x", 5, 11.0, policy()));
         assert_eq!(state.duplicate_intents_rejected, 1);
         assert!(!state.is_qualified("rev-a", 11.0, policy()));
 
-        assert!(state.observe_intent("rev-a", "sell:y", 5, 12.0, policy()));
+        assert!(state.observe_intent(SOURCE_SIGNAL, "rev-a", "sell:y", 5, 12.0, policy()));
         assert!(state.is_qualified("rev-a", 12.0, policy()));
         assert!(!state.is_qualified("rev-a", 200.0, policy()));
     }
@@ -140,18 +182,18 @@ mod tests {
     #[test]
     fn new_build_revision_requires_fresh_paper_evidence() {
         let mut state = PaperQualificationState::default();
-        state.observe_intent("rev-a", "buy:x", 3, 10.0, policy());
-        state.observe_intent("rev-a", "sell:y", 6, 11.0, policy());
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "buy:x", 3, 10.0, policy());
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "sell:y", 6, 11.0, policy());
         assert!(state.is_qualified("rev-a", 11.0, policy()));
 
-        state.observe_intent("rev-b", "buy:z", 10, 12.0, policy());
+        state.observe_intent(SOURCE_SIGNAL, "rev-b", "buy:z", 10, 12.0, policy());
         assert_eq!(state.build_revision, "rev-b");
         assert_eq!(state.evaluation_count_at_start, 10);
         assert_eq!(state.observed_evaluations, 0);
         assert_eq!(state.validated_intents, 1);
         assert!(!state.is_qualified("rev-b", 12.0, policy()));
 
-        state.observe_intent("rev-b", "sell:z", 13, 13.0, policy());
+        state.observe_intent(SOURCE_SIGNAL, "rev-b", "sell:z", 13, 13.0, policy());
         assert_eq!(state.observed_evaluations, 3);
         assert!(state.is_qualified("rev-b", 13.0, policy()));
     }
@@ -159,17 +201,17 @@ mod tests {
     #[test]
     fn expired_qualification_requires_a_complete_fresh_window() {
         let mut state = PaperQualificationState::default();
-        state.observe_intent("rev-a", "buy:x", 10, 10.0, policy());
-        state.observe_intent("rev-a", "sell:y", 13, 11.0, policy());
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "buy:x", 10, 10.0, policy());
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "sell:y", 13, 11.0, policy());
         assert!(state.is_qualified("rev-a", 11.0, policy()));
 
-        state.observe_intent("rev-a", "buy:z", 200, 112.0, policy());
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "buy:z", 200, 112.0, policy());
         assert_eq!(state.evaluation_count_at_start, 200);
         assert_eq!(state.observed_evaluations, 0);
         assert_eq!(state.validated_intents, 1);
         assert!(!state.is_qualified("rev-a", 112.0, policy()));
 
-        state.observe_intent("rev-a", "sell:z", 203, 113.0, policy());
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "sell:z", 203, 113.0, policy());
         assert!(state.is_qualified("rev-a", 113.0, policy()));
     }
 }

@@ -418,6 +418,20 @@ pub struct TradingState {
     /// startup so a restart does not thin the sampling for a day.
     #[serde(default)]
     pub advised_markets: Vec<super::market_sampler::AdvisedMarket>,
+    /// When each market's price last really changed, and each market's own
+    /// staleness limit ([`super::observation`]). Persisted so a restart keeps
+    /// the fitted limits.
+    #[serde(default)]
+    pub observations: super::observation::ObservationBook,
+    /// The advisor risk gate, calibrated from outcomes.
+    #[serde(default)]
+    pub risk_gate: super::risk_gate::RiskGateState,
+    /// Regime tags, shadow outcomes and what they show ([`super::evidence`]).
+    #[serde(default)]
+    pub evidence: super::evidence::EvidenceState,
+    /// Shadow-only mean-reversion arms.
+    #[serde(default)]
+    pub reversal: super::reversal::ReversalState,
     /// State file that could not be read at startup and could not be moved
     /// aside either. While set, persisting to that path first retries the
     /// move and fails if it still cannot be done, so a fresh snapshot never
@@ -496,6 +510,10 @@ impl TradingState {
             bgb_float: super::bgb_float::BgbFloatState::default(),
             state_restore_failure: None,
             advised_markets: Vec::new(),
+            observations: Default::default(),
+            risk_gate: Default::default(),
+            evidence: Default::default(),
+            reversal: Default::default(),
             unmoved_unreadable_state: None,
             asset_exclusions: None,
         }

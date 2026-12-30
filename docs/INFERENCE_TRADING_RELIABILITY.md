@@ -271,6 +271,13 @@ and a matching in-progress count.
 | `trading.venue_max_quote_volume_btc_multiple` | `2` | Reject a ticker's 24h quote volume above this multiple of the venue's BTC/USDT volume from discovery ranking and snapshot volumes (clamped 1-1,000; `0` disables). |
 | `trading.venue_asset_metadata_endpoints` | binance (www.binance.com), bitget (api.bitget.com) | Public listing metadata that identifies tokenized stocks and ETFs. Nothing on a listed venue may be bought until its metadata has loaded; `""` disables a venue. See [Crypto-only universe](trading-history-validation.md#crypto-only-universe-tokenized-stocks-and-etfs). |
 | `trading.excluded_base_assets` | `[]` | Further base assets no path may buy, on any venue (1-32 letters or digits; pairs are rejected). Held ones can still be sold. |
+| `trading.excluded_markets` | `[]` | Single markets left alone, as `exchange/BASE/QUOTE`: never observed, advised on or bought there. A pair missing from the venue's own ticker list is dropped without an entry. |
+| `trading.paper_qualification_require_ungated_intent` | `false` | Also demand one paper intent that the advisor gate did not stop. See [The advisor risk gate](trading-effectiveness.md#the-advisor-risk-gate). |
+| `trading.risk_gate.enabled` | `true` | Calibrate the advisor risk gate from outcomes; `false` keeps the raw score against 0.72. |
+| `trading.risk_gate.ledger_size` | `4000` | Resolved risk samples kept (clamped 100-20,000). |
+| `trading.risk_gate.refit_interval_seconds` | `21600` | How often the gate is refitted and the evidence report rebuilt (clamped 600-604,800). |
+| `trading.reversal.shadow_enabled` | `true` | Follow the mean-reversion arms on paper. There is no live mode. |
+| `trading.reversal.ledger_size` | `5000` | Resolved reversal trades kept (clamped 100-50,000). |
 | `trading.min_trade_interval_seconds` | `120` | Recent equivalent-fill cooldown. |
 | `trading.quantitative.regime_overlay.enabled` | `false` | Book-level trend overlay; see [Trading regime overlay](trading-regime-overlay.md). |
 | `trading.quantitative.regime_overlay.rule` | `close_above_sma` | `close_above_sma` or `tsmom`. |

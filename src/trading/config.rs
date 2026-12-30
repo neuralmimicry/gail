@@ -151,6 +151,13 @@ pub struct TradingConfig {
     /// `RNVDA/USDT`, are rejected with a warning.
     pub excluded_base_assets: Vec<String>,
 
+    /// Single markets Gail leaves alone, as `exchange/BASE/QUOTE`
+    /// (case-insensitive), e.g. `binance/THIN/USDT`: never observed, advised
+    /// on or bought there, while the same coin on another venue is unaffected.
+    /// Use `excluded_base_assets` for a coin on every venue. A market a venue
+    /// no longer lists needs no entry: it is dropped by itself.
+    pub excluded_markets: Vec<String>,
+
     /// OctoBot exchange name -> public listing-metadata API base URL, used to
     /// identify tokenized stocks and ETFs. Only venues with a parser
     /// (`binance`: www.binance.com product listing, `bitget`: api.bitget.com
@@ -507,6 +514,19 @@ pub struct TradingConfig {
 
     /// Maximum age of a completed paper qualification.
     pub paper_qualification_validity_seconds: u64,
+
+    /// Stricter qualification: at least one counted intent must have passed
+    /// the advisor gate as well (source `signal`), not only shadow runs of
+    /// gated decisions and overlay orders. Default false. The execution
+    /// evidence in `/v1/trading/status` says when the data give a reason to
+    /// turn it on; Gail never turns it on by itself.
+    pub paper_qualification_require_ungated_intent: bool,
+
+    /// The advisor risk gate: how it is calibrated and refitted.
+    pub risk_gate: super::risk_gate::RiskGateConfig,
+
+    /// Shadow-only mean-reversion arms.
+    pub reversal: super::reversal::ReversalConfig,
 }
 
 impl Default for TradingConfig {
@@ -548,6 +568,7 @@ impl Default for TradingConfig {
             venue_ticker_timeout_seconds: 10.0,
             venue_max_quote_volume_btc_multiple: DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE,
             excluded_base_assets: Vec::new(),
+            excluded_markets: Vec::new(),
             venue_asset_metadata_endpoints: default_venue_asset_endpoints(),
             venue_order_rules_enabled: true,
             venue_min_order_cost_usd: default_venue_min_order_cost_usd(),
@@ -652,6 +673,9 @@ impl Default for TradingConfig {
             paper_qualification_min_evaluations: 100,
             paper_qualification_min_validated_intents: 5,
             paper_qualification_validity_seconds: 7 * 24 * 60 * 60,
+            paper_qualification_require_ungated_intent: false,
+            risk_gate: Default::default(),
+            reversal: Default::default(),
         }
     }
 }
@@ -732,6 +756,11 @@ impl TradingConfig {
         self.excluded_base_assets = excluded_base_assets;
         self.venue_min_order_cost_usd =
             normalize_venue_min_order_costs(&self.venue_min_order_cost_usd);
+        self.quantitative.regime_overlay.venue_min_order_usd =
+            self.venue_min_order_cost_usd.clone();
+        self.normalize_excluded_markets();
+        self.risk_gate.normalize();
+        self.reversal.normalize();
         self.portfolio_pruning_interval_seconds = self.portfolio_pruning_interval_seconds.max(60);
         self.portfolio_pruning_min_holding_usd = self.portfolio_pruning_min_holding_usd.max(0.0);
         self.portfolio_pruning_candidate_pool_size =
@@ -929,6 +958,39 @@ impl TradingConfig {
     /// Read the variant names as lower-case known variants. A typo must not
     /// stop the bridge or put an advisor on an unintended prompt, so unknown
     /// values fall back to the default prompt and are logged.
+    /// Keep well-formed `exchange/BASE/QUOTE` entries, as lower-case venue and
+    /// upper-case pair; drop and report the others.
+    fn normalize_excluded_markets(&mut self) {
+        let mut markets = Vec::new();
+        for entry in std::mem::take(&mut self.excluded_markets) {
+            let parts = entry.split('/').map(str::trim).collect::<Vec<_>>();
+            let plain = |part: &&str| {
+                !part.is_empty()
+                    && part
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            };
+            let [exchange, base, quote] = parts[..] else {
+                warn!(entry = %entry, "trading.excluded_markets: expected exchange/BASE/QUOTE, entry ignored");
+                continue;
+            };
+            if ![exchange, base, quote].iter().all(plain) {
+                warn!(entry = %entry, "trading.excluded_markets: expected exchange/BASE/QUOTE, entry ignored");
+                continue;
+            }
+            let market = format!(
+                "{}/{}/{}",
+                exchange.to_ascii_lowercase(),
+                base.to_ascii_uppercase(),
+                quote.to_ascii_uppercase()
+            );
+            if !markets.contains(&market) {
+                markets.push(market);
+            }
+        }
+        self.excluded_markets = markets;
+    }
+
     fn normalize_advisor_prompt_variants(&mut self) {
         use super::advisor::AdvisorPromptVariant;
         self.advisor_prompt_variant =

@@ -358,6 +358,11 @@ trading:
   # Asset codes only (1-32 letters/digits); a pair such as RNVDA/USDT is
   # rejected with a warning.
   excluded_base_assets: []
+  # Single markets left alone, as exchange/BASE/QUOTE (case-insensitive), e.g.
+  # [binance/THIN/USDT]: never observed, advised on or bought there; the same
+  # coin on another venue is unaffected. A market the venue's own ticker list
+  # no longer carries is dropped by itself and needs no entry.
+  excluded_markets: []
   # A ticker whose 24h quote volume exceeds this multiple of the same venue's
   # BTC/USDT quote volume is not ranked by discovery and its volume is not
   # used (on 2 Dec 2026 Bitget's top-ranked tokenized stocks reported 22-84x).
@@ -632,6 +637,21 @@ trading:
   paper_qualification_min_evaluations: 100
   paper_qualification_min_validated_intents: 5
   paper_qualification_validity_seconds: 604800
+  # Stricter: also demand one intent the advisor gate did not stop. Leave off
+  # until the execution monitor (evidence.report.execution_monitor in
+  # /v1/trading/status) recommends it; Gail never turns it on by itself.
+  paper_qualification_require_ungated_intent: false
+  # The advisor risk gate starts from the bootstrap limit 0.72, calibrates the
+  # chance of an adverse move from outcomes, and refits its threshold.
+  # See docs/trading-effectiveness.md. enabled: false keeps the fixed limit.
+  risk_gate:
+    enabled: true
+    ledger_size: 4000
+    refit_interval_seconds: 21600
+  # Mean-reversion arms followed on paper only. They never place an order.
+  reversal:
+    shadow_enabled: true
+    ledger_size: 5000
   octobot_timeout_seconds: 10.0
   refiner_timeout_seconds: 15.0
   advisor_timeout_seconds: 840.0

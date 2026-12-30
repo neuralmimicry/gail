@@ -611,6 +611,14 @@ impl VenueOrderRules {
         effective_minimum(rule.as_ref(), self.floor(exchange), price, market_order)
     }
 
+    /// The check without its bookkeeping, for an order that will not be sent.
+    pub async fn preview(&self, exchange: &str, symbol: &str, size: OrderSize) -> OrderCheck {
+        let minimum = self
+            .minimum(exchange, symbol, size.price(), size.is_market())
+            .await;
+        check_order(size, minimum)
+    }
+
     /// Check an order before it is sent. A hold is logged at info level the
     /// first time for its exchange, pair and side (and again if its minimum
     /// changes); repeats are debug only, until an order for the key passes.
@@ -621,10 +629,7 @@ impl VenueOrderRules {
         side: &str,
         size: OrderSize,
     ) -> OrderCheck {
-        let minimum = self
-            .minimum(exchange, symbol, size.price(), size.is_market())
-            .await;
-        let mut check = check_order(size, minimum);
+        let mut check = self.preview(exchange, symbol, size).await;
         let key = format!(
             "{}|{}|{}",
             exchange.trim().to_ascii_lowercase(),

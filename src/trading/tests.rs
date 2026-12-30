@@ -17,12 +17,13 @@ mod tests {
     use crate::trading::config::{TradingConfig, TradingConfigOverride};
     use crate::trading::datalake::{MarketHistoricalFeatures, market_feature_key};
     use crate::trading::decision::{DecisionEngine, TradeDecision};
-    use crate::trading::degraded_live_execution_reason;
+    use crate::trading::evidence::SOURCE_SIGNAL;
     use crate::trading::fuzzy::{FuzzyEngine, FuzzyInputs};
     use crate::trading::octobot::{
         CurrencyBalance, ExchangeCircuitState, MarketSnapshot, OctobotExchange, OctobotPortfolio,
     };
     use crate::trading::outcomes::TradeMarkout;
+    use crate::trading::risk_gate::GateVerdict;
     use crate::trading::state::{
         ExecutedTrade, ExecutionIntentClaim, SharedTradingState, StateRestoreOutcome, TradeAction,
         TradeOverride, TradeRecordSource,
@@ -85,7 +86,6 @@ mod tests {
     /// reads it to tell Gail's own fills from the owner's.
     #[test]
     fn live_execution_status_reports_the_auto_gate_not_only_the_operator_flag() {
-        use crate::trading::qualification::PaperQualificationPolicy;
         use crate::trading::quantitative::regime::RegimeOverlayMode;
         use crate::trading::state::TradingState;
 
@@ -104,14 +104,10 @@ mod tests {
 
         let revision =
             super::super::paper_decision_fingerprint(crate::build_info::revision(), None, &config);
-        let policy = PaperQualificationPolicy {
-            min_evaluations: config.paper_qualification_min_evaluations,
-            min_validated_intents: config.paper_qualification_min_validated_intents,
-            validity_seconds: config.paper_qualification_validity_seconds as f64,
-            intent_lease_seconds: config.execution_lease_seconds,
-        };
+        let policy = super::super::paper_qualification_policy(&config);
         for index in 0..config.paper_qualification_min_validated_intents {
             state.paper_qualification.observe_intent(
+                SOURCE_SIGNAL,
                 &revision,
                 &format!("fixture:{index}"),
                 (index + 1) * (config.paper_qualification_min_evaluations + 1),
@@ -152,6 +148,7 @@ mod tests {
         let mut gated = TradingState::new(10, 10);
         for index in 0..config.paper_qualification_min_validated_intents {
             gated.paper_qualification.observe_intent(
+                SOURCE_SIGNAL,
                 &revision,
                 &format!("fixture:{index}"),
                 (index + 1) * (config.paper_qualification_min_evaluations + 1),
@@ -171,6 +168,7 @@ mod tests {
         let mut manual = TradingState::new(10, 10);
         for index in 0..config.paper_qualification_min_validated_intents {
             manual.paper_qualification.observe_intent(
+                SOURCE_SIGNAL,
                 &revision,
                 &format!("fixture:{index}"),
                 (index + 1) * (config.paper_qualification_min_evaluations + 1),
@@ -1988,6 +1986,15 @@ mod tests {
             c.signal > 0.5,
             "single strong_buy should produce strong positive signal"
         );
+    }
+
+    /// The round's checks with an uncalibrated risk gate.
+    fn degraded_live_execution_reason(
+        consensus: &AiConsensus,
+        config: &TradingConfig,
+    ) -> Option<String> {
+        let risk = GateVerdict::bootstrap(super::super::consensus_average_risk(consensus));
+        super::super::degraded_live_execution_reason(consensus, config, &risk)
     }
 
     #[test]
@@ -4003,10 +4010,7 @@ mod tests {
 
     #[tokio::test]
     async fn isolated_execution_replay_enforces_qualification_then_submits_once() {
-        use crate::trading::{
-            backtest::{ApproachAssessment, BacktestSummary},
-            qualification::PaperQualificationPolicy,
-        };
+        use crate::trading::backtest::{ApproachAssessment, BacktestSummary};
         let server = MockServer::start().await;
         let storage = tempfile::tempdir().unwrap();
         // Everything, including qualification evidence and the order ledger,
@@ -4100,16 +4104,12 @@ mod tests {
 
         let revision =
             super::super::paper_decision_fingerprint(crate::build_info::revision(), None, &config);
-        let policy = PaperQualificationPolicy {
-            min_evaluations: config.paper_qualification_min_evaluations,
-            min_validated_intents: config.paper_qualification_min_validated_intents,
-            validity_seconds: config.paper_qualification_validity_seconds as f64,
-            intent_lease_seconds: config.execution_lease_seconds,
-        };
+        let policy = super::super::paper_qualification_policy(&config);
         {
             let mut current = state.0.lock().await;
             for index in 0..config.paper_qualification_min_validated_intents {
                 current.paper_qualification.observe_intent(
+                    SOURCE_SIGNAL,
                     &revision,
                     &format!("fixture:{index}"),
                     (index + 1) * (config.paper_qualification_min_evaluations + 1),
@@ -4310,18 +4310,13 @@ mod tests {
     /// Make the local fixture state eligible for live execution: paper
     /// qualified for this build and a viable backtest. Never production data.
     async fn qualify_fixture_for_live(state: &SharedTradingState, config: &TradingConfig) {
-        use crate::trading::qualification::PaperQualificationPolicy;
         let revision =
             super::super::paper_decision_fingerprint(crate::build_info::revision(), None, config);
-        let policy = PaperQualificationPolicy {
-            min_evaluations: config.paper_qualification_min_evaluations,
-            min_validated_intents: config.paper_qualification_min_validated_intents,
-            validity_seconds: config.paper_qualification_validity_seconds as f64,
-            intent_lease_seconds: config.execution_lease_seconds,
-        };
+        let policy = super::super::paper_qualification_policy(config);
         let mut current = state.0.lock().await;
         for index in 0..config.paper_qualification_min_validated_intents {
             current.paper_qualification.observe_intent(
+                SOURCE_SIGNAL,
                 &revision,
                 &format!("fixture:{index}"),
                 (index + 1) * (config.paper_qualification_min_evaluations + 1),
@@ -4343,6 +4338,123 @@ mod tests {
             data_path: storage.path().join("state.json").display().to_string(),
             ..default_config()
         }
+    }
+
+    #[tokio::test]
+    async fn a_decision_the_gate_stopped_is_recorded_and_never_sent() {
+        use crate::trading::{ExecutionOutcome, evidence::GateRecord};
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        mount_buy_fixture(
+            &server,
+            ResponseTemplate::new(200).set_body_json(json!({"id":"fixture-order","symbol":"BTC/USDT","side":"buy","price":50000,"status":"submitted"})),
+            1,
+        )
+        .await;
+        let config = TradingConfig {
+            live_execution_enabled: true,
+            backtesting_enabled: true,
+            ..override_test_config(&server, &storage)
+        };
+        let state = SharedTradingState::new(100, 100);
+        qualify_fixture_for_live(&state, &config).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let mut market = make_snapshot("binance", "BTC/USDT", 50000.0, 5.0, 2_000_000.0);
+        market.fetched_at = super::super::now_ts();
+        let decision = DecisionEngine::new(0.4).decide(
+            &FuzzyEngine::new().evaluate(&bullish_inputs()),
+            &make_strong_bullish_consensus(),
+            Some(&market),
+            &make_default_state(),
+            &config,
+        );
+
+        // Everything is ready for a live order, but the gate said no.
+        let stopped = GateRecord {
+            blocked: Some("Consensus risk too high (0.80 >= 0.72)".into()),
+            percentile: Some(0.8),
+        };
+        for _ in 0..2 {
+            let outcome = super::super::execute_with_gate_record(
+                &client, &decision, &state, &config, None, &stopped,
+            )
+            .await;
+            assert!(
+                matches!(outcome, ExecutionOutcome::Paper { .. }),
+                "{outcome:?}"
+            );
+        }
+        {
+            let current = state.0.lock().await;
+            assert_eq!(current.trade_count, 0);
+            assert!(current.in_flight_order_intents.is_empty());
+            assert!(current.outcome_ledger.observations.is_empty());
+            let qualification = &current.paper_qualification;
+            assert_eq!(qualification.validated_by_source["gated_shadow"], 1);
+            assert_eq!(qualification.duplicate_intents_rejected, 1);
+            let shadows = &current.evidence.shadow_outcomes.observations;
+            assert_eq!(shadows.len(), 1);
+            assert_eq!(shadows[0].source, "gated_shadow");
+            assert_eq!(shadows[0].gate_percentile, Some(0.8));
+            assert!(shadows[0].gate_reason.is_some());
+            assert!(shadows[0].path.is_some());
+        }
+
+        // Paths the gate never judged stay free of it. The gate would stop
+        // anything without an advisor score, and this order still goes out.
+        let verdict = state.0.lock().await.risk_gate.verdict(
+            crate::trading::risk_gate::GateSide::Buy,
+            &Default::default(),
+            &config.risk_gate,
+        );
+        assert!(verdict.blocked);
+        let outcome =
+            super::super::execute_if_warranted(&client, &decision, &state, &config, None).await;
+        assert!(
+            matches!(outcome, ExecutionOutcome::Placed { .. }),
+            "{outcome:?}"
+        );
+        let current = state.0.lock().await;
+        assert_eq!(current.outcome_ledger.observations[0].source, "signal");
+        assert_eq!(current.evidence.live_attempts.len(), 1);
+        server.verify().await;
+    }
+
+    /// Paper mode checks the venue minimum too: an order the venue would
+    /// refuse proves nothing about this build.
+    #[tokio::test]
+    async fn a_paper_intent_below_the_venue_minimum_does_not_count() {
+        use crate::trading::{ExecutionOutcome, venue_order_rules::VenueOrderRules};
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        mount_buy_fixture(&server, ResponseTemplate::new(500), 0).await;
+        let mut config = override_test_config(&server, &storage);
+        config.venue_order_rules_enabled = false;
+        config
+            .venue_min_order_cost_usd
+            .insert("binance".into(), 1_000_000.0);
+        let state = SharedTradingState::new(100, 100);
+        let client = OctobotClient::new(&server.uri(), None, 10.0)
+            .with_venue_order_rules(VenueOrderRules::from_config(&config));
+        let mut market = make_snapshot("binance", "BTC/USDT", 50000.0, 5.0, 2_000_000.0);
+        market.fetched_at = super::super::now_ts();
+        let decision = DecisionEngine::new(0.4).decide(
+            &FuzzyEngine::new().evaluate(&bullish_inputs()),
+            &make_strong_bullish_consensus(),
+            Some(&market),
+            &make_default_state(),
+            &config,
+        );
+        let outcome =
+            super::super::execute_if_warranted(&client, &decision, &state, &config, None).await;
+        assert!(
+            matches!(outcome, ExecutionOutcome::RejectedBelowVenueMinimum(_)),
+            "{outcome:?}"
+        );
+        let current = state.0.lock().await;
+        assert_eq!(current.paper_qualification.validated_intents, 0);
+        assert!(current.evidence.shadow_outcomes.observations.is_empty());
+        server.verify().await;
     }
 
     #[tokio::test]
@@ -9257,6 +9369,84 @@ mod tests {
             .unwrap();
         assert_eq!(link.quote_volume_24h(), Some(90_000_000.0));
         assert!(link.price_change_pct_24h.is_some_and(|change| change > 4.0));
+    }
+
+    /// An excluded market and one the venue no longer trades are neither
+    /// observed nor bought; the same coin on another venue is untouched.
+    #[tokio::test]
+    async fn excluded_and_unlisted_markets_are_left_alone() {
+        let server = MockServer::start().await;
+        mount_octobot_universe(
+            &server,
+            json!(["AAVE/USDT", "GONE/USDT", "LINK/USDT", "THIN/USDT"]),
+        )
+        .await;
+        let close_time = (crate::trading::now_ts() * 1_000.0) as u64;
+        let row = |symbol: &str| {
+            json!({"symbol": symbol, "lastPrice": "1", "openPrice": "1",
+                   "quoteVolume": "1000000", "closeTime": close_time})
+        };
+        Mock::given(method("GET"))
+            .and(path("/api/v3/ticker/24hr"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                row("AAVEUSDT"),
+                row("LINKUSDT"),
+                row("THINUSDT")
+            ])))
+            .mount(&server)
+            .await;
+        for symbol in ["GONE/USDT", "THIN/USDT"] {
+            Mock::given(method("GET"))
+                .and(path("/api/market/ticker"))
+                .and(query_param("symbol", symbol))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"symbol": symbol, "last": 1.0})),
+                )
+                .expect(0)
+                .mount(&server)
+                .await;
+        }
+        let venue = VenueTickerClient::new(
+            true,
+            &HashMap::from([("binance".to_string(), server.uri())]),
+            120.0,
+            5.0,
+            DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE,
+        );
+        let mut config = TradingConfig {
+            excluded_markets: vec![
+                " Binance/thin/usdt ".into(),
+                "binance/THIN/USDT".into(),
+                "THIN".into(),
+            ],
+            ..default_config()
+        };
+        config.normalize();
+        assert_eq!(config.excluded_markets, vec!["binance/THIN/USDT"]);
+        let octobot = OctobotClient::new(&server.uri(), None, 5.0)
+            .with_market_screen(&config.excluded_markets, Some(venue));
+
+        let targets = ["AAVE/USDT", "GONE/USDT", "LINK/USDT", "THIN/USDT"]
+            .map(|symbol| ("binance".to_string(), symbol.to_string()));
+        for snapshots in [
+            octobot.get_all_market_snapshots(&[], &[], 100).await,
+            octobot.get_market_snapshots_for_targets(&targets).await,
+        ] {
+            let mut symbols = snapshots
+                .iter()
+                .map(|snapshot| snapshot.symbol.as_str())
+                .collect::<Vec<_>>();
+            symbols.sort();
+            assert_eq!(symbols, vec!["AAVE/USDT", "LINK/USDT"]);
+        }
+        let skip = |exchange, symbol| octobot.market_skip_reason(exchange, symbol);
+        assert!(skip("binance", "THIN/USDT").await.is_some());
+        assert!(skip("binance", "GONE/USDT").await.is_some());
+        assert!(skip("binance", "AAVE/USDT").await.is_none());
+        // Bitget keeps THIN, and an unavailable ticker book excludes nothing.
+        assert!(skip("bitget", "THIN/USDT").await.is_none());
+        server.verify().await;
     }
 
     #[tokio::test]

@@ -1462,6 +1462,8 @@ pub(crate) async fn trading_status(
                 );
             response["regime_overlay"] =
                 crate::trading::regime_overlay::status_json(&state, &bridge.config);
+            response["risk_gate"] = state.risk_gate.status_json(&bridge.config.risk_gate);
+            response["evidence"] = state.evidence.status_json();
             response["bgb_fee_float"] =
                 crate::trading::bgb_float::status_json(&state.bgb_float, &bridge.config);
             drop(state);

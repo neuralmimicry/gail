@@ -378,7 +378,7 @@ research supports.
 | Net edge before repricing | yes | **no** |
 | Buy rerouting and asset exclusions (buys only) | yes | yes (re-entries) |
 | Free balance, venue rerouting, 99 % sell cap | yes | yes |
-| Minimum order | yes | yes |
+| Minimum order, Gail's and the venue's | yes | yes |
 | Fresh repricing snapshot, its age, a reference price, adverse drift within `max_reprice_drift_bps` | yes | yes |
 | Net edge after repricing | yes | **no** |
 | Duplicate key | `BUY\|pair` or `SELL\|venue\|pair` | `regime_<kind>\|venue\|pair\|stage` |
@@ -401,8 +401,13 @@ therefore covers exactly the gates that an overlay order faces live.
   instead. As with signal intents, a key counts again after its lease has
   expired. A duplicate still updates the evaluation count, so a window that
   has reached its evaluations is recognised at the next observation.
+- An order below the venue's own minimum size never counts: the venue would
+  refuse it. The overlay still records it, with `below_venue_minimum`.
 - Exits and re-entries both count.
-- The evidence is shared with signal intents for the same fingerprint.
+- The evidence is shared with signal intents, and with decisions that the
+  advisor gate stopped ([gated shadows](trading-effectiveness.md#the-advisor-risk-gate)),
+  for the same fingerprint. `paper_qualification_require_ungated_intent: true`
+  also demands one signal intent that no gate stopped.
   Changing any overlay setting, `mode` included, opens a fresh window.
 
 **What does not change.** Operator permission

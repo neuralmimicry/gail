@@ -213,6 +213,11 @@ pub struct RegimeOverlayConfig {
     /// read from configuration.
     #[serde(skip_deserializing)]
     pub config_errors: Vec<String>,
+    /// Smallest order cost each venue accepts, by lower-case venue name: a
+    /// copy of `trading.venue_min_order_cost_usd`, made when the trading
+    /// configuration is normalised.
+    #[serde(skip)]
+    pub venue_min_order_usd: std::collections::HashMap<String, f64>,
 }
 
 impl Default for RegimeOverlayConfig {
@@ -230,11 +235,24 @@ impl Default for RegimeOverlayConfig {
             paper_intents_qualify: true,
             excluded_assets: Vec::new(),
             config_errors: Vec::new(),
+            venue_min_order_usd: Default::default(),
         }
     }
 }
 
 impl RegimeOverlayConfig {
+    /// The smallest order worth planning on `exchange`: Gail's own minimum,
+    /// or the venue's when that is larger. A smaller order is refused, and a
+    /// stage that leaves a smaller remainder leaves something no order can
+    /// complete.
+    pub fn order_floor_usd(&self, exchange: &str, min_order_usd: f64) -> f64 {
+        self.venue_min_order_usd
+            .get(&exchange.trim().to_ascii_lowercase())
+            .copied()
+            .filter(|floor| floor.is_finite())
+            .map_or(min_order_usd, |floor| floor.max(min_order_usd))
+    }
+
     /// Clamp numbers and fail safe on unrecognised names: an unknown rule or
     /// cadence disables the overlay, an unknown mode becomes `paper`, an
     /// unknown re-entry policy becomes `off`, and an invalid `excluded_assets`
@@ -1009,9 +1027,14 @@ impl RegimeOverlayState {
                     let Some(record) = entry.exit.as_ref() else {
                         continue;
                     };
+                    // What is left below the venue's minimum cannot be bought:
+                    // the re-entry is as complete as the venue allows. The
+                    // next exit and re-entry start from the holding then.
+                    let reentry_floor = config.order_floor_usd(&record.exchange, floor);
                     let retire = if !config.reentry_enabled() {
                         Some("re-entry is off")
-                    } else if reentry_remaining_usd(record, effective_value) + f64::EPSILON < floor
+                    } else if reentry_remaining_usd(record, effective_value) + f64::EPSILON
+                        < reentry_floor
                     {
                         Some("re-entry complete")
                     } else {
@@ -1087,8 +1110,14 @@ impl RegimeOverlayState {
                     }
                     let quantity = self.effective_quantity(key, holding.quantity, config);
                     let remaining = quantity * holding.price;
-                    let Some(amount) =
-                        stage_order_usd(remaining, limits.exit_order_max_usd, limits.min_order_usd)
+                    let exchange = preferred_exchange(holding, entry);
+                    // Stage by the venue's minimum, so the last stage can be
+                    // sold. A holding already below it is planned as before
+                    // and held until it reaches the minimum.
+                    let floor = Some(config.order_floor_usd(&exchange, limits.min_order_usd))
+                        .filter(|floor| remaining >= *floor && limits.exit_order_max_usd >= *floor)
+                        .unwrap_or(limits.min_order_usd);
+                    let Some(amount) = stage_order_usd(remaining, limits.exit_order_max_usd, floor)
                     else {
                         continue;
                     };
@@ -1107,7 +1136,7 @@ impl RegimeOverlayState {
                         .unwrap_or(1);
                     actions.push(OverlayAction {
                         asset: key.clone(),
-                        exchange: preferred_exchange(holding, entry),
+                        exchange,
                         symbol: format!("{key}/USDT"),
                         kind: OverlayActionKind::Exit,
                         amount_usd: amount,
@@ -1144,11 +1173,18 @@ impl RegimeOverlayState {
                         self.effective_quantity(key, actual_quantity, config) * price;
                     let remaining =
                         scaled_reentry_remaining_usd(record, current_value, reentry_scale);
-                    let Some(amount) = stage_order_usd(
-                        remaining,
-                        limits.entry_order_max_usd,
-                        limits.min_order_usd,
-                    ) else {
+                    let exchange = holding
+                        .map(|holding| preferred_exchange(holding, entry))
+                        .filter(|exchange| !exchange.is_empty())
+                        .unwrap_or_else(|| record.exchange.clone());
+                    let floor = config.order_floor_usd(&exchange, limits.min_order_usd);
+                    if limits.entry_order_max_usd < floor {
+                        // No order can respect both the cap and the venue.
+                        continue;
+                    }
+                    let Some(amount) =
+                        stage_order_usd(remaining, limits.entry_order_max_usd, floor)
+                    else {
                         continue;
                     };
                     if entry.held_below_venue_minimum(OverlayActionKind::Reentry, amount, price)
@@ -1157,10 +1193,6 @@ impl RegimeOverlayState {
                         continue;
                     }
                     let stage = record.reentry_orders + 1;
-                    let exchange = holding
-                        .map(|holding| preferred_exchange(holding, entry))
-                        .filter(|exchange| !exchange.is_empty())
-                        .unwrap_or_else(|| record.exchange.clone());
                     actions.push(OverlayAction {
                         asset: key.clone(),
                         exchange,
@@ -2040,6 +2072,56 @@ mod tests {
             state.exit_orders_total, 0,
             "a held-back order is not an exit order"
         );
+    }
+
+    /// Stages sized by Gail's own 1 USDT minimum could leave a last stage of a
+    /// few USDT, which a venue with a 10 USDT minimum never accepts.
+    #[test]
+    fn stages_leave_no_remainder_below_the_venue_minimum() {
+        let mut config = enabled(RegimeOverlayMode::Live);
+        config.venue_min_order_usd.insert("bitget".into(), 10.0);
+        let mut state = RegimeOverlayState::default();
+        state.apply_evaluation("SOL", None, off_evaluation(), None, T0);
+        let held = vec![sol(1.0, 52.2)];
+        state.sync_exit_records(&held, &config, &limits(), T0);
+        // Exit: 25, then 17.2 so that the last 10 can still be sold.
+        let mut left = 52.2;
+        let mut exits = Vec::new();
+        while let Some(action) = state
+            .plan_actions(&[sol(left / 52.2, 52.2)], &config, &limits())
+            .first()
+        {
+            exits.push(action.amount_usd);
+            left -= action.amount_usd;
+            assert!(exits.len() < 10);
+        }
+        assert_eq!(exits.len(), 3);
+        assert!(
+            exits.iter().all(|amount| *amount >= 10.0 - 1e-9),
+            "{exits:?}"
+        );
+        assert!(left.abs() < 1e-9);
+
+        // Re-entry: 2.2 USDT short of the sleeve is as complete as the venue
+        // allows, so nothing is planned and the record is retired.
+        state.apply_evaluation("SOL", None, on_evaluation(), None, T0 + 1.0);
+        let nearly = vec![sol(50.0 / 52.2, 52.2)];
+        assert!(state.plan_actions(&nearly, &config, &limits()).is_empty());
+        let events = state.sync_exit_records(&nearly, &config, &limits(), T0 + 2.0);
+        assert!(events[0].contains("re-entry complete"), "{events:?}");
+        assert!(state.assets["SOL"].exit.is_none());
+        // Off again and back on: the next re-entry is planned above 10 USDT.
+        state.apply_evaluation("SOL", None, off_evaluation(), None, T0 + 3.0);
+        state.sync_exit_records(&nearly, &config, &limits(), T0 + 3.0);
+        state.apply_evaluation("SOL", None, on_evaluation(), None, T0 + 4.0);
+        let action = &state.plan_actions(&[], &config, &limits())[0];
+        assert!(action.amount_usd >= 10.0, "{action:?}");
+        // A cap below the venue minimum places nothing instead of exceeding it.
+        let capped = OverlayLimits {
+            entry_order_max_usd: 5.0,
+            ..limits()
+        };
+        assert!(state.plan_actions(&[], &config, &capped).is_empty());
     }
 
     #[test]

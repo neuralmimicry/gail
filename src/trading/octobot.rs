@@ -28,6 +28,7 @@ use tracing::{debug, warn};
 use url::form_urlencoded;
 
 use super::venue_order_rules::{OrderSize, VenueOrderRules, merge_minimum};
+use super::venue_tickers::{VenueTickerBook, VenueTickerClient};
 use crate::{
     adaptive_schema::{self, AdaptiveApiSchema},
     api_issues,
@@ -352,6 +353,18 @@ pub struct MarketMicrostructure {
     pub listing_age_days: Option<f64>,
     pub quote_volume_24h: Option<f64>,
     pub source_latency_ms: Option<f64>,
+    /// When Gail first saw this exact payload (see `trading::observation`).
+    /// OctoBot re-stamps every ticker it serves, so `fetched_at` cannot show
+    /// that a price stopped updating; this can.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation_first_seen_at: Option<f64>,
+    /// The venue's own ticker time for this market, from its public API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub venue_observed_at: Option<f64>,
+    /// The observation screen judged this price stale. Stale rows are kept in
+    /// the market data lake as evidence but never feed a decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation_stale: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -525,6 +538,43 @@ pub struct OctobotClient {
     /// Venue order rules every order is checked against before it is sent
     /// (see [`super::venue_order_rules`]); `None` sends orders unchecked.
     venue_order_rules: Option<VenueOrderRules>,
+
+    /// Markets left alone (see [`Self::with_market_screen`]).
+    market_screen: MarketScreen,
+}
+
+/// Which markets Gail neither observes nor buys, although OctoBot offers them.
+#[derive(Clone, Default)]
+struct MarketScreen {
+    /// `trading.excluded_markets`, normalised as `exchange/BASE/QUOTE`.
+    excluded: Arc<HashSet<String>>,
+    /// The venues' own bulk tickers: a pair absent from a loaded book is not
+    /// traded there.
+    tickers: Option<VenueTickerClient>,
+}
+
+/// One venue's part of the [`MarketScreen`].
+struct VenueMarketScreen {
+    exchange: String,
+    excluded: Arc<HashSet<String>>,
+    book: Option<Arc<VenueTickerBook>>,
+}
+
+impl VenueMarketScreen {
+    /// Why Gail leaves `symbol` alone on this venue, if it does.
+    fn reason(&self, symbol: &str) -> Option<&'static str> {
+        let symbol = symbol.trim().to_ascii_uppercase();
+        if self
+            .excluded
+            .contains(&format!("{}/{symbol}", self.exchange))
+        {
+            Some("excluded by trading.excluded_markets")
+        } else if self.book.as_ref().is_some_and(|book| !book.lists(&symbol)) {
+            Some("not traded on the venue")
+        } else {
+            None
+        }
+    }
 }
 
 impl OctobotClient {
@@ -566,7 +616,41 @@ impl OctobotClient {
             trading_pair_restart_cooldown_until: Arc::new(Mutex::new(HashMap::new())),
             exchange_circuit: Arc::new(Mutex::new(HashMap::new())),
             venue_order_rules: None,
+            market_screen: MarketScreen::default(),
         }
+    }
+
+    /// Leave the `excluded` markets alone, and every market the venue's own
+    /// ticker book no longer lists. OctoBot keeps offering such pairs, and each
+    /// request for one costs a failed exchange call and a cooldown.
+    pub fn with_market_screen(
+        mut self,
+        excluded: &[String],
+        tickers: Option<VenueTickerClient>,
+    ) -> Self {
+        self.market_screen = MarketScreen {
+            excluded: Arc::new(excluded.iter().cloned().collect()),
+            tickers,
+        };
+        self
+    }
+
+    async fn venue_market_screen(&self, exchange: &str) -> VenueMarketScreen {
+        let book = match &self.market_screen.tickers {
+            Some(tickers) => tickers.book(exchange).await,
+            None => None,
+        };
+        VenueMarketScreen {
+            exchange: exchange.trim().to_ascii_lowercase(),
+            excluded: self.market_screen.excluded.clone(),
+            // An empty book says nothing about any pair.
+            book: book.filter(|book| !book.is_empty()),
+        }
+    }
+
+    /// Why Gail does not observe or buy this market, if it does not.
+    pub async fn market_skip_reason(&self, exchange: &str, symbol: &str) -> Option<&'static str> {
+        self.venue_market_screen(exchange).await.reason(symbol)
     }
 
     /// Check every order against `rules` before sending it. An order the
@@ -3458,6 +3542,7 @@ fn parse_ticker_snapshot(exchange: &str, symbol: &str, body: &Value) -> MarketSn
             ),
             source_latency_ms: source_timestamp
                 .map(|timestamp| (now - timestamp).max(0.0) * 1_000.0),
+            ..MarketMicrostructure::default()
         },
     }
 }
@@ -4845,9 +4930,11 @@ impl OctobotClient {
                 warn!(exchange = %exchange.name, "trading: exchange circuit breaker open; skipping market requests");
                 continue;
             }
+            let screen = self.venue_market_screen(&exchange.name).await;
             let mut symbols = exchange
                 .symbols
                 .iter()
+                .filter(|symbol| screen.reason(symbol).is_none())
                 .filter(|symbol| {
                     target_currencies.is_empty()
                         || target_currencies
@@ -5115,6 +5202,7 @@ impl OctobotClient {
             .collect::<HashMap<_, _>>();
         let mut unique_targets = HashSet::new();
         let mut pending = Vec::new();
+        let mut screens = HashMap::<String, VenueMarketScreen>::new();
         for (exchange, symbol) in targets {
             let Some(symbol) = normalize_trading_symbol(symbol) else {
                 continue;
@@ -5131,6 +5219,18 @@ impl OctobotClient {
                 debug!(
                     exchange,
                     symbol, "trading: skipping required portfolio snapshot for unlisted market"
+                );
+                continue;
+            }
+            let venue = exchange.to_ascii_lowercase();
+            if !screens.contains_key(&venue) {
+                let screen = self.venue_market_screen(&venue).await;
+                screens.insert(venue.clone(), screen);
+            }
+            if let Some(reason) = screens[&venue].reason(&symbol) {
+                debug!(
+                    exchange,
+                    symbol, reason, "trading: skipping market snapshot"
                 );
                 continue;
             }

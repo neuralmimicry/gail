@@ -35,8 +35,9 @@ use tracing::{debug, info};
 use super::{
     config::TradingConfig,
     datalake::{MarketDataLake, market_feature_key},
-    enrich_with_venue_statistics, filter_fresh_market_snapshots, now_ts,
+    enrich_with_venue_statistics, filter_fresh_market_snapshots, now_ts, observe_risk_samples,
     octobot::{MarketSnapshot, OctobotClient},
+    screen_market_observations,
     state::SharedTradingState,
     venue_tickers::VenueTickerClient,
 };
@@ -130,6 +131,8 @@ pub struct SamplerTickSummary {
     pub targets: usize,
     pub fetched: usize,
     pub fresh: usize,
+    /// Fresh by fetch time but stale by observation (kept in the lake, flagged).
+    pub stale: usize,
     pub persisted: usize,
     pub file_error: Option<String>,
     pub postgres_error: Option<String>,
@@ -138,6 +141,7 @@ pub struct SamplerTickSummary {
 /// Snapshot the recently advised markets once and add them to the lake.
 pub(super) async fn sample_once(
     config: &TradingConfig,
+    state: &SharedTradingState,
     octobot: &OctobotClient,
     venue_tickers: &VenueTickerClient,
     lake: &MarketDataLake,
@@ -159,11 +163,19 @@ pub(super) async fn sample_once(
     }
     let fetched = octobot.get_market_snapshots_for_targets(&targets).await;
     summary.fetched = fetched.len();
-    let mut snapshots = filter_fresh_market_snapshots(fetched, config.market_snapshot_ttl_seconds);
-    summary.fresh = snapshots.len();
+    let snapshots = filter_fresh_market_snapshots(fetched, config.market_snapshot_ttl_seconds);
     if snapshots.is_empty() {
         return summary;
     }
+    // The sampler is the densest reader, so it does most of the observation
+    // bookkeeping. The lake keeps stale rows too, flagged, as evidence.
+    let (fresh, stale, screen) = screen_market_observations(state, venue_tickers, snapshots).await;
+    summary.fresh = fresh.len();
+    summary.stale = stale.len();
+    debug_assert_eq!(screen.screened, fresh.len() + stale.len());
+    observe_risk_samples(state, &fresh, config).await;
+    let mut snapshots = fresh;
+    snapshots.extend(stale);
     enrich_with_venue_statistics(venue_tickers, &mut snapshots).await;
     let ingest = lake.ingest_snapshots(&snapshots).await;
     summary.persisted = ingest.persisted;
@@ -208,7 +220,15 @@ pub(super) fn spawn_sampler_loop(
             // one interval's samples, not a backlog.
             let sample = tokio::time::timeout(
                 period,
-                sample_once(&config, &octobot, &venue_tickers, &lake, &advised, now),
+                sample_once(
+                    &config,
+                    &state,
+                    &octobot,
+                    &venue_tickers,
+                    &lake,
+                    &advised,
+                    now,
+                ),
             );
             let result = tokio::select! {
                 biased;
@@ -396,7 +416,17 @@ mod tests {
             now - config.market_sampler_advised_window_seconds as f64 - 60.0,
         );
 
-        let summary = sample_once(&config, &octobot, &venue_tickers, &lake, &advised, now).await;
+        let state = SharedTradingState::new(10, 10);
+        let summary = sample_once(
+            &config,
+            &state,
+            &octobot,
+            &venue_tickers,
+            &lake,
+            &advised,
+            now,
+        )
+        .await;
         assert_eq!(summary.targets, 2);
         assert_eq!(summary.fetched, 1);
         assert_eq!(summary.fresh, 1);

@@ -89,6 +89,12 @@ impl VenueTickerBook {
         self.tickers.get(&venue_symbol_key(symbol)?)
     }
 
+    /// Whether the venue trades `symbol`. A pair whose name cannot be matched
+    /// to a venue symbol counts as listed.
+    pub fn lists(&self, symbol: &str) -> bool {
+        venue_symbol_key(symbol).is_none_or(|key| self.tickers.contains_key(&key))
+    }
+
     pub fn len(&self) -> usize {
         self.tickers.len()
     }

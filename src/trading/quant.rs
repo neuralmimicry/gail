@@ -31,6 +31,7 @@ use super::{
     quantitative::portfolio::{
         CrossSectionalAllocator, CrossSectionalConfig, CrossSectionalInput, PortfolioAllocation,
     },
+    regime_tags::RegimeTags,
     venue_assets::AssetExclusions,
 };
 
@@ -336,6 +337,7 @@ pub struct QuantPendingEvaluation {
     pub llm_signal: Option<f64>,
     pub llm_actionable: bool,
     pub predictions: Vec<QuantPrediction>,
+    pub regime_tags: RegimeTags,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -363,6 +365,8 @@ pub struct QuantResolvedEvaluation {
     pub llm_actionable: bool,
     pub llm_net_return_bps: Option<f64>,
     pub candidate_outcomes: Vec<QuantCandidateOutcome>,
+    /// The market regime when the evaluation was made.
+    pub regime_tags: RegimeTags,
 }
 
 /// Persisted controller state. New fields use serde defaults so older trading
@@ -579,6 +583,7 @@ impl QuantMigrationState {
                 llm_actionable: pending.llm_actionable,
                 llm_net_return_bps,
                 candidate_outcomes,
+                regime_tags: pending.regime_tags,
             });
             self.total_resolved = self.total_resolved.saturating_add(1);
             update.resolved += 1;
@@ -613,6 +618,7 @@ impl QuantMigrationState {
             llm_consensus,
             llm_snapshot,
             llm_evaluation_allowed,
+            regime_tags,
             config,
             now,
         } = context;
@@ -678,6 +684,7 @@ impl QuantMigrationState {
             llm_signal,
             llm_actionable,
             predictions,
+            regime_tags: regime_tags.clone(),
         });
         while self.pending.len() > config.quant_shadow_ledger_size {
             self.pending.pop_front();
@@ -1110,6 +1117,7 @@ pub struct QuantEvaluationContext<'a> {
     pub llm_consensus: Option<&'a AiConsensus>,
     pub llm_snapshot: Option<&'a MarketSnapshot>,
     pub llm_evaluation_allowed: bool,
+    pub regime_tags: &'a RegimeTags,
     pub config: &'a TradingConfig,
     pub now: f64,
 }
@@ -1764,6 +1772,7 @@ mod tests {
                         llm_consensus: None,
                         llm_snapshot: None,
                         llm_evaluation_allowed: false,
+                        regime_tags: &RegimeTags::default(),
                         config: &config,
                         now: 1.0,
                     },
@@ -1781,6 +1790,7 @@ mod tests {
                         llm_consensus: None,
                         llm_snapshot: None,
                         llm_evaluation_allowed: false,
+                        regime_tags: &RegimeTags::default(),
                         config: &config,
                         now: 30.0,
                     },
@@ -1798,6 +1808,7 @@ mod tests {
                         llm_consensus: None,
                         llm_snapshot: None,
                         llm_evaluation_allowed: false,
+                        regime_tags: &RegimeTags::default(),
                         config: &config,
                         now: 61.0,
                     },
@@ -1827,6 +1838,7 @@ mod tests {
                 llm_consensus: Some(&signal.as_consensus()),
                 llm_snapshot: Some(&market),
                 llm_evaluation_allowed: true,
+                regime_tags: &RegimeTags::default(),
                 config: &config,
                 now: 1.0,
             },
