@@ -621,7 +621,7 @@ trading:
   venue_max_quote_volume_btc_multiple: 2.0  # implausible-volume bound vs venue BTC/USDT
   venue_order_rules_enabled: true        # read each pair's minimum order size from the venue API
   venue_min_order_cost_usd:              # unpublished venue minimums; the largest minimum wins
-    bitget: 10                           # Bitget refused a 1.69 USDT order it advertises as valid
+    bitget: 10                           # safety floor above the venue's published minimum
   fuzzy_confidence_threshold: 0.65       # minimum blended confidence to trade
   market_snapshot_ttl_seconds: 1200
   advisory_ttl_seconds: 120
@@ -749,7 +749,7 @@ for the data flow, validation gates, sleeve mathematics, rollout sequence and
 ROI measurement guidance. The book-level trend overlay
 (`trading.quantitative.regime_overlay`, off by default) holds a coin only while
 its daily close is above its own 50-day SMA and otherwise moves it to USDT; see
-[Trading regime overlay](docs/trading-regime-overlay.md) for the evidence, risks,
+[Trading regime overlay](docs/trading-regime-overlay.md) for the rule, risks,
 enablement and rollback.
 
 For the credential rotation, immutable-image, trainer recovery, AARNN decoder,

@@ -128,10 +128,9 @@ flowchart TD
 
 ### Book-level regime overlay
 
-Per-trade signals have shown no edge after costs, so the main lever on USDT
-return is a book-level trend overlay: hold a coin only while its last completed
-daily close is above its own 50-day SMA, otherwise hold USDT. It is off by
-default and starts in paper mode. When it is enabled:
+The book-level trend overlay acts on the whole book: hold a coin only while its
+last completed daily close is above its own 50-day SMA, otherwise hold USDT. It
+is off by default and starts in paper mode. When it is enabled:
 
 - it blocks buys of `off` coins on every path;
 - it plans staged exits through the pruning review;
