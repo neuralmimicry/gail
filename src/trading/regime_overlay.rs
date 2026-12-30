@@ -2167,6 +2167,79 @@ mod tests {
         server.verify().await;
     }
 
+    /// The evaluation loop holds a buy for a coin that no advisor named. A
+    /// trend order for the same coin in the same state still goes out.
+    #[tokio::test]
+    async fn a_trend_order_needs_no_advisor() {
+        let server = MockServer::start().await;
+        let storage = tempfile::tempdir().unwrap();
+        let config = overlay_config(&server, &storage, RegimeOverlayMode::Live);
+        mount_octobot(&server, 1).await;
+        let client = OctobotClient::new(&server.uri(), None, 10.0);
+        let state = SharedTradingState::new(100, 100);
+        qualify_paper(&state, &config).await;
+        state.0.lock().await.last_backtest = Some(BacktestSummary {
+            assessment: ApproachAssessment::Viable,
+            profitability_pct: Some(config.backtest_profitability_threshold + 1.0),
+            total_trades: 20,
+            ..BacktestSummary::incomplete("isolated fixture, never production evidence")
+        });
+        set_signal(&state, "BTC", RegimeSignal::On).await;
+
+        let advice = super::super::advisor::AiAdvice {
+            provider: "test".into(),
+            model: None,
+            action: "strong_buy".into(),
+            confidence: 0.95,
+            reasoning: String::new(),
+            suggested_amount_usd: None,
+            risk_score: 0.2,
+            risk_flags: Vec::new(),
+            target_symbol: Some("ETH/USDT".into()),
+            raw_response: String::new(),
+            parsed_ok: true,
+            weight: 1.0,
+            prompt_variant: "v1".into(),
+            prompt_hash: String::new(),
+        };
+        let consensus = super::super::advisor::aggregate_consensus(vec![advice.clone(), advice], 0);
+        let bitcoin = MarketSnapshot {
+            exchange: "binance".into(),
+            symbol: "BTC/USDT".into(),
+            price: 50_000.0,
+            fetched_at: now_ts(),
+            ..MarketSnapshot::default()
+        };
+        let fuzzy =
+            super::super::fuzzy::FuzzyEngine::new().evaluate(&super::super::fuzzy::FuzzyInputs {
+                price_trend: 1.0,
+                volume_ratio: 2.0,
+                ai_consensus: consensus.signal,
+                research_sentiment: 0.0,
+                portfolio_exposure: 0.0,
+            });
+        let (signal, stopped) = super::super::decide_for_target(
+            &super::super::decision::DecisionEngine::new(0.4),
+            &fuzzy,
+            &consensus,
+            Some(&bitcoin),
+            &*state.0.lock().await,
+            &config,
+            false,
+        );
+        assert_eq!(signal.action, TradeAction::Hold);
+        assert!(stopped.is_some(), "{signal:?}");
+
+        let reentry = overlay_order(OverlayActionKind::Reentry, RegimeOverlayMode::Live);
+        let outcome = execute(&client, &reentry, &state, &config, None).await;
+        assert!(
+            matches!(outcome, ExecutionOutcome::Placed { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(order_posts(&server).await, 1);
+        server.verify().await;
+    }
+
     /// Gail's view of a binance BTC holding worth `value_usd` at 50,000.
     fn btc_worth(value_usd: f64) -> OctobotPortfolio {
         let balance = CurrencyBalance {

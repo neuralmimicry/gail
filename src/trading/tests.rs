@@ -3669,6 +3669,279 @@ mod tests {
         );
     }
 
+    // -----------------------------------------------------------------------
+    // The evaluation loop trades only a coin that an advisor named.
+    // -----------------------------------------------------------------------
+
+    fn advisor_says(
+        action: &str,
+        confidence: f64,
+        risk: f64,
+        weight: f64,
+        target: Option<&str>,
+    ) -> AiAdvice {
+        AiAdvice {
+            risk_score: risk,
+            target_symbol: target.map(str::to_string),
+            ..make_advice(action, confidence, weight)
+        }
+    }
+
+    /// Three advisors, the last with a small weight, all saying the same.
+    fn all_say(action: &str, target: Option<&str>) -> Vec<AiAdvice> {
+        [0.30, 0.20, 0.05]
+            .map(|weight| advisor_says(action, 0.75, 0.65, weight, target))
+            .to_vec()
+    }
+
+    /// One advisor of the three is sure of a buy, the others hold.
+    fn one_strong_buy(target: &str) -> Vec<AiAdvice> {
+        vec![
+            advisor_says("hold", 0.72, 0.65, 0.30, None),
+            advisor_says("strong_buy", 0.85, 0.30, 0.20, Some(target)),
+            advisor_says("hold", 0.72, 0.65, 0.05, None),
+        ]
+    }
+
+    /// Two coins on two venues that move in one direction; `first` moves most,
+    /// so the loop ranks it first.
+    fn market_led_by(first: &str, second: &str, direction: f64) -> Vec<MarketSnapshot> {
+        let row = |exchange: &str, coin: &str, change: f64| MarketSnapshot {
+            volume_change_pct: Some(100.0),
+            fetched_at: super::super::now_ts(),
+            ..make_snapshot(exchange, &format!("{coin}/USDT"), 10.0, change, 5_000_000.0)
+        };
+        vec![
+            row("bitget", second, 6.0 * direction),
+            row("binance", first, 20.0 * direction),
+        ]
+    }
+
+    /// The loop's own steps from the advisors' answers to its decision: the
+    /// decision without the rule, the decision with it, and the logged reason.
+    fn loop_decision(
+        markets: &[MarketSnapshot],
+        advices: Vec<AiAdvice>,
+        portfolio: &OctobotPortfolio,
+        quant_primary: bool,
+    ) -> (TradeDecision, TradeDecision, Option<String>) {
+        let config = TradingConfig {
+            fuzzy_confidence_threshold: 0.75,
+            ..default_config()
+        };
+        let consensus = crate::trading::advisor::aggregate_consensus(advices, 0);
+        let regime = crate::trading::compute_market_regime_contagion(markets);
+        let target = crate::trading::choose_decision_market_candidate_with_regime(
+            markets, &consensus, None, portfolio, 12.0, &regime,
+        )
+        .snapshot
+        .expect("a target market");
+        let fuzzy = FuzzyEngine::new().evaluate(&crate::trading::compute_fuzzy_inputs(
+            Some(&target),
+            None,
+            &consensus,
+            &crate::trading::refiner::ResearchContext::empty("test"),
+            portfolio,
+            Some(&regime),
+            &config,
+        ));
+        let engine = DecisionEngine::new(0.4);
+        let state = crate::trading::state::TradingState::new(10, 10);
+        let unguarded = engine.decide(&fuzzy, &consensus, Some(&target), &state, &config);
+        let (decision, stopped) = crate::trading::decide_for_target(
+            &engine,
+            &fuzzy,
+            &consensus,
+            Some(&target),
+            &state,
+            &config,
+            quant_primary,
+        );
+        (unguarded, decision, stopped)
+    }
+
+    fn funded() -> OctobotPortfolio {
+        make_portfolio_with_balances(&[("USDT", 1_000.0, 1_000.0, Some(1_000.0))], Some(1_000.0))
+    }
+
+    /// Without the rule the loop trades `coin`; with it, it holds and says why.
+    fn assert_stopped(markets: &[MarketSnapshot], advices: Vec<AiAdvice>, coin: &str, buy: bool) {
+        let portfolio = if buy {
+            funded()
+        } else {
+            make_portfolio_with_balances(
+                &[
+                    ("AAA", 50.0, 50.0, Some(500.0)),
+                    ("BBB", 50.0, 50.0, Some(500.0)),
+                ],
+                Some(1_000.0),
+            )
+        };
+        let (unguarded, decision, stopped) = loop_decision(markets, advices, &portfolio, false);
+        let wanted = if buy {
+            [TradeAction::Buy, TradeAction::StrongBuy]
+        } else {
+            [TradeAction::Sell, TradeAction::StrongSell]
+        };
+        assert!(
+            wanted.contains(&unguarded.action) && unguarded.symbol == format!("{coin}/USDT"),
+            "the case must reach an order for {coin}: {unguarded:?}"
+        );
+        assert_eq!(decision.action, TradeAction::Hold, "{decision:?}");
+        assert_eq!(decision.amount_usd, 0.0);
+        let reason = stopped.expect("the reason is logged");
+        assert!(reason.contains(&format!("{coin}/USDT")), "{reason}");
+        assert_eq!(decision.rationale, reason);
+    }
+
+    /// The rule changes nothing: an order for `coin` goes on.
+    fn assert_unchanged(markets: &[MarketSnapshot], advices: Vec<AiAdvice>, coin: &str) {
+        let (unguarded, decision, stopped) = loop_decision(markets, advices, &funded(), false);
+        assert!(
+            matches!(decision.action, TradeAction::Buy | TradeAction::StrongBuy),
+            "{decision:?}"
+        );
+        assert_eq!(decision.symbol, format!("{coin}/USDT"));
+        assert_eq!(decision.action, unguarded.action);
+        assert_eq!(decision.amount_usd, unguarded.amount_usd);
+        assert_eq!(decision.rationale, unguarded.rationale);
+        assert_eq!(stopped, None);
+    }
+
+    #[test]
+    fn a_buy_for_another_coin_than_all_advisors_named_is_held() {
+        let markets = market_led_by("BBB", "AAA", 1.0);
+        assert_stopped(&markets, all_say("buy", Some("AAA/USDT")), "BBB", true);
+        // A buy without a coin is no reason to buy the best-ranked one.
+        assert_stopped(&markets, all_say("buy", None), "BBB", true);
+    }
+
+    #[test]
+    fn a_buy_for_another_coin_than_one_sure_advisor_named_is_held() {
+        let markets = market_led_by("BBB", "AAA", 1.0);
+        assert_stopped(&markets, one_strong_buy("AAA/USDT"), "BBB", true);
+    }
+
+    #[test]
+    fn a_buy_for_the_coin_an_advisor_named_is_unchanged() {
+        let markets = market_led_by("AAA", "BBB", 1.0);
+        assert_unchanged(&markets, all_say("buy", Some("AAA/USDT")), "AAA");
+        assert_unchanged(&markets, one_strong_buy("AAA/USDT"), "AAA");
+    }
+
+    /// The prompt lists markets as `venue/BASE/QUOTE`, and advisors repeat it.
+    /// AAA is ranked first on binance: naming it on bitget names the coin.
+    #[test]
+    fn a_target_with_its_venue_names_the_coin_on_every_venue() {
+        for target in ["binance/AAA/USDT", "bitget/aaa/USDC", "AAA", "AAAUSDT"] {
+            assert_unchanged(
+                &market_led_by("AAA", "BBB", 1.0),
+                one_strong_buy(target),
+                "AAA",
+            );
+            assert_stopped(
+                &market_led_by("BBB", "AAA", 1.0),
+                one_strong_buy(target),
+                "BBB",
+                true,
+            );
+        }
+    }
+
+    /// These forms are not read as the coin, and end in a hold even for the
+    /// coin they mean. Allow one only together with a test of its own.
+    #[test]
+    fn an_unknown_target_form_names_no_coin() {
+        for target in ["AAA/USDT:USDT", "binance/AAA"] {
+            assert_stopped(
+                &market_led_by("AAA", "BBB", 1.0),
+                one_strong_buy(target),
+                "AAA",
+                true,
+            );
+        }
+    }
+
+    /// Two advisors name different coins: only the coin about to be traded
+    /// counts, and only a recommendation in the same direction.
+    #[test]
+    fn advice_for_different_coins_is_checked_for_the_traded_one() {
+        let mut split = all_say("buy", Some("AAA/USDT"));
+        split[1].target_symbol = Some("CCC/USDT".to_string());
+        assert_stopped(
+            &market_led_by("BBB", "AAA", 1.0),
+            split.clone(),
+            "BBB",
+            true,
+        );
+        assert_unchanged(&market_led_by("AAA", "BBB", 1.0), split, "AAA");
+
+        let mut against = one_strong_buy("AAA/USDT");
+        against[2] = advisor_says("sell", 0.40, 0.65, 0.05, Some("BBB/USDT"));
+        assert_stopped(&market_led_by("BBB", "AAA", 1.0), against, "BBB", true);
+    }
+
+    #[test]
+    fn a_sell_for_a_coin_nobody_named_is_held() {
+        // Both coins are held; the advisors name a third one.
+        let markets = market_led_by("BBB", "AAA", -1.0);
+        assert_stopped(&markets, all_say("sell", Some("CCC/USDT")), "BBB", false);
+        assert_stopped(&markets, all_say("sell", Some("AAA/USDT")), "BBB", false);
+    }
+
+    /// The exemption follows the flag the loop took its consensus by, not the
+    /// saved quant mode, which can change during a cycle.
+    #[test]
+    fn only_a_leading_quant_strategy_is_exempt() {
+        let markets = market_led_by("BBB", "AAA", 1.0);
+        let advices = || one_strong_buy("AAA/USDT");
+        let (_, led_by_quant, stopped) = loop_decision(&markets, advices(), &funded(), true);
+        assert_ne!(led_by_quant.action, TradeAction::Hold);
+        assert_eq!(stopped, None);
+        assert_stopped(&markets, advices(), "BBB", true);
+
+        let consensus = crate::trading::advisor::aggregate_consensus(advices(), 0);
+        let mut state = crate::trading::state::TradingState::new(10, 10);
+        state.quant_migration.mode = crate::trading::quant::QuantMode::Primary;
+        let config = default_config();
+        let engine = DecisionEngine::new(0.4);
+        let fuzzy = FuzzyEngine::new().evaluate(&bullish_inputs());
+        let unguarded = engine.decide(&fuzzy, &consensus, Some(&markets[1]), &state, &config);
+        assert_ne!(unguarded.action, TradeAction::Hold, "{unguarded:?}");
+        let (decision, stopped) = crate::trading::decide_for_target(
+            &engine,
+            &fuzzy,
+            &consensus,
+            Some(&markets[1]),
+            &state,
+            &config,
+            false,
+        );
+        assert_eq!(decision.action, TradeAction::Hold);
+        assert!(stopped.is_some());
+    }
+
+    #[test]
+    fn an_operator_override_needs_no_advisor() {
+        let mut state = crate::trading::state::TradingState::new(10, 10);
+        state.pending_override = Some(buy_override(super::super::now_ts()));
+        let consensus = crate::trading::advisor::aggregate_consensus(all_say("hold", None), 0);
+        let markets = market_led_by("BBB", "AAA", 1.0);
+        let (decision, stopped) = crate::trading::decide_for_target(
+            &DecisionEngine::new(0.4),
+            &FuzzyEngine::new().evaluate(&bullish_inputs()),
+            &consensus,
+            Some(&markets[1]),
+            &state,
+            &default_config(),
+            false,
+        );
+        assert!(decision.override_applied);
+        assert_eq!(decision.action, TradeAction::Buy);
+        assert_eq!(decision.symbol, "BTC/USDT");
+        assert_eq!(stopped, None);
+    }
+
     #[test]
     fn decision_market_selection_excludes_dust_assets_for_sell() {
         let snapshots = vec![

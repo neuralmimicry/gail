@@ -78,7 +78,7 @@ use economics::adverse_reprice_drift_bps;
 use evidence::{
     AttemptResult, GateRecord, SOURCE_GATED_SHADOW, SOURCE_OVERLAY, SOURCE_OVERRIDE, SOURCE_SIGNAL,
 };
-use fuzzy::{FuzzyEngine, FuzzyInputs};
+use fuzzy::{FuzzyDecision, FuzzyEngine, FuzzyInputs};
 use octobot::{
     MarketSnapshot, OCTOBOT_MARKET_SNAPSHOT_HARD_LIMIT, OctobotClient, OctobotExchange,
     OctobotLogEntry, OctobotPortfolio, OctobotTrade, OrderPlacementError, VenueMinimumRejection,
@@ -1656,26 +1656,27 @@ async fn run_single_evaluation(
         );
         let fuzzy_out = fuzzy_engine.evaluate(&fuzzy_inputs);
 
-        let (mut decision, applied_override) = {
+        let (mut decision, stopped, applied_override) = {
             let s = state.0.lock().await;
-            let decision = decision_engine.decide(&fuzzy_out, &consensus, snapshot, &s, config);
+            let (decision, stopped) = decide_for_target(
+                decision_engine,
+                &fuzzy_out,
+                &consensus,
+                snapshot,
+                &s,
+                config,
+                quant_primary,
+            );
             let applied_override = if decision.override_applied {
                 s.pending_override.clone()
             } else {
                 None
             };
-            (decision, applied_override)
+            (decision, stopped, applied_override)
         };
-
-        if decision.exchange.trim().is_empty()
-            && let Some(target) = snapshot
-        {
-            decision.exchange = target.exchange.clone();
-        }
-        if decision.symbol.trim().is_empty()
-            && let Some(target) = snapshot
-        {
-            decision.symbol = target.symbol.clone();
+        if let Some(reason) = stopped {
+            warn!("trading: {reason}");
+            state.log_warn("decision", reason).await;
         }
 
         if !decision.override_applied
@@ -2466,6 +2467,111 @@ struct DecisionCandidate {
     composite_score: f64,
     composite_score_reason: String,
     market_opportunity_score: f64,
+}
+
+/// The evaluation loop's decision for its target market, and the reason when
+/// the rule below turned an order into a hold.
+///
+/// An order led by the advisors is only for a coin that an advisor named with
+/// the same direction. Below the target lock the loop keeps its own best-ranked
+/// market while the signal stays that of the coins the advisors named, so
+/// without this rule their advice for one coin could buy or sell another.
+///
+/// Operator overrides choose their market themselves, and so does the quant
+/// strategy when it leads: `quant_primary` is the flag this cycle took its
+/// consensus and its market by. The trend overlay, the portfolio pruning and
+/// the one-coin reviews do not pass through here.
+fn decide_for_target(
+    engine: &DecisionEngine,
+    fuzzy: &FuzzyDecision,
+    consensus: &advisor::AiConsensus,
+    target: Option<&MarketSnapshot>,
+    state: &TradingState,
+    config: &TradingConfig,
+    quant_primary: bool,
+) -> (TradeDecision, Option<String>) {
+    let mut decision = engine.decide(fuzzy, consensus, target, state, config);
+    if let Some(target) = target {
+        if decision.exchange.trim().is_empty() {
+            decision.exchange = target.exchange.clone();
+        }
+        if decision.symbol.trim().is_empty() {
+            decision.symbol = target.symbol.clone();
+        }
+    }
+    if quant_primary
+        || decision.override_applied
+        || !decision_is_actionable(&decision.action)
+        || an_advisor_named(&decision, consensus)
+    {
+        return (decision, None);
+    }
+    let reason = format!(
+        "{:?} {}/{} stopped: no advisor recommended it for this coin (they said {})",
+        decision.action,
+        decision.exchange,
+        decision.symbol,
+        advised_trades(consensus)
+    );
+    let held = TradeDecision {
+        action: TradeAction::Hold,
+        amount_usd: 0.0,
+        rationale: reason.clone(),
+        ..decision
+    };
+    (held, Some(reason))
+}
+
+/// Whether an advisor recommended the decision's direction for its coin.
+///
+/// The coin is the base asset: an advisor that named it on another venue or
+/// against another quote currency has named it.
+fn an_advisor_named(decision: &TradeDecision, consensus: &advisor::AiConsensus) -> bool {
+    let direction = action_direction_multiplier(&decision.action);
+    let Some(coin) = symbol_base_asset(&decision.symbol) else {
+        return false;
+    };
+    consensus
+        .advices
+        .iter()
+        .filter(|advice| advice.parsed_ok)
+        .filter(|advice| advisory_action_signal(&advice.action) * direction > 0.0)
+        .filter_map(|advice| normalize_target_hint(advice.target_symbol.as_deref()?))
+        .any(|hint| {
+            target_hint_base_asset(&hint).eq_ignore_ascii_case(coin)
+                || normalize_symbol_key(&hint) == normalize_symbol_key(&decision.symbol)
+        })
+}
+
+/// The coin in an advisor's target: `BTC`, `BTC/USDT` or, as the prompt lists
+/// the markets, `venue/BTC/USDT`.
+fn target_hint_base_asset(hint: &str) -> &str {
+    let parts = hint
+        .split(['/', '-', '_', ':'])
+        .map(str::trim)
+        .collect::<Vec<_>>();
+    match parts.as_slice() {
+        [coin] | [coin, _] | [_, coin, _] => coin,
+        _ => "",
+    }
+}
+
+/// The advisors' buys and sells, for the log.
+fn advised_trades(consensus: &advisor::AiConsensus) -> String {
+    let named = consensus
+        .advices
+        .iter()
+        .filter(|advice| advice.parsed_ok && advisory_action_signal(&advice.action) != 0.0)
+        .map(|advice| {
+            let target = advice.target_symbol.as_deref().unwrap_or("no coin");
+            format!("{} {target}", advice.action)
+        })
+        .collect::<Vec<_>>();
+    if named.is_empty() {
+        "nothing".to_string()
+    } else {
+        named.join(", ")
+    }
 }
 
 fn decision_is_actionable(action: &TradeAction) -> bool {
