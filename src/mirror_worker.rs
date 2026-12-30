@@ -28,6 +28,11 @@ pub async fn run(config: GailConfig) -> Result<()> {
     llm_ledger::initialize_schema(&dsn).await.map_err(|error| {
         GailError::invalid_config(format!("failed to initialise LLM ledger schema: {error}"))
     })?;
+    // Before the first comparative sample: a trained target on a host in a
+    // planned maintenance window is never sampled.
+    let maintenance =
+        crate::advisor_maintenance::AdvisorMaintenance::start_for_role(&config, "mirror-worker")
+            .await;
     let client = Client::builder()
         .use_rustls_tls()
         .pool_idle_timeout(Duration::from_secs(90))
@@ -185,6 +190,7 @@ pub async fn run(config: GailConfig) -> Result<()> {
                 &bridge,
                 &entry,
                 aarnn_trace.as_ref(),
+                &maintenance,
             )
             .await;
             if let Err(error) = validation_error {
@@ -240,6 +246,7 @@ async fn validate_and_record(
     bridge: &AarnnMirrorClient,
     entry: &llm_ledger::LedgerInteraction,
     aarnn_trace: Option<&crate::models::AarnnMirrorInvocationTrace>,
+    maintenance: &crate::advisor_maintenance::AdvisorMaintenance,
 ) -> std::result::Result<(), String> {
     if !config.comparative_validation.enabled {
         llm_ledger::mark_validation(
@@ -310,7 +317,12 @@ async fn validate_and_record(
     let mut sampled = false;
     let mut errors = Vec::new();
 
-    if let Some((model_version, endpoint, model, api_key)) = active_trained_target(config) {
+    // The trained target's host may be in a planned maintenance window:
+    // defer the sample (no observation, no admission penalty) and count the
+    // call in flight otherwise so the window's drain waits for it.
+    let (trained_target, deferred_for_maintenance) =
+        trained_target_for_sampling(active_trained_target(config), maintenance);
+    if let Some(((model_version, endpoint, model, api_key), _maintenance_call)) = trained_target {
         let profile = crate::config::ProviderProfile {
             name: "comparative-trained".to_string(),
             provider_type: "openai".to_string(),
@@ -453,9 +465,16 @@ async fn validate_and_record(
 
     let status = if sampled {
         "sampled"
+    } else if deferred_for_maintenance.is_some() {
+        "deferred_maintenance"
     } else {
         "skipped_no_target"
     };
+    if let Some(reason) = deferred_for_maintenance.as_deref()
+        && !sampled
+    {
+        errors.push(reason.to_string());
+    }
     llm_ledger::mark_validation(
         dsn,
         entry.id,
@@ -468,7 +487,30 @@ async fn validate_and_record(
     Ok(())
 }
 
-fn active_trained_target(config: &GailConfig) -> Option<(String, String, String, Option<String>)> {
+type TrainedTarget = (String, String, String, Option<String>);
+
+/// The trained target to sample, with its in-flight guard, or why it was
+/// deferred for a maintenance window.
+fn trained_target_for_sampling(
+    target: Option<TrainedTarget>,
+    maintenance: &crate::advisor_maintenance::AdvisorMaintenance,
+) -> (
+    Option<(TrainedTarget, crate::advisor_maintenance::CallGuard)>,
+    Option<String>,
+) {
+    let Some(target) = target else {
+        return (None, None);
+    };
+    match maintenance.guard_url(&target.1) {
+        Ok(guard) => (Some((target, guard)), None),
+        Err(excluded) => {
+            tracing::debug!(endpoint = %excluded.endpoint, "comparative validation deferred: trained target is in a maintenance window");
+            (None, Some(excluded.message()))
+        }
+    }
+}
+
+fn active_trained_target(config: &GailConfig) -> Option<TrainedTarget> {
     let path = PathBuf::from(&config.trainer.output_root).join("active_snapshot.json");
     let raw = std::fs::read_to_string(path).ok()?;
     let pointer: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -587,6 +629,54 @@ fn build_exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn maintenance_config() -> GailConfig {
+        let mut config = GailConfig::default();
+        config.providers = vec![crate::config::ProviderProfile {
+            name: "LlamaCppSM01".to_string(),
+            provider_type: "openai".to_string(),
+            base_url: Some("http://advisor-a.example:18080/v1".to_string()),
+            ..crate::config::ProviderProfile::default()
+        }];
+        config.advisor_maintenance.allowed_endpoints = vec!["LlamaCppSM01".to_string()];
+        config
+    }
+
+    #[tokio::test]
+    async fn a_trained_target_on_a_host_in_maintenance_is_deferred_not_sampled() {
+        use crate::advisor_maintenance::{
+            AdvisorMaintenance, WindowState, is_maintenance_error, test_window,
+        };
+        let registry = AdvisorMaintenance::memory(&maintenance_config(), "mirror-worker");
+        registry.sync_once(false).await.expect("sync");
+        let target = |host: &str| {
+            Some((
+                "snapshot-1".to_string(),
+                format!("http://{host}:18081/v1"),
+                "gail-inhouse:latest".to_string(),
+                None,
+            ))
+        };
+        let (sampled, deferred) =
+            trained_target_for_sampling(target("advisor-a.example"), &registry);
+        assert!(sampled.is_some() && deferred.is_none());
+        assert_eq!(
+            registry.local_in_flight("LlamaCppSM01"),
+            1,
+            "the sample counts for a drain"
+        );
+        drop(sampled);
+        assert_eq!(registry.local_in_flight("LlamaCppSM01"), 0);
+
+        registry.memory_put_window(test_window("w1", "LlamaCppSM01", WindowState::Absent));
+        registry.sync_once(false).await.expect("sync");
+        let (sampled, deferred) =
+            trained_target_for_sampling(target("advisor-a.example"), &registry);
+        assert!(sampled.is_none(), "never sampled while held out");
+        assert!(deferred.is_some_and(|reason| is_maintenance_error(&reason)));
+        let (elsewhere, _) = trained_target_for_sampling(target("advisor-b.example"), &registry);
+        assert!(elsewhere.is_some(), "other hosts are still sampled");
+    }
     use crate::{
         aarnn_bridge::inline_delivery_metadata,
         models::{AarnnMirrorCandidate, AarnnMirrorInvocationTrace, AarnnMirrorStimulus},

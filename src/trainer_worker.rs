@@ -56,6 +56,11 @@ pub async fn run(config: GailConfig) -> Result<()> {
             _ = tokio::time::sleep(Duration::from_secs(10)) => {}
         }
     }
+    // Before the first serving-target choice: a target on a host in a planned
+    // maintenance window is never selected.
+    let _maintenance =
+        crate::advisor_maintenance::AdvisorMaintenance::start_for_role(&config, "trainer-worker")
+            .await;
     let _training_worker_lock = llm_ledger::acquire_training_worker_lock(&dsn)
         .await
         .map_err(|error| {
@@ -1503,6 +1508,15 @@ async fn health_check_promoted_model(trainer: &TrainerConfig) -> Result<()> {
     Ok(())
 }
 
+/// A serving target on a host held out by a planned maintenance window is
+/// not a candidate (its llama.cpp server is stopped on purpose).
+fn serving_target_available(
+    target: &TrainerServingTarget,
+    maintenance: Option<&crate::advisor_maintenance::AdvisorMaintenance>,
+) -> bool {
+    maintenance.is_none_or(|maintenance| !maintenance.excludes_url(&target.endpoint))
+}
+
 #[derive(Clone, Debug)]
 struct ServingTargetSelection {
     target: TrainerServingTarget,
@@ -1527,6 +1541,9 @@ async fn select_serving_target(
         .serving_targets
         .iter()
         .filter(|target| target.enabled && target.base_model == trainer.ollama_base_model)
+        .filter(|target| {
+            serving_target_available(target, crate::advisor_maintenance::process_registry())
+        })
     {
         if !target.endpoint.trim().is_empty() && target_is_launchable(target).await {
             let throughput = summaries
@@ -4283,6 +4300,41 @@ fn now_ts() -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn serving_targets_on_a_host_in_maintenance_are_not_candidates() {
+        use crate::advisor_maintenance::{AdvisorMaintenance, WindowState, test_window};
+        let mut config = crate::config::GailConfig::default();
+        config.providers = vec![crate::config::ProviderProfile {
+            name: "LlamaCppSM01".to_string(),
+            provider_type: "openai".to_string(),
+            base_url: Some("http://advisor-a.example:18080/v1".to_string()),
+            ..crate::config::ProviderProfile::default()
+        }];
+        config.advisor_maintenance.allowed_endpoints = vec!["LlamaCppSM01".to_string()];
+        let registry = AdvisorMaintenance::memory(&config, "trainer-worker");
+        registry.sync_once(false).await.expect("sync");
+        let target = |host: &str| crate::config::TrainerServingTarget {
+            host_id: host.to_string(),
+            endpoint: format!("http://{host}:18081/v1"),
+            base_model: "qwen4:35b-a3b".to_string(),
+            enabled: true,
+            ..crate::config::TrainerServingTarget::default()
+        };
+        let on_host = target("advisor-a.example");
+        assert!(super::serving_target_available(&on_host, Some(&registry)));
+        assert!(
+            super::serving_target_available(&on_host, None),
+            "no registry installed: nothing is held out"
+        );
+        registry.memory_put_window(test_window("w1", "LlamaCppSM01", WindowState::Draining));
+        registry.sync_once(false).await.expect("sync");
+        assert!(!super::serving_target_available(&on_host, Some(&registry)));
+        assert!(super::serving_target_available(
+            &target("advisor-b.example"),
+            Some(&registry)
+        ));
+    }
+
     fn ledger_row(id: i64, response: &str) -> crate::llm_ledger::LedgerInteraction {
         crate::llm_ledger::LedgerInteraction {
             id,

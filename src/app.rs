@@ -218,6 +218,10 @@ pub fn build_router_with_alexa(service: GailService, alexa: Arc<AlexaRuntime>) -
         )
         .route("/v1/internal/aria/assess", post(crate::governance::assess))
         .route(
+            "/v1/internal/advisors/{endpoint}/maintenance",
+            get(advisor_maintenance_status).post(advisor_maintenance_request),
+        )
+        .route(
             "/v1/internal/aria/status",
             get(crate::governance::assessment_status),
         )
@@ -1350,6 +1354,7 @@ async fn prometheus_metrics(State(service): State<GailService>, headers: HeaderM
     }
     let mut rendered = api_issues::prometheus_metrics().await;
     rendered.push_str(&service.provider_prometheus_metrics().await);
+    rendered.push_str(&service.advisor_maintenance().prometheus());
     if let Some(runtime) = service.model_rotation() {
         rendered.push_str(&runtime.prometheus());
     }
@@ -1471,7 +1476,170 @@ pub(crate) async fn trading_status(
                 Ok(grid) => crate::trading::maker_grid::summary_json(&grid, &bridge.config),
                 Err(_) => json!({ "busy": true }),
             };
+            response["advisor_maintenance"] =
+                crate::advisor_maintenance::status_all(&service).await;
             Json(response).into_response()
+        }
+    }
+}
+
+fn advisor_maintenance_refusal(status: StatusCode, code: &str, message: String) -> Response {
+    (
+        status,
+        Json(json!({"error": {"type": "advisor_maintenance", "code": code, "message": message}})),
+    )
+        .into_response()
+}
+
+/// The configured name of an allow-listed endpoint, or the 403 to return.
+/// A maintenance token acts only on the endpoints `advisor_maintenance.
+/// allowed_endpoints` names; every refusal is logged.
+fn advisor_maintenance_endpoint(
+    service: &GailService,
+    endpoint: &str,
+    client_id: Option<&str>,
+) -> std::result::Result<String, Response> {
+    match service.advisor_maintenance().allowed_endpoint(endpoint) {
+        Some(name)
+            if service
+                .advisor_maintenance()
+                .endpoint_profile(&name)
+                .is_some() =>
+        {
+            Ok(name)
+        }
+        Some(name) => Err(advisor_maintenance_refusal(
+            StatusCode::NOT_FOUND,
+            "endpoint_not_configured",
+            format!("{name} is allow-listed but no provider profile has that name"),
+        )),
+        None => {
+            tracing::warn!(
+                endpoint = %endpoint.chars().take(80).collect::<String>(),
+                client_id = ?client_id,
+                "advisor maintenance: refused a request for an endpoint outside the allow-list"
+            );
+            Err(advisor_maintenance_refusal(
+                StatusCode::FORBIDDEN,
+                "endpoint_not_allowed",
+                "this endpoint is not in advisor_maintenance.allowed_endpoints".to_string(),
+            ))
+        }
+    }
+}
+
+/// `GET /v1/internal/advisors/{endpoint}/maintenance`: the maintenance token
+/// (allow-listed endpoints only) or a `status` token.
+async fn advisor_maintenance_status(
+    State(service): State<GailService>,
+    Path(endpoint): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let client_id = match service.authorize_explicit(&headers, crate::advisor_maintenance::SCOPE) {
+        Ok(auth) => auth.client_id,
+        Err(_) => match service.authorize(&headers, "status") {
+            Ok(auth) => auth.client_id,
+            Err(error) => return error.into_response(),
+        },
+    };
+    let name = match advisor_maintenance_endpoint(&service, &endpoint, client_id.as_deref()) {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    Json(crate::advisor_maintenance::status_json(&service, &name).await).into_response()
+}
+
+/// `POST /v1/internal/advisors/{endpoint}/maintenance`: begin, extend or end
+/// a window. Needs a token that lists the `advisor_maintenance` scope itself.
+async fn advisor_maintenance_request(
+    State(service): State<GailService>,
+    Path(endpoint): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<crate::advisor_maintenance::MaintenanceRequest>,
+) -> Response {
+    use crate::advisor_maintenance::RequestError;
+    let auth = match service.authorize_explicit(&headers, crate::advisor_maintenance::SCOPE) {
+        Ok(auth) => auth,
+        Err(error) => return error.into_response(),
+    };
+    let name = match advisor_maintenance_endpoint(&service, &endpoint, auth.client_id.as_deref()) {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    let registry = service.advisor_maintenance().clone();
+    if !registry.is_enabled() {
+        return advisor_maintenance_refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "advisor maintenance needs storage.postgres_dsn".to_string(),
+        );
+    }
+    let action = request.action.trim().to_ascii_lowercase();
+    let result = match action.as_str() {
+        "begin" => {
+            let admission = crate::advisor_maintenance::admission_for(&service, &name).await;
+            registry
+                .begin(&name, &request, auth.client_id.as_deref(), admission)
+                .await
+        }
+        "extend" => registry.extend(&name, &request).await,
+        "end" => registry.end(&name, &request).await,
+        other => {
+            return advisor_maintenance_refusal(
+                StatusCode::BAD_REQUEST,
+                "unknown_action",
+                format!(
+                    "action `{}` is not begin, extend or end",
+                    other.chars().take(32).collect::<String>()
+                ),
+            );
+        }
+    };
+    match result {
+        Ok(window) => {
+            let mut status = crate::advisor_maintenance::status_json(&service, &name).await;
+            if action == "begin" {
+                // `begin` answers {admit, reason, checks} for this request
+                // (200 either way: a refusal is a decision, not an error).
+                status["admit"] = json!(window.admission.admit);
+                status["reason"] = json!(window.admission.reason);
+                status["checks"] = window.admission.checks.clone();
+                status["window_id"] = json!(window.window_id);
+            }
+            Json(status).into_response()
+        }
+        Err(RequestError::BadRequest(message)) => {
+            advisor_maintenance_refusal(StatusCode::BAD_REQUEST, "bad_request", message)
+        }
+        Err(RequestError::Conflict(window)) => advisor_maintenance_refusal(
+            StatusCode::CONFLICT,
+            "window_conflict",
+            format!(
+                "{} already has window {} ({})",
+                window.endpoint,
+                window.window_id,
+                window.state.as_str()
+            ),
+        ),
+        Err(RequestError::NotActive(latest)) => advisor_maintenance_refusal(
+            StatusCode::CONFLICT,
+            "no_active_window",
+            match latest {
+                Some(window) => format!(
+                    "no active window; the last one ({}) is {}",
+                    window.window_id,
+                    window.state.as_str()
+                ),
+                None => "no active window".to_string(),
+            },
+        ),
+        Err(RequestError::Store(message)) => {
+            tracing::warn!(error = %message, "advisor maintenance: store error");
+            advisor_maintenance_refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_error",
+                "the maintenance state could not be stored; retry".to_string(),
+            )
         }
     }
 }
@@ -10311,5 +10479,215 @@ mod tests {
         )
         .await;
         assert_eq!(granted["granted"], true, "{granted}");
+    }
+
+    // ----- Advisor maintenance windows -----
+
+    async fn maintenance_app() -> (Router, GailService, tempfile::TempDir) {
+        let directory = tempdir().expect("temporary directory");
+        let mut config = GailConfig::default();
+        config.storage.metrics_path = directory.path().join("metrics.json").display().to_string();
+        config.storage.adaptive_schema_path =
+            directory.path().join("adaptive.json").display().to_string();
+        config.storage.api_issues_path = directory.path().join("issues.json").display().to_string();
+        config.storage.llm_ledger_path =
+            directory.path().join("ledger.jsonl").display().to_string();
+        config.storage.postgres_dsn = None;
+        let advisor = |name: &str, host: &str| ProviderProfile {
+            name: name.to_string(),
+            provider_type: "openai".to_string(),
+            model: Some("qwen4:35b-a3b".to_string()),
+            api_key: Some("llamacpp-local".to_string()),
+            base_url: Some(format!("http://{host}:9/v1")),
+            source: Some("ansible_llamacpp".to_string()),
+            ..ProviderProfile::default()
+        };
+        config.providers = vec![
+            advisor("LlamaCppSM01", "127.0.0.2"),
+            advisor("LlamaCppSM00", "127.0.0.3"),
+        ];
+        config.advisor_maintenance.allowed_endpoints = vec!["LlamaCppSM01".to_string()];
+        config.security.api_tokens = vec![
+            ApiTokenConfig {
+                client_id: "gail-advisor-maintenance".to_string(),
+                token: "maintenance-token".to_string(),
+                scopes: vec![crate::advisor_maintenance::SCOPE.to_string()],
+            },
+            ApiTokenConfig {
+                client_id: "everything".to_string(),
+                token: "wildcard-token".to_string(),
+                scopes: vec!["*".to_string()],
+            },
+            ApiTokenConfig {
+                client_id: "dashboard".to_string(),
+                token: "status-token".to_string(),
+                scopes: vec!["status".to_string()],
+            },
+        ];
+        let registry = crate::advisor_maintenance::AdvisorMaintenance::memory(&config, "serve");
+        let service = GailService::new_with_advisor_maintenance(config, registry)
+            .await
+            .expect("service");
+        (build_router(service.clone()), service, directory)
+    }
+
+    async fn maintenance_call(
+        app: &Router,
+        endpoint: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .uri(format!("/v1/internal/advisors/{endpoint}/maintenance"))
+            .method(if body.is_some() { "POST" } else { "GET" })
+            .header("content-type", "application/json");
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let request = builder
+            .body(axum::body::Body::from(
+                body.map(|body| body.to_string()).unwrap_or_default(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.expect("response");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn maintenance_needs_the_explicit_scope_and_an_allow_listed_endpoint() {
+        let (app, service, _directory) = maintenance_app().await;
+        let begin = json!({"action": "begin", "window_id": "w1", "expected_seconds": 600});
+        let (status, _) = maintenance_call(&app, "LlamaCppSM01", None, Some(begin.clone())).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // A wildcard token is not a maintenance token.
+        let (status, _) = maintenance_call(
+            &app,
+            "LlamaCppSM01",
+            Some("wildcard-token"),
+            Some(begin.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = maintenance_call(
+            &app,
+            "LlamaCppSM01",
+            Some("status-token"),
+            Some(begin.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Least privilege: only allow-listed endpoints.
+        let (status, body) = maintenance_call(
+            &app,
+            "LlamaCppSM00",
+            Some("maintenance-token"),
+            Some(begin.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "endpoint_not_allowed");
+        let (status, _) =
+            maintenance_call(&app, "LlamaCppSM00", Some("maintenance-token"), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            !service
+                .advisor_maintenance()
+                .excludes_profile(&service.config().providers[1]),
+            "a refused request changes nothing"
+        );
+        // A status token may read an allow-listed endpoint's status.
+        let (status, body) =
+            maintenance_call(&app, "LlamaCppSM01", Some("status-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["state"], "serving");
+        let (status, body) = maintenance_call(
+            &app,
+            "LlamaCppSM01",
+            Some("maintenance-token"),
+            Some(json!({"action": "pause"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "unknown_action");
+    }
+
+    #[tokio::test]
+    async fn begin_answers_admission_and_status_tracks_the_window_to_its_end() {
+        let (app, service, _directory) = maintenance_app().await;
+        let (status, body) = maintenance_call(
+            &app,
+            "llamacppsm01",
+            Some("maintenance-token"),
+            Some(json!({
+                "action": "begin",
+                "window_id": "w1",
+                "reason": "training run",
+                "expected_seconds": 600,
+                "ack_timeout_seconds": 120,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["admit"], true, "{body}");
+        assert!(body["reason"].is_string(), "{body}");
+        for check in ["quorum", "latency", "load"] {
+            assert!(
+                body["checks"][check]["pass"].is_boolean(),
+                "{check}: {body}"
+            );
+        }
+        assert_eq!(body["endpoint"], "LlamaCppSM01");
+        assert_eq!(body["window_id"], "w1");
+        assert!(
+            matches!(body["state"].as_str(), Some("draining" | "absent")),
+            "{body}"
+        );
+        assert!(body["queued"].is_number(), "{body}");
+        let sm00 = &body["per_advisor"]["LlamaCppSM00"];
+        for key in ["in_flight", "queued", "latency_ms"] {
+            assert!(sm00.get(key).is_some(), "{key}: {body}");
+        }
+        for key in ["p50", "p90", "p99", "n", "window_s"] {
+            assert!(sm00["latency_ms"].get(key).is_some(), "{key}: {body}");
+        }
+        assert!(
+            service
+                .advisor_maintenance()
+                .excludes_profile(&service.config().providers[0])
+        );
+
+        let (status, body) =
+            maintenance_call(&app, "LlamaCppSM01", Some("maintenance-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["window_id"], "w1");
+        let (status, body) = maintenance_call(
+            &app,
+            "LlamaCppSM01",
+            Some("maintenance-token"),
+            Some(json!({"action": "begin", "window_id": "w2", "expected_seconds": 60})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "window_conflict");
+
+        let trading = crate::advisor_maintenance::status_all(&service).await;
+        assert_eq!(trading["endpoints"]["LlamaCppSM01"]["window_id"], "w1");
+
+        let (status, body) = maintenance_call(
+            &app,
+            "LlamaCppSM01",
+            Some("maintenance-token"),
+            Some(json!({"action": "end", "window_id": "w1"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["end_requested_ts"].is_number(), "{body}");
     }
 }

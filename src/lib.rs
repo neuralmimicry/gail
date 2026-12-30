@@ -1,5 +1,6 @@
 pub mod aarnn_bridge;
 pub mod adaptive_schema;
+pub mod advisor_maintenance;
 pub mod aer;
 pub mod agentic;
 pub mod alexa;

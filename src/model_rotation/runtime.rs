@@ -102,7 +102,14 @@ pub struct ModelRotationRuntime {
     /// The status files were read (no plan is served without them).
     statuses_loaded: AtomicBool,
     lease_lock: std::sync::Mutex<()>,
+    /// Profiles held out by a planned maintenance window
+    /// (`crate::advisor_maintenance`): not probed, not routed to, and no
+    /// gate, lease or status report acts on their host meanwhile.
+    exclusion: RwLock<Option<ProfileExclusion>>,
 }
+
+/// Is this profile held out of service right now?
+pub type ProfileExclusion = Arc<dyn Fn(&ProviderProfile) -> bool + Send + Sync>;
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -124,7 +131,33 @@ impl ModelRotationRuntime {
             cursor: AtomicUsize::new(0),
             statuses_loaded: AtomicBool::new(false),
             lease_lock: std::sync::Mutex::new(()),
+            exclusion: RwLock::new(None),
         })
+    }
+
+    /// Install the maintenance check (the serving process does this once).
+    pub fn set_exclusion(&self, exclusion: ProfileExclusion) {
+        if let Ok(mut slot) = self.exclusion.write() {
+            *slot = Some(exclusion);
+        }
+    }
+
+    fn profile_excluded(&self, profile: &ProviderProfile) -> bool {
+        self.exclusion
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .is_some_and(|exclusion| exclusion(profile))
+    }
+
+    /// Is `host`'s endpoint held out by a maintenance window?
+    pub fn host_excluded(&self, host: &str) -> bool {
+        self.config
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.host.eq_ignore_ascii_case(host.trim()))
+            .and_then(|endpoint| self.profile_for(endpoint))
+            .is_some_and(|profile| self.profile_excluded(profile))
     }
 
     /// Read the status files once before anything plans: a plan made
@@ -396,6 +429,11 @@ impl ModelRotationRuntime {
             let Some(profile) = self.profile_for(endpoint).cloned() else {
                 continue;
             };
+            // Keep the last observation: a stopped endpoint in a planned
+            // window is not a failure.
+            if self.profile_excluded(&profile) {
+                continue;
+            }
             let observation = self.probe(&profile, &endpoint.family).await;
             if let Ok(mut state) = self.state.write() {
                 state.served.insert(endpoint.host.clone(), observation);
@@ -532,6 +570,12 @@ impl ModelRotationRuntime {
             ));
         };
         bound_to_host(client_id, &endpoint.host)?;
+        // A report taken while the endpoint was stopped on purpose would
+        // read as a failed host and steer the planner: keep the last one.
+        if self.host_excluded(&endpoint.host) {
+            tracing::info!(host = %endpoint.host, "model rotation: status report during an advisor maintenance window not applied");
+            return Ok(endpoint.host.clone());
+        }
         status.host = endpoint.host.clone();
         status.sanitize();
         let now = unix_now();
@@ -760,6 +804,17 @@ impl ModelRotationRuntime {
             return Err(format!("host `{host}` is not under model rotation"));
         };
         bound_to_host(client_id, &endpoint.host)?;
+        if self.host_excluded(&endpoint.host) {
+            return Ok(LeaseDecision {
+                host: endpoint.host.clone(),
+                granted: false,
+                refused: false,
+                holders: Vec::new(),
+                expires_at_unix: 0,
+                reason: "advisor maintenance window: the endpoint is held out; retry after it ends"
+                    .to_string(),
+            });
+        }
         // Fail closed: the advisor rule cannot be checked while any
         // endpoint's role is unknown.
         let missing = self.config.advisor_roles_missing();
@@ -900,6 +955,16 @@ impl ModelRotationRuntime {
                 ..GateDecision::default()
             };
         };
+        if self.host_excluded(&endpoint.host) {
+            return GateDecision {
+                host: endpoint.host.clone(),
+                in_flight,
+                unique_tier: endpoint.unique_tier,
+                reason: "advisor maintenance window: the endpoint is held out; no restart"
+                    .to_string(),
+                ..GateDecision::default()
+            };
+        }
         let state = self.state();
         let healthy_peers: Vec<String> = self
             .config
@@ -982,7 +1047,7 @@ impl ModelRotationRuntime {
             let Some(profile) = self.profile_for(endpoint) else {
                 continue;
             };
-            if profile.weight <= 0.0 {
+            if profile.weight <= 0.0 || self.profile_excluded(profile) {
                 continue;
             }
             let Some(observation) = state.served.get(&endpoint.host) else {
@@ -1546,6 +1611,73 @@ mod tests {
         runtime.set_served("qc00", &["qwen3.5:9b"], true);
         let unique = runtime.gate("n1sdp", 0);
         assert!(!unique.failover && unique.unique_tier);
+    }
+
+    #[tokio::test]
+    async fn an_advisor_maintenance_window_holds_the_host_out_of_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime("http://127.0.0.1:9", dir.path());
+        runtime.set_served("qc00", &["qwen4:35b-a3b"], true);
+        runtime.set_served("qc02", &["qwen3.5:9b"], true);
+        runtime.set_served("n1sdp", &["qwen3.8:27b"], true);
+        assert_eq!(
+            runtime.resolve_alias("qwen-latest").unwrap().0.name,
+            "LlamaCppQC00"
+        );
+        assert!(runtime.gate("qc00", 0).allow);
+
+        runtime.set_exclusion(Arc::new(|profile: &ProviderProfile| {
+            profile.name == "LlamaCppQC00"
+        }));
+        assert!(runtime.host_excluded("QC00"));
+        assert!(!runtime.host_excluded("qc02"));
+        // Alias routing falls back to the newest generation still serving.
+        assert_eq!(
+            runtime.resolve_alias("qwen-latest").unwrap().0.name,
+            "LlamaCppN1SDP"
+        );
+        // No restart, canary or swap on the host meanwhile.
+        let gate = runtime.gate("qc00", 0);
+        assert!(!gate.allow, "{gate:?}");
+        assert!(
+            gate.reason.contains("advisor maintenance"),
+            "{}",
+            gate.reason
+        );
+        let lease = runtime
+            .acquire_lease(Some("model-rotator-qc00"), "qc00", "canary")
+            .unwrap();
+        assert!(!lease.granted && !lease.refused, "{lease:?}");
+        assert!(
+            lease.reason.contains("advisor maintenance"),
+            "{}",
+            lease.reason
+        );
+        // A status report taken while the server is stopped is not applied.
+        assert_eq!(
+            runtime
+                .accept_status(
+                    Some("model-rotator-qc00"),
+                    reported("qc00", 6.0, 20.0, 10.0)
+                )
+                .unwrap(),
+            "qc00"
+        );
+        assert!(!dir.path().join("status/qc00.json").exists());
+        assert!(!runtime.state().statuses.contains_key("qc00"));
+        // Probes skip held-out hosts and keep their last observation (every
+        // host is held out here, so the test sends nothing).
+        runtime.set_exclusion(Arc::new(|_: &ProviderProfile| true));
+        let before = runtime.state().served;
+        runtime.probe_endpoints().await;
+        let after = runtime.state().served;
+        for host in ["qc00", "qc02", "n1sdp"] {
+            assert_eq!(
+                after[host].observed_at_unix, before[host].observed_at_unix,
+                "{host} was probed"
+            );
+            assert!(after[host].healthy, "{host}: last observation kept");
+        }
     }
 
     #[test]
