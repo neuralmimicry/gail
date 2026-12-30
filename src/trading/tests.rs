@@ -1601,6 +1601,315 @@ mod tests {
         found
     }
 
+    /// A value for every persisted field that differs from a fresh start.
+    fn every_field_set() -> serde_json::Value {
+        let trade = |id: &str, ts: f64| {
+            json!({
+                "ts": ts, "exchange": "venue-a", "symbol": "AAA/USDT", "action": "buy",
+                "amount_usd": 12.5, "price": 2.0, "order_id": id, "confidence": 0.75,
+                "rationale": "test", "ai_votes": { "buy": 2 }, "fuzzy_confidence": 0.5,
+                "ai_confidence": 0.25, "source": "octobot_imported", "strategy": "test"
+            })
+        };
+        let backtest = json!({
+            "run_at": 5.0, "assessment": "marginal", "profitability_pct": 1.5,
+            "market_avg_pct": 0.5, "beats_market": true, "total_trades": 3, "errors_count": 1,
+            "symbols": ["AAA/USDT"], "notes": "test", "run_id": 9
+        });
+        let regime =
+            json!({ "fear_greed": 40.0, "fear_greed_date": "2030-01-01", "trend_pct": -2.5 });
+        let sample = json!({
+            "exchange": "venue-a", "symbol": "AAA/USDT", "at": 100.0, "due_at": 200.0,
+            "entry_price": 2.0, "low_price": 1.5, "high_price": 2.5, "advisor_risk": 0.5,
+            "volatility_day_pct": 3.0, "regime": regime, "cost_bps": 50.0, "min_edge_bps": 20.0
+        });
+        let side = |threshold: f64| {
+            json!({
+                "threshold": threshold, "fitted_at": 300.0,
+                "model": {
+                    "groups": ["market_volatility"],
+                    "scale": { "mean": [1.5], "sd": [0.5] },
+                    "logistic": { "intercept": -1.25, "weights": [0.75] },
+                    "reference": [0.125, 0.25, 0.5]
+                },
+                "calibration": {
+                    "samples": 40, "out_of_sample": 30, "adverse_rate": 0.25,
+                    "steps": [{ "group": "market_volatility", "brier_change": -0.5,
+                                "interval_95": [-0.75, -0.25], "accepted": true }]
+                },
+                "review": { "at": 300.0, "from": 0.5, "to": threshold, "reason": "test" },
+                "changes": [{ "at": 300.0, "from": 0.5, "to": threshold, "reason": "test" }]
+            })
+        };
+        let markout = json!({ "order_id": "m-1", "due_at": 9.0, "exchange": "venue-a", "gate_percentile": 0.5 });
+        // In parts: one literal this long exceeds the macro recursion limit.
+        let mut state = json!({
+            "paused": true,
+            "last_evaluation_at": 11.0,
+            "last_trade_at": 12.0,
+            "evaluation_count": 13,
+            "trade_count": 14,
+            "pending_override": { "action": "sell", "exchange": null, "symbol": null, "amount_usd": 1.0,
+                                  "reason": null, "issued_at": 1.0, "issued_by": "test" },
+            "current_portfolio": { "currencies": { "AAA": { "free": 1.0, "locked": 0.0, "total": 1.0, "value_usd": 2.0 } },
+                                   "total_value_usd": 2.0 },
+            "open_positions": [{ "id": "o-1", "exchange": "venue-a", "symbol": "AAA/USDT", "side": "buy",
+                                 "order_type": "limit", "amount": 1.0, "price": 2.0, "status": "open", "timestamp": 1.0 }],
+            "available_exchanges": [{ "name": "venue-a", "enabled": true, "symbols": ["AAA/USDT"] }],
+            "exchange_circuit": { "venue-a": { "consecutive_failures": 2, "opened_until": 50.0, "last_error": "test" } },
+            "recent_trades": [trade("t-1", 1.0), trade("t-2", 2.0)],
+            "trade_history": [trade("t-1", 1.0), trade("t-2", 2.0)],
+            "activity_log": [{ "ts": 1.0, "level": "info", "category": "test", "message": "kept", "context": { "a": 1 } }]
+        });
+        let more = [
+            json!({
+                "last_error": "test",
+                "config_overrides": { "max_open_positions": 3, "target_currencies": ["AAA"] },
+                "log_ring_size": 70,
+                "trade_ring_size": 50,
+                "last_backtest": backtest,
+                "backtest_in_progress": true,
+                "backtest_history": [backtest],
+                "backtest_auto_tune": { "cooldown_until": 60.0, "last_action": "test", "last_action_at": 6.0 },
+                "api_schema": { "version": 3, "updated_at": 7.0, "numeric_hints": { "a": 0.5 },
+                                "endpoints": { "GET /a": { "method": "GET", "path_template": "/a", "success_count": 4 } } },
+                "observed_external_log_fingerprints": ["f-1"],
+                "in_flight_order_intents": { "BUY|AAA/USDT": { "authority": "gail", "claimed_at": 1.0, "expires_at": 2.0 } },
+                "outcome_ledger": { "observations": [markout] },
+                // The weights add up to exactly 1: a restart divides them by
+                // their sum, which moves the last bit of other values.
+                "quant_migration": { "mode": "primary", "promotion_streak": 2, "initialized_at": 1.0, "total_resolved": 5,
+                                     "pending": [{ "evaluation_id": "q-1", "entry_price": 2.0 }],
+                                     "active_parameter_id": "exact",
+                                     "parameter_sets": [{ "id": "exact", "short_momentum_weight": 0.5,
+                                                          "mid_momentum_weight": 0.25, "long_momentum_weight": 0.125,
+                                                          "live_momentum_weight": 0.125 }] }
+            }),
+            json!({
+                "last_native_quant_backtest": { "generated_at": 8.0, "frames": 90, "rejection_reasons": ["test"] },
+                "quant_edge_calibration": { "pending": [{ "observation_id": "h-1", "horizon_seconds": 900 }],
+                                            "last_recorded_by_horizon": { "900": 3.0 } },
+                "execution_telemetry": { "observations": [{ "order_id": "t-1", "fill_price": 2.0 }] },
+                "paper_qualification": { "build_revision": "revision-a", "started_at": 10.0, "last_observation_at": 11.0,
+                                         "qualified_at": 12.0, "evaluation_count_at_start": 5, "observed_evaluations": 8,
+                                         "validated_intents": 2, "duplicate_intents_rejected": 1,
+                                         "validated_by_source": { "signal": 2 }, "recent_intents": { "buy:x": 20.0 } },
+                "alpha_sleeves": { "evaluations": 4, "last_evaluated_at": 5.0, "last_recorded_by_sleeve": { "pairs": 1.0 } },
+                "llm_risk_overlay": { "updated_at": 1.0, "expires_at": 2.0, "risk_score": 0.25, "veto": true, "responders": 3 },
+                "regime_overlay": { "assets": { "AAA": { "symbol": "AAA/USDT", "last_switch_at": 4.0 } },
+                                    "last_refresh_at": 5.0, "exit_orders_total": 2 }
+            }),
+            json!({
+                "bgb_float": { "last_check_at": 9.0, "last_value_usd": 3.0, "last_top_up_at": 8.0, "top_ups": 2,
+                               "spent_usd": 6.0, "paper_top_ups": 1, "paper_spent_usd": 1.0, "spend_day": 4,
+                               "spent_today_usd": 3.0, "last_error": "test" },
+                "state_restore_failure": { "detected_at": 1.0, "state_path": "a", "kind": "parse", "error": "test" },
+                "advised_markets": [{ "exchange": "venue-a", "symbol": "AAA/USDT", "last_advised_at": 5.0 }],
+                "observations": { "pairs": { "venue-a|AAA/USDT": { "signature": 7, "price": 2.0, "first_seen_at": 1.0,
+                                                                   "last_seen_at": 2.0, "intervals": [30.0, 60.0] } } },
+                "risk_gate": { "pending": [sample], "resolved": [sample], "expired": 2, "buy": side(0.25), "sell": side(0.75) },
+                "evidence": { "regime_tags": regime, "shadow_outcomes": { "observations": [markout] },
+                              "live_attempts": [{ "at": 1.0, "source": "signal", "result": "placed" }],
+                              "last_refresh_at": 2.0, "report": { "a": 1 } },
+                "reversal": { "open": [{ "exchange": "venue-a", "symbol": "AAA/USDT", "at": 1.0, "entry_price": 2.0 }],
+                              "resolved": [{ "exchange": "venue-a", "symbol": "BBB/USDT", "at": 1.0, "net_bps": -5.0 }],
+                              "expired": 3 }
+            }),
+        ];
+        for part in more {
+            let fields = part.as_object().unwrap().clone();
+            state.as_object_mut().unwrap().extend(fields);
+        }
+        state
+    }
+
+    async fn saved_state(path: &std::path::Path) -> serde_json::Map<String, serde_json::Value> {
+        let raw = tokio::fs::read_to_string(path).await.unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    #[tokio::test]
+    async fn every_saved_field_survives_a_restart() {
+        use crate::trading::state::TradingState;
+
+        // The reasons are given in `SharedTradingState::restore`.
+        const NOT_RESTORED: [&str; 6] = [
+            "pending_override",
+            "current_portfolio",
+            "open_positions",
+            "available_exchanges",
+            "last_error",
+            "backtest_in_progress",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (
+            dir.path().join("first.json"),
+            dir.path().join("second.json"),
+        );
+        let mut full = every_field_set();
+        // The only field with one right value: the running build wrote it.
+        full["state_writer"] = json!(crate::build_info::revision());
+        let state = SharedTradingState::new(70, 50);
+        {
+            let mut current = state.0.lock().await;
+            *current = serde_json::from_value::<TradingState>(full).unwrap();
+            current.quant_migration.normalize();
+        }
+        state.persist_checked(&first).await.unwrap();
+        let mut before = saved_state(&first).await;
+        let fresh = serde_json::to_value(TradingState::new(100, 100)).unwrap();
+        for (field, value) in fresh.as_object().unwrap() {
+            assert!(
+                before[field] != *value || field == "state_writer",
+                "give {field} a value that differs from a fresh start"
+            );
+        }
+
+        let restarted = SharedTradingState::new(70, 50);
+        assert_eq!(
+            restarted.restore(&first).await,
+            StateRestoreOutcome::Restored
+        );
+        restarted.persist_checked(&second).await.unwrap();
+        let mut after = saved_state(&second).await;
+
+        for field in NOT_RESTORED {
+            before.remove(field);
+            assert_eq!(after.remove(field).as_ref(), fresh.get(field), "{field}");
+        }
+        let log = after["activity_log"].as_array_mut().unwrap();
+        assert_eq!(
+            log.pop().unwrap()["message"],
+            json!("Restored trading state from disk")
+        );
+        let lost = before
+            .iter()
+            .filter(|(field, value)| after.get(*field) != Some(value))
+            .map(|(field, _)| field.as_str())
+            .collect::<Vec<_>>();
+        assert!(lost.is_empty(), "lost by a restart: {lost:?}");
+        assert_eq!(before, after);
+    }
+
+    /// `state` as a build from before these fields saves it.
+    fn as_an_older_build_saves_it(state: &mut serde_json::Map<String, serde_json::Value>) {
+        for field in [
+            "state_writer",
+            "observations",
+            "risk_gate",
+            "evidence",
+            "reversal",
+        ] {
+            state.remove(field);
+        }
+        if let Some(paper) = state["paper_qualification"].as_object_mut() {
+            paper.remove("validated_by_source");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_state_from_an_older_build_loads_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut old = every_field_set().as_object().unwrap().clone();
+        as_an_older_build_saves_it(&mut old);
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let state = SharedTradingState::new(70, 50);
+        assert_eq!(state.restore(&path).await, StateRestoreOutcome::Restored);
+        state.persist_checked(&path).await.unwrap();
+        let saved = saved_state(&path).await;
+        let fresh = serde_json::to_value(crate::trading::state::TradingState::new(70, 50)).unwrap();
+        for field in [
+            "observations",
+            "risk_gate",
+            "evidence",
+            "reversal",
+            "paper_qualification",
+        ] {
+            assert_eq!(saved.get(field), fresh.get(field), "{field}");
+        }
+        for field in ["paused", "trade_history", "bgb_float", "outcome_ledger"] {
+            assert_ne!(saved.get(field), fresh.get(field), "{field} is kept");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_damaged_part_does_not_silently_reset_the_rest() {
+        for field in ["risk_gate", "observations", "evidence", "reversal"] {
+            let mut state = every_field_set();
+            state["paused"] = json!(false);
+            state["state_restore_failure"] = json!(null);
+            state[field] = json!([1, "damaged"]);
+            assert_damaged_state_fails_safe(&serde_json::to_vec(&state).unwrap()).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn evaluations_of_a_build_rolled_back_to_never_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = default_config();
+        config.paper_qualification_min_evaluations = 4;
+        config.paper_qualification_min_validated_intents = 2;
+        let path = dir.path().join("state.json");
+        let policy = super::super::paper_qualification_policy(&config);
+        let revision =
+            super::super::paper_decision_fingerprint(crate::build_info::revision(), None, &config);
+        let now = super::super::now_ts();
+
+        // This build sees its two intents and two of its four evaluations.
+        let state = SharedTradingState::new(100, 50);
+        for _ in 0..3 {
+            super::super::record_completed_evaluation(&state, &config, None, now, now).await;
+        }
+        {
+            let mut current = state.0.lock().await;
+            let count = current.evaluation_count;
+            let paper = &mut current.paper_qualification;
+            paper.observe_intent(SOURCE_SIGNAL, &revision, "a", count, now, policy);
+            paper.observe_intent(SOURCE_SIGNAL, &revision, "b", count, now, policy);
+            assert_eq!(
+                (paper.observed_evaluations, paper.validated_intents),
+                (2, 2)
+            );
+        }
+        state.persist_checked(&path).await.unwrap();
+
+        // Rolled back: the older build runs ten evaluations and leaves the
+        // window alone, because it only resets it at an intent.
+        let mut saved = saved_state(&path).await;
+        as_an_older_build_saves_it(&mut saved);
+        saved.insert("evaluation_count".into(), json!(13));
+        assert_eq!(
+            saved["paper_qualification"]["build_revision"],
+            json!(revision)
+        );
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+        // The same build again: it starts from nothing.
+        let state = SharedTradingState::new(100, 50);
+        assert_eq!(state.restore(&path).await, StateRestoreOutcome::Restored);
+        super::super::record_completed_evaluation(&state, &config, None, now, now).await;
+        let mut current = state.0.lock().await;
+        assert_eq!(current.evaluation_count, 14);
+        assert!(
+            current
+                .activity_log
+                .iter()
+                .any(|entry| entry.message.starts_with("Another build wrote"))
+        );
+        let paper = &mut current.paper_qualification;
+        assert_eq!(paper.build_revision, revision);
+        assert_eq!(paper.evaluation_count_at_start, 14);
+        assert_eq!(
+            (paper.observed_evaluations, paper.validated_intents),
+            (0, 0)
+        );
+        paper.observe_intent(SOURCE_SIGNAL, &revision, "a", 14, now, policy);
+        paper.observe_intent(SOURCE_SIGNAL, &revision, "b", 14, now, policy);
+        assert!(!paper.is_qualified(&revision, now, policy));
+    }
+
     /// A persisted snapshot carrying the state G06 says must not be lost.
     async fn operator_state_snapshot_bytes() -> Vec<u8> {
         let state = SharedTradingState::new(100, 50);

@@ -396,6 +396,10 @@ pub struct TradingState {
     /// external order mutation is permitted.
     #[serde(default)]
     pub paper_qualification: PaperQualificationState,
+    /// Revision of the build that wrote this state. Builds without this field
+    /// drop it when they save.
+    #[serde(default)]
+    pub state_writer: String,
     /// Persistent observations and recommendations from diversifying sleeves.
     #[serde(default)]
     pub alpha_sleeves: AlphaSleevesState,
@@ -504,6 +508,7 @@ impl TradingState {
             quant_edge_calibration: MultiHorizonCalibrationState::default(),
             execution_telemetry: ExecutionTelemetryState::default(),
             paper_qualification: PaperQualificationState::default(),
+            state_writer: crate::build_info::revision(),
             alpha_sleeves: AlphaSleevesState::default(),
             llm_risk_overlay: LlmRiskOverlayState::default(),
             regime_overlay: RegimeOverlayState::default(),
@@ -955,46 +960,118 @@ impl SharedTradingState {
             Err(err) => return self.fail_safe_restore(path, "parse", err).await,
         };
 
+        // Durable decisions and history are restored; exchange observations and
+        // positions are refreshed from OctoBot after startup. Naming every
+        // field, without `..`, makes a forgotten one a compile error: it would
+        // be lost at each restart. A persisted pause is deliberate operator
+        // state and must survive a reboot fail-closed.
+        let TradingState {
+            paused,
+            last_evaluation_at,
+            last_trade_at,
+            evaluation_count,
+            trade_count,
+            exchange_circuit,
+            activity_log,
+            recent_trades,
+            trade_history,
+            config_overrides,
+            last_backtest,
+            backtest_history,
+            backtest_auto_tune,
+            api_schema,
+            observed_external_log_fingerprints,
+            in_flight_order_intents,
+            outcome_ledger,
+            mut quant_migration,
+            last_native_quant_backtest,
+            quant_edge_calibration,
+            execution_telemetry,
+            paper_qualification,
+            state_writer,
+            alpha_sleeves,
+            llm_risk_overlay,
+            regime_overlay,
+            bgb_float,
+            state_restore_failure,
+            advised_markets,
+            observations,
+            risk_gate,
+            evidence,
+            reversal,
+            // Everything below is left out on purpose.
+            // Read again from OctoBot; saved values would be out of date.
+            current_portfolio: _,
+            open_positions: _,
+            available_exchanges: _,
+            // A one-off operator order must not fire after a restart, however
+            // long it took. The operator issues it again.
+            pending_override: _,
+            // Describes the previous process.
+            last_error: _,
+            // A replay ends with its process; restoring `true` would block
+            // every later one.
+            backtest_in_progress: _,
+            // Set from the configuration.
+            log_ring_size: _,
+            trade_ring_size: _,
+            // Never saved.
+            unmoved_unreadable_state: _,
+            asset_exclusions: _,
+        } = restored;
+
         let mut state = self.0.lock().await;
-        // Restore durable decisions and history, but not ephemeral
-        // exchange observations/positions which are refreshed from
-        // OctoBot after startup. A persisted pause is deliberate
-        // operator state and must survive a reboot fail-closed.
-        state.paused = restored.paused;
-        state.evaluation_count = restored.evaluation_count;
-        state.trade_count = restored.trade_count;
-        state.last_evaluation_at = restored.last_evaluation_at;
-        state.last_trade_at = restored.last_trade_at;
-        let restored_recent_trades = restored.recent_trades;
-        state.recent_trades = restored_recent_trades.clone();
-        state.activity_log = restored.activity_log;
-        state.config_overrides = restored.config_overrides;
-        state.last_backtest = restored.last_backtest;
-        state.backtest_history = restored.backtest_history;
-        state.backtest_auto_tune = restored.backtest_auto_tune;
-        state.api_schema = restored.api_schema;
-        state.exchange_circuit = restored.exchange_circuit;
-        state.trade_history = if restored.trade_history.is_empty() {
-            restored_recent_trades
+        state.paused = paused;
+        state.evaluation_count = evaluation_count;
+        state.trade_count = trade_count;
+        state.last_evaluation_at = last_evaluation_at;
+        state.last_trade_at = last_trade_at;
+        state.trade_history = if trade_history.is_empty() {
+            recent_trades.clone()
         } else {
-            restored.trade_history
+            trade_history
         };
+        state.recent_trades = recent_trades;
+        state.activity_log = activity_log;
+        state.config_overrides = config_overrides;
+        state.last_backtest = last_backtest;
+        state.backtest_history = backtest_history;
+        state.backtest_auto_tune = backtest_auto_tune;
+        state.api_schema = api_schema;
+        state.exchange_circuit = exchange_circuit;
         state.rebuild_recent_trades();
-        state.observed_external_log_fingerprints = restored.observed_external_log_fingerprints;
-        state.in_flight_order_intents = restored.in_flight_order_intents;
-        state.outcome_ledger = restored.outcome_ledger;
-        state.quant_migration = restored.quant_migration;
-        state.quant_migration.normalize();
-        state.last_native_quant_backtest = restored.last_native_quant_backtest;
-        state.quant_edge_calibration = restored.quant_edge_calibration;
-        state.execution_telemetry = restored.execution_telemetry;
-        state.paper_qualification = restored.paper_qualification;
-        state.alpha_sleeves = restored.alpha_sleeves;
-        state.llm_risk_overlay = restored.llm_risk_overlay;
-        state.regime_overlay = restored.regime_overlay;
-        state.advised_markets = restored.advised_markets;
+        state.observed_external_log_fingerprints = observed_external_log_fingerprints;
+        state.in_flight_order_intents = in_flight_order_intents;
+        state.outcome_ledger = outcome_ledger;
+        quant_migration.normalize();
+        state.quant_migration = quant_migration;
+        state.last_native_quant_backtest = last_native_quant_backtest;
+        state.quant_edge_calibration = quant_edge_calibration;
+        state.execution_telemetry = execution_telemetry;
+        // Only evaluations of this build count towards its paper window. After
+        // a rollback the older build runs evaluations too, and can leave this
+        // build's window in place.
+        let same_writer = state_writer == state.state_writer;
+        if same_writer {
+            state.paper_qualification = paper_qualification;
+        }
+        state.alpha_sleeves = alpha_sleeves;
+        state.llm_risk_overlay = llm_risk_overlay;
+        state.regime_overlay = regime_overlay;
+        state.bgb_float = bgb_float;
+        state.advised_markets = advised_markets;
+        state.observations = observations;
+        state.risk_gate = risk_gate;
+        state.evidence = evidence;
+        state.reversal = reversal;
         // An earlier fail-safe start stays visible until an operator resumes.
-        state.state_restore_failure = restored.state_restore_failure;
+        state.state_restore_failure = state_restore_failure;
+        if !same_writer {
+            state.log_info(
+                "startup",
+                "Another build wrote the trading state; paper qualification starts again",
+            );
+        }
         state.log_info("startup", "Restored trading state from disk");
         drop(state);
         if let Some(snapshot) = repaired_snapshot {

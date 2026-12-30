@@ -1112,4 +1112,61 @@ mod tests {
         assert_eq!(state.observe(&price(1.0), at + 20_000.0, 900.0, &config), 0);
         assert_eq!((state.expired, state.pending.len()), (1, 0));
     }
+
+    #[tokio::test]
+    async fn a_restart_in_the_middle_of_calibration_changes_nothing() {
+        use crate::trading::state::SharedTradingState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let config = RiskGateConfig::default();
+        let samples = market(240, 5, -300.0);
+        let state = SharedTradingState::new(100, 50);
+        {
+            let mut current = state.0.lock().await;
+            let now = samples.last().unwrap().due_at;
+            let gate = &mut current.risk_gate;
+            gate.resolved = samples.iter().cloned().collect();
+            gate.buy = refit(&gate.buy, &samples, &[], GateSide::Buy, now);
+            assert!(gate.buy.model.is_some(), "the gate is calibrated");
+            let mut open = sample(241, 0, 2.0, 0.1, 0.0);
+            open.exit_price = None;
+            assert!(gate.record(open, &config));
+            for (minute, price) in (0..80).map(|minute| (minute, 1.0 + f64::from(minute % 7))) {
+                let at = 1_000.0 + f64::from(minute) * 60.0;
+                let snapshot = MarketSnapshot {
+                    exchange: "binance".into(),
+                    symbol: "C0/USDT".into(),
+                    price,
+                    fetched_at: at,
+                    ..MarketSnapshot::default()
+                };
+                current.observations.observe_payload(&snapshot, at);
+            }
+            current.reversal.expired = 4;
+            current.reversal.open.push(Default::default());
+        }
+        state.persist_checked(&path).await.unwrap();
+        let restarted = SharedTradingState::new(100, 50);
+        restarted.restore(&path).await;
+
+        let (before, after) = (state.0.lock().await, restarted.0.lock().await);
+        assert_eq!(after.risk_gate.resolved, before.risk_gate.resolved);
+        assert_eq!(after.risk_gate.pending, before.risk_gate.pending);
+        assert_eq!(after.risk_gate.buy, before.risk_gate.buy);
+        for volatility in [0.4, 2.0] {
+            let probe = sample(242, 1, volatility, 0.1, 0.0);
+            let verdict = after.risk_gate.verdict(GateSide::Buy, &probe, &config);
+            assert_eq!(verdict.method, "calibrated_percentile");
+            assert_eq!(
+                verdict,
+                before.risk_gate.verdict(GateSide::Buy, &probe, &config)
+            );
+        }
+        let limit = after.observations.limit_for("binance", "C0/USDT");
+        assert_eq!(limit, before.observations.limit_for("binance", "C0/USDT"));
+        assert_eq!(limit.source, crate::trading::observation::LimitSource::Pair);
+        assert_eq!(after.reversal.expired, 4);
+        assert_eq!(after.reversal.open, before.reversal.open);
+    }
 }

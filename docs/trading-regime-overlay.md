@@ -307,7 +307,9 @@ evaluation is the start of the count, and each later one adds to it, whether or
 not it produces a paper intent. A cycle that stops early, for example for lack
 of fresh market data, is not a completed evaluation. The counts are kept across
 restarts of the same build, and nothing carries over to another fingerprint,
-including a return to an earlier build.
+including a return to an earlier build. If another build wrote the trading
+state in between, for example during a rollback, the window starts again even
+for the same fingerprint.
 
 Evaluations alone never qualify a build. Qualification is granted when a paper
 intent is observed and both counts are met, and it lasts
@@ -556,3 +558,6 @@ quantitative settings keep their defaults when they are omitted.
   configuration and the state file. Builds before `excluded_assets` also
   ignore it and the `regime_overlay_excluded_assets` override, so after such
   a rollback the overlay manages, and may exit, excluded coins again.
+  An older build also drops every state field it does not know when it saves,
+  such as the advisor risk gate's samples. Copy the state file first if you
+  want to keep them.
