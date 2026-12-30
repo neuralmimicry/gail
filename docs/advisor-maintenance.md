@@ -51,7 +51,7 @@ The checks read `gail_llm_interactions`. When an input has no data, the check pa
 
 ```yaml
 advisor_maintenance:
-  allowed_endpoints: [LlamaCppSM01]
+  allowed_endpoints: [LlamaCppGpuA]
   max_window_seconds: 10800      # operational limit on one window, extensions included
   default_drain_timeout_seconds: 300
   return_probe_seconds: 300

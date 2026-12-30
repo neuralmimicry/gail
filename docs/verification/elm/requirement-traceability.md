@@ -47,7 +47,7 @@ is always marked as such.
 | ELM-T16 | MIRROR-01–07 | Mirror advisory and required-delivery tests in ELM feature suite | Partial: delivery behaviour covered by software tests; no timestamped AARNN runtime input |
 | ELM-T17 | ONLINE-01–05 | No test run; extension deferred | Deferred |
 | ELM-T18 | OPS-01–06 | Feature/config tests, status tests, docs, and required verification commands | Partial: software checks passed except the all-target Clippy command, which reports repository-wide lint debt |
-| ELM-T19 | All runtime areas | x86_64 tests/benchmark, aarch64 cross-compile, and arm64 Gail/worker rollout on qc01 | Partial: arm64 services started Ready; no qualified model was available for inference parity or target-hardware benchmarking |
+| ELM-T19 | All runtime areas | x86_64 tests/benchmark, aarch64 cross-compile, and arm64 Gail/worker rollout in the cluster | Partial: arm64 services started Ready; no qualified model was available for inference parity or target-hardware benchmarking |
 | ELM-T20 | ROUTE-05, LIFE-05 | 72-case fixture benchmark and fixture evaluation report | Partial: overhead measured on synthetic fixtures; no real replay/canary evidence |
 | ELM-T21 | OPS-03–05, GATE-05 | Gail decision logs with `active_gate_processes`; live `/metrics`; deployed Grafana ConfigMap panel inspection | Verified: runtime logs and `gail_elm_gate_process_active` expose the same named process set, while Grafana provisions gate-composition, gate-process, influence-cap and canary-budget panels. The authenticated browser view was not independently inspected. |
 
