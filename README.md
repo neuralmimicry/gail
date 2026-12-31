@@ -440,9 +440,9 @@ Five linguistic input variables are encoded from the gathered data:
 | Variable | Range | Derivation |
 | --- | --- | --- |
 | `price_trend` | −1 to +1 | Blend of live `clamp(Δ% / 5, -1, 1)` and datalake momentum signal |
-| `volume_ratio` | 0 to 2 | Blend of live `clamp(vol24h / 1M, 0, 2)` and datalake volume regime |
+| `volume_ratio` | 0 to 2 | 24 h volume relative to its usual level (1 = normal), blended with the datalake volume regime |
 | `ai_consensus` | −1 to +1 | Aggregated AI signal |
-| `research_sentiment` | −1 to +1 | `(avg_rag_score − 0.5) × 0.4` with datalake risk-pressure damping |
+| `research_sentiment` | −0.25 to 0 | `−0.25 ×` the datalake's risk pressure. Research match scores measure relevance, not tone, so they do not move it |
 | `portfolio_exposure` | 0 to 1 | Non-stablecoin fraction of portfolio |
 
 Each variable has three linguistic terms with **interval Type-2 Gaussian membership functions** (lower/upper bounds encoding epistemic uncertainty). A rule base of 25 Mamdani rules fires against the five inputs and activates output terms (`strong_sell, sell, hold, buy, strong_buy`). Type reduction uses a simplified **Karnik-Mendel centroid** over the interval-weighted output terms to produce a crisp signal in `[−1, +1]` plus a confidence score.
@@ -453,6 +453,11 @@ The fuzzy signal and AI consensus signal are blended with configurable weights (
 blended_signal     = fuzzy.signal × fuzzy_weight + ai.signal × ai_weight
 blended_confidence = fuzzy.confidence × fuzzy_weight + ai.confidence × ai_weight
 ```
+
+The rules cannot buy without the advisors. Each buy rule needs a bullish advisor signal or positive research, and the research input is never above 0. When the advisors hold, the rules' signal is at most 0.
+
+Only advice about the traded coin counts. An advisor that recommends another coin, or none, counts as a hold without confidence for this one: it weakens the signal and adds nothing to the confidence.
+
 Before risk gates run, Gail optionally applies **directional ROI feedback** from fixed-horizon markouts. Each outcome compares its fill/reference price with the exact exchange/symbol observation at `markout_horizon_seconds`, applies buy/sell direction, and subtracts modelled round-trip costs. Strong provider/symbol/regime performance can provide a bounded signal/confidence and expected-edge boost; weak performance dampens them.
 
 Four sequential risk gates are applied before a trade is placed:
@@ -623,7 +628,7 @@ trading:
   venue_min_order_cost_usd:              # unpublished venue minimums; the largest minimum wins
     bitget: 10                           # safety floor above the venue's published minimum
   fuzzy_confidence_threshold: 0.65       # minimum blended confidence to trade
-  market_snapshot_ttl_seconds: 1200
+  market_snapshot_ttl_seconds: 900
   advisory_ttl_seconds: 120
   max_reprice_drift_bps: 35
   estimated_fee_bps: 10                 # one-way

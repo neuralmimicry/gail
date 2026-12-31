@@ -16,6 +16,9 @@ use super::venue_assets::{
 use super::venue_order_rules::{default_venue_min_order_cost_usd, normalize_venue_min_order_costs};
 use super::venue_tickers::{DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE, default_venue_ticker_endpoints};
 
+/// The oldest market observation a decision may rest on, whatever is configured.
+pub const MAX_MARKET_SNAPSHOT_TTL_SECONDS: f64 = 900.0;
+
 /// Configuration for the Gail crypto-trading bridge.
 ///
 /// All string fields support `${ENV_VAR}` interpolation (applied by GailConfig::load).
@@ -209,7 +212,8 @@ pub struct TradingConfig {
     // -----------------------------------------------------------------------
     // Execution economics and freshness
     // -----------------------------------------------------------------------
-    /// Maximum age of the market observation used to create a decision.
+    /// Maximum age of the market observation used to create a decision, at
+    /// most [`MAX_MARKET_SNAPSHOT_TTL_SECONDS`].
     pub market_snapshot_ttl_seconds: f64,
 
     /// Maximum wall-clock age of a completed advisory decision at execution.
@@ -578,7 +582,7 @@ impl Default for TradingConfig {
             portfolio_pruning_candidate_pool_size: 64,
             portfolio_pruning_min_composite_score: 0.55,
             fuzzy_confidence_threshold: 0.65,
-            market_snapshot_ttl_seconds: 1_200.0,
+            market_snapshot_ttl_seconds: MAX_MARKET_SNAPSHOT_TTL_SECONDS,
             advisory_ttl_seconds: 120.0,
             max_reprice_drift_bps: 35.0,
             estimated_fee_bps: 10.0,
@@ -780,7 +784,16 @@ impl TradingConfig {
             .clamp(1, self.max_parallel_advisors.max(1));
         self.advisory_candidate_limit = self.advisory_candidate_limit.clamp(1, 20);
         self.normalize_advisor_prompt_variants();
-        self.market_snapshot_ttl_seconds = self.market_snapshot_ttl_seconds.clamp(1.0, 900.0);
+        if self.market_snapshot_ttl_seconds > MAX_MARKET_SNAPSHOT_TTL_SECONDS {
+            warn!(
+                configured_seconds = self.market_snapshot_ttl_seconds,
+                used_seconds = MAX_MARKET_SNAPSHOT_TTL_SECONDS,
+                "trading.market_snapshot_ttl_seconds is above its limit; the limit is used"
+            );
+        }
+        self.market_snapshot_ttl_seconds = self
+            .market_snapshot_ttl_seconds
+            .clamp(1.0, MAX_MARKET_SNAPSHOT_TTL_SECONDS);
         self.advisory_ttl_seconds = self.advisory_ttl_seconds.clamp(1.0, 900.0);
         self.max_reprice_drift_bps = self.max_reprice_drift_bps.clamp(1.0, 2_500.0);
         self.estimated_fee_bps = self.estimated_fee_bps.clamp(0.0, 500.0);

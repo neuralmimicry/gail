@@ -2297,6 +2297,50 @@ where
     (neutralised, rejected)
 }
 
+/// The advice that is about one coin. A buy or sell that names another coin, or
+/// none, counts as a hold without confidence: it says nothing about a trade in
+/// this one, so it weakens the signal and adds nothing to the confidence.
+/// Returns how many recommendations were left out.
+pub(super) fn advice_for_coin(
+    consensus: &AiConsensus,
+    names_coin: impl Fn(&str) -> bool,
+) -> (AiConsensus, usize) {
+    let mut advices = consensus.advices.clone();
+    let mut left_out = 0_usize;
+    let mut confidence_left_out = 0.0_f64;
+    let mut confidence_total = 0.0_f64;
+    for advice in advices.iter_mut().filter(|advice| advice.parsed_ok) {
+        let confidence = advice.confidence * advice.weight.max(0.05);
+        confidence_total += confidence;
+        if action_to_signal(&advice.action) != 0.0
+            && !advice.target_symbol.as_deref().is_some_and(&names_coin)
+        {
+            advice.action = "hold".to_string();
+            confidence_left_out += confidence;
+            left_out += 1;
+        }
+    }
+    if left_out == 0 {
+        return (consensus.clone(), 0);
+    }
+    // The holds keep their confidence here, because it is also the weight with
+    // which they thin the signal out.
+    let mut about_coin = aggregate_consensus(advices, consensus.failures);
+    if confidence_total > 0.0 {
+        about_coin.confidence *= 1.0 - confidence_left_out / confidence_total;
+    }
+    if let (Some(object), Some(before)) = (
+        about_coin.vote_distribution.as_object_mut(),
+        consensus.vote_distribution.as_object(),
+    ) {
+        for (key, value) in before {
+            object.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+        object.insert("advice_for_other_coins".to_string(), json!(left_out));
+    }
+    (about_coin, left_out)
+}
+
 pub(super) fn aggregate_consensus(advices: Vec<AiAdvice>, failures: usize) -> AiConsensus {
     let responders = advices.iter().filter(|a| a.parsed_ok).count();
     if responders == 0 {
@@ -2751,6 +2795,52 @@ mod tests {
             neutralise_excluded_buy_targets(original.clone(), |_: &str| None::<&str>);
         assert!(none.is_empty());
         assert_eq!(untouched.signal, original.signal);
+    }
+
+    #[test]
+    fn only_advice_about_the_coin_counts_for_it() {
+        let named = |action: &str, target: Option<&str>| AiAdvice {
+            target_symbol: target.map(str::to_string),
+            ..advice(action, 0.9, 1.0, 0.2)
+        };
+        let is_aaa = |target: &str| target.contains("AAA");
+        let all_about_it = aggregate_consensus(vec![named("buy", Some("AAA/USDT")); 3], 0);
+        let (same, left_out) = advice_for_coin(&all_about_it, is_aaa);
+        assert_eq!(left_out, 0);
+        assert_eq!(same.signal, all_about_it.signal);
+        assert_eq!(same.confidence, all_about_it.confidence);
+
+        // Another coin or no coin is a hold here, without confidence; a hold
+        // needs no name, and a failed answer stays a failure.
+        let mut failed = named("buy", Some("AAA/USDT"));
+        failed.parsed_ok = false;
+        let mixed = aggregate_consensus(
+            vec![
+                named("buy", Some("AAA/USDT")),
+                named("strong_buy", Some("BBB/USDT")),
+                named("sell", None),
+                named("hold", None),
+                failed,
+            ],
+            1,
+        );
+        let (about_it, left_out) = advice_for_coin(&mixed, is_aaa);
+        assert_eq!(left_out, 2);
+        assert_eq!(about_it.vote_distribution["advice_for_other_coins"], 2);
+        assert_eq!(about_it.responders, 4);
+        assert_eq!(about_it.failures, 1);
+        let expected = aggregate_consensus(
+            vec![
+                named("buy", Some("AAA/USDT")),
+                named("hold", None),
+                named("hold", None),
+                named("hold", None),
+            ],
+            1,
+        );
+        assert!((about_it.signal - expected.signal).abs() < 1e-12);
+        // Two of the four answers, equally sure, speak about this coin.
+        assert!((about_it.confidence - expected.confidence / 2.0).abs() < 1e-12);
     }
 
     #[test]

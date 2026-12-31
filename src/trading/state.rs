@@ -353,6 +353,10 @@ pub struct TradingState {
     pub activity_log: VecDeque<TradingLogEntry>,
     pub last_error: Option<String>,
     pub config_overrides: Option<TradingConfigOverride>,
+    /// When and by whom `config_overrides` was changed. Change it through
+    /// [`Self::set_config_overrides`], which keeps this record.
+    #[serde(default)]
+    pub setting_changes: super::setting_overrides::SettingChanges,
     pub log_ring_size: usize,
     pub trade_ring_size: usize,
     /// Most recent backtesting run result.
@@ -493,6 +497,7 @@ impl TradingState {
             activity_log: VecDeque::with_capacity(log_ring_size),
             last_error: None,
             config_overrides: None,
+            setting_changes: Default::default(),
             log_ring_size,
             trade_ring_size,
             last_backtest: None,
@@ -655,6 +660,21 @@ impl TradingState {
             .into_iter()
             .rev()
             .collect();
+    }
+
+    /// Replace the runtime overrides and record what changed.
+    pub fn set_config_overrides(
+        &mut self,
+        overrides: Option<TradingConfigOverride>,
+        source: super::setting_overrides::OverrideSource,
+    ) {
+        self.setting_changes.record(
+            self.config_overrides.as_ref(),
+            overrides.as_ref(),
+            source,
+            now_ts(),
+        );
+        self.config_overrides = overrides;
     }
 
     pub fn status_snapshot(&self, enabled: bool) -> TradingStatusSnapshot {
@@ -976,6 +996,7 @@ impl SharedTradingState {
             recent_trades,
             trade_history,
             config_overrides,
+            setting_changes,
             last_backtest,
             backtest_history,
             backtest_auto_tune,
@@ -1034,6 +1055,7 @@ impl SharedTradingState {
         state.recent_trades = recent_trades;
         state.activity_log = activity_log;
         state.config_overrides = config_overrides;
+        state.setting_changes = setting_changes;
         state.last_backtest = last_backtest;
         state.backtest_history = backtest_history;
         state.backtest_auto_tune = backtest_auto_tune;

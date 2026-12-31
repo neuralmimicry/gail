@@ -8,7 +8,7 @@
 /// - DecisionEngine: blending, all three risk gates, override mechanism, trade sizing
 /// - Pipeline integration: end-to-end signal flow from raw inputs to trade decision
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{collections::HashMap, path::PathBuf};
 
     use serde_json::json;
@@ -720,6 +720,22 @@ mod tests {
         assert_eq!(cfg.backtest_data_collection_time_frames, vec!["1h"]);
         assert!(cfg.backtest_data_catalog_refresh_seconds >= 60);
         assert!(cfg.backtest_data_collection_cooldown_seconds >= 60);
+    }
+
+    /// The price age limit in force is the one the configuration shows: a
+    /// larger value is reported at start and never widens it.
+    #[test]
+    fn a_price_age_limit_above_the_maximum_becomes_the_maximum() {
+        let maximum = crate::trading::config::MAX_MARKET_SNAPSHOT_TTL_SECONDS;
+        assert_eq!(default_config().market_snapshot_ttl_seconds, maximum);
+        for (configured, used) in [(maximum + 300.0, maximum), (maximum, maximum), (60.0, 60.0)] {
+            let mut config = TradingConfig {
+                market_snapshot_ttl_seconds: configured,
+                ..default_config()
+            };
+            config.normalize();
+            assert_eq!(config.market_snapshot_ttl_seconds, used);
+        }
     }
 
     #[test]
@@ -1705,6 +1721,8 @@ mod tests {
                                "spent_today_usd": 3.0, "last_error": "test" },
                 "state_restore_failure": { "detected_at": 1.0, "state_path": "a", "kind": "parse", "error": "test" },
                 "advised_markets": [{ "exchange": "venue-a", "symbol": "AAA/USDT", "last_advised_at": 5.0 }],
+                "setting_changes": { "changes": [{ "at": 3.0, "setting": "max_open_positions", "value": 3,
+                                                   "source": "operator" }] },
                 "observations": { "pairs": { "venue-a|AAA/USDT": { "signature": 7, "price": 2.0, "first_seen_at": 1.0,
                                                                    "last_seen_at": 2.0, "intervals": [30.0, 60.0] } } },
                 "risk_gate": { "pending": [sample], "resolved": [sample], "expired": 2, "buy": side(0.25), "sell": side(0.75) },
@@ -1795,6 +1813,7 @@ mod tests {
     fn as_an_older_build_saves_it(state: &mut serde_json::Map<String, serde_json::Value>) {
         for field in [
             "state_writer",
+            "setting_changes",
             "observations",
             "risk_gate",
             "evidence",
@@ -3532,6 +3551,32 @@ mod tests {
         assert!(!selection.used_target_signal);
     }
 
+    /// The prompt lists markets as `venue/BASE/QUOTE`, and advisors answer in
+    /// that form too.
+    #[test]
+    fn a_target_with_its_venue_finds_that_market() {
+        let snapshots = ["binance", "bitget"].map(|venue| {
+            let mut snapshot = make_snapshot(venue, "AAA/USDT", 1.0, 1.0, 1_000_000.0);
+            snapshot.fetched_at = crate::trading::now_ts();
+            snapshot
+        });
+        let market = |target: &str| {
+            crate::trading::resolve_target_snapshot_hint(&snapshots, target)
+                .map(|snapshot| format!("{}/{}", snapshot.exchange, snapshot.symbol))
+        };
+        assert_eq!(
+            market("bitget/AAA/USDT").as_deref(),
+            Some("bitget/AAA/USDT")
+        );
+        // Another venue still means this coin.
+        assert_eq!(
+            market("kraken/AAA/USDT").as_deref(),
+            Some("binance/AAA/USDT")
+        );
+        assert!(market("AAA").is_some_and(|found| found.ends_with("/AAA/USDT")));
+        assert_eq!(market("binance/BBB/USDT"), None);
+    }
+
     #[test]
     fn decision_market_selection_locks_high_confidence_target_symbol() {
         let snapshots = vec![
@@ -4996,7 +5041,10 @@ mod tests {
 
     /// Make the local fixture state eligible for live execution: paper
     /// qualified for this build and a viable backtest. Never production data.
-    async fn qualify_fixture_for_live(state: &SharedTradingState, config: &TradingConfig) {
+    pub(in crate::trading) async fn qualify_fixture_for_live(
+        state: &SharedTradingState,
+        config: &TradingConfig,
+    ) {
         let revision =
             super::super::paper_decision_fingerprint(crate::build_info::revision(), None, config);
         let policy = super::super::paper_qualification_policy(config);
