@@ -24,6 +24,8 @@ const REFRESH: &str = "POST /api/refresh_portfolio";
 const HOLDINGS: &str = "GET /api/portfolio";
 /// An order. A server error leaves it open whether it was created.
 const ORDER: &str = "POST /api/orders";
+/// OctoBot's page with the value of each coin.
+const PAGE: &str = "GET /portfolio";
 
 #[derive(Clone)]
 struct Answer {
@@ -70,6 +72,8 @@ struct Script {
     /// OctoBot lists a new order but does not answer with its id.
     unnamed: bool,
     open_orders: Vec<Value>,
+    /// The page with the values, or 404.
+    page: Option<String>,
 }
 
 /// `body`, or a server error while OctoBot is to fail this request.
@@ -161,6 +165,19 @@ async fn mount_octobot(server: &MockServer, script: &Arc<Mutex<Script>>) {
         .respond_with(move |_: &Request| {
             let holdings = portfolio.lock().unwrap().portfolio.clone();
             answer(&portfolio, HOLDINGS, holdings)
+        })
+        .mount(server)
+        .await;
+    let page = script.clone();
+    Mock::given(method("GET"))
+        .and(path("/portfolio"))
+        .respond_with(move |_: &Request| {
+            let script = page.lock().unwrap();
+            match &script.page {
+                _ if script.failing.contains(PAGE) => ResponseTemplate::new(500),
+                Some(page) => ResponseTemplate::new(200).set_body_string(page.clone()),
+                None => ResponseTemplate::new(404),
+            }
         })
         .mount(server)
         .await;
@@ -302,6 +319,7 @@ impl World {
             refused: None,
             unnamed: false,
             open_orders: Vec::new(),
+            page: None,
         }));
         let venue = MockServer::start().await;
         mount_octobot(&venue, &script).await;
@@ -1436,4 +1454,583 @@ async fn the_rule_only_holds_orders_back() {
         }
     }
     assert!(ordered >= 3, "rounds that order: {ordered}");
+}
+
+// -- limits from the holdings, again right before a purchase ----------------
+
+/// Coins by venue: (venue, coin, amount, value in USD).
+fn book(entries: &[(&str, &str, f64, f64)]) -> Value {
+    let mut all = json!({});
+    for (venue, asset, amount, value_usd) in entries {
+        let balance = json!({"free": amount, "total": amount, "value_usd": value_usd});
+        assert!(all[asset].is_null(), "one venue for each coin");
+        all[*asset] = balance.clone();
+        all[*asset]["exchanges"] = json!({ *venue: balance });
+    }
+    all["total_value_usd"] = json!(entries.iter().map(|entry| entry.3).sum::<f64>());
+    all
+}
+
+const CASH: (&str, &str, f64, f64) = ("binance", "USDT", 1000.0, 1000.0);
+const FAR_CASH: (&str, &str, f64, f64) = ("bitget", "USDC", 500.0, 500.0);
+
+/// The same holdings as OctoBot 3 lists them: amounts only, and the values on
+/// a page. `valued` coins have one there, the others show 0.
+fn on_a_page(portfolio: &Value, valued: &[&str]) -> (Value, Option<String>) {
+    let mut amounts = portfolio.clone();
+    let coins = amounts.as_object_mut().unwrap();
+    coins.remove("total_value_usd");
+    let mut rows = String::new();
+    for (asset, coin) in coins {
+        let coin = coin.as_object_mut().unwrap();
+        let value = coin.remove("value_usd").unwrap();
+        let value = if valued.contains(&asset.as_str()) {
+            value
+        } else {
+            json!(0)
+        };
+        let amount = &coin["total"];
+        rows.push_str(&format!(
+            "<tr><td>{asset}</td><td>{amount}</td><td>{value}</td><td>{amount}</td><td>0</td></tr>"
+        ));
+        for balance in coin["exchanges"].as_object_mut().unwrap().values_mut() {
+            balance.as_object_mut().unwrap().remove("value_usd");
+        }
+    }
+    (amounts, Some(format!("<table>{rows}</table>")))
+}
+
+fn wants(symbol: &str) -> [Answer; 3] {
+    all(Answer::new("strong_buy", symbol, 0.9, 0.2))
+}
+
+/// Nothing but the holdings limits a purchase: no lease and no pause between
+/// orders.
+fn unhurried(config: &mut TradingConfig) {
+    config.execution_lease_seconds = 0.0;
+    config.min_trade_interval_seconds = 0;
+}
+
+fn one_position(config: &mut TradingConfig) {
+    unhurried(config);
+    config.max_open_positions = 1;
+}
+
+/// The warnings that name a venue the holdings miss.
+async fn venue_warnings(world: &World) -> Vec<String> {
+    let current = world.state.0.lock().await;
+    let entries = current.activity_log.iter();
+    entries
+        .filter(|entry| entry.level == "warn" && entry.category == "holdings")
+        .map(|entry| entry.message.clone())
+        .collect()
+}
+
+impl World {
+    fn set_portfolio(&self, portfolio: Value) {
+        self.script().portfolio = portfolio;
+    }
+
+    /// See [`on_a_page`].
+    fn set_page(&self, (portfolio, page): (Value, Option<String>)) {
+        let mut script = self.script();
+        script.portfolio = portfolio;
+        script.page = page;
+    }
+
+    /// The holdings change while the advisors are asked.
+    fn when_asked(&self, change: impl FnOnce(&mut Script) + Send + 'static) {
+        let script = self.script.clone();
+        self.script().when_asked = Some(Box::new(move || change(&mut script.lock().unwrap())));
+    }
+
+    /// Hand a review's choice to the loop.
+    async fn review_buys(&self, symbol: &str, price: f64) {
+        let choice = review_choice(TradeAction::Buy, symbol, price, 0.0);
+        self.finish_review(MaintenanceKind::Discovery, vec![choice])
+            .await;
+    }
+}
+
+/// OctoBot restarts and lists one venue only. What was held on the other one
+/// still counts, and no coin held there is bought. Other coins are.
+#[tokio::test]
+async fn holdings_on_a_missing_venue_still_count() {
+    let both = book(&[CASH, FAR_CASH, ("bitget", "TOP", 0.4, 40.0)]);
+    let near = book(&[CASH]);
+
+    // The limit on positions.
+    let world = World::with(all(Answer::hold()), one_position).await;
+    world.set_portfolio(both.clone());
+    world.evaluate().await;
+    world.set_portfolio(near.clone());
+    world.script().answers = wants(QUIET);
+    world.evaluate().await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
+
+    // A coin held there: advised, chosen by a review, and by an operator.
+    let world = World::with(all(Answer::hold()), unhurried).await;
+    world.set_portfolio(both.clone());
+    world.evaluate().await;
+    assert_eq!(venue_warnings(&world).await, Vec::<String>::new());
+    world.set_portfolio(near);
+    world.script().answers = wants(TOP);
+    world.evaluate().await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
+    let reason = "TOP was held on bitget, and OctoBot does not list that venue now";
+    assert!(
+        log.contains(&format!(
+            "Buy dropped by the holdings read just now: {reason}"
+        )),
+        "{log}"
+    );
+    world.review_buys(TOP, 100.0).await;
+    world.state.0.lock().await.pending_override = Some(operator_buys_top());
+    world.evaluate().await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
+
+    // One warning in each of the two cycles, and the status.
+    let warnings = venue_warnings(&world).await;
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("OctoBot does not list bitget: its holdings of 20"),
+        "{warnings:?}"
+    );
+    {
+        let current = world.state.0.lock().await;
+        let status = current.status_snapshot(true).holdings;
+        assert!(!status.old && status.venues_not_listed["bitget"].is_some());
+    }
+
+    // Another coin is bought, and TOP once the venue is back.
+    world.script().answers = wants(QUIET);
+    world.evaluate().await;
+    world.set_portfolio(both);
+    world.script().answers = wants(TOP);
+    world.evaluate().await;
+    let log = world.log().await;
+    assert_eq!(
+        world.orders().await,
+        ["buy QUIET/USDT", "buy TOP/USDT"],
+        "{log}"
+    );
+    assert_eq!(venue_warnings(&world).await.len(), 3);
+}
+
+/// The trend rule does not buy back a coin that is held on a missing venue. It
+/// has no retry delay for that: the next cycle with the venue plans it.
+#[tokio::test]
+async fn the_trend_rule_waits_for_a_missing_venue() {
+    let world = World::with(all(Answer::hold()), trend_overlay).await;
+    world.set_portfolio(holding("TOP", 0.3, 30.0));
+    world.evaluate().await;
+    world.set_trend("TOP", false).await;
+    world.order_trend(world.plan_trend().await).await;
+    let far = |amount: f64| book(&[CASH, FAR_CASH, ("bitget", "TOP", amount, amount * 100.0)]);
+    world.set_portfolio(far(0.1));
+    world.evaluate().await;
+    world.set_trend("TOP", true).await;
+    let planned = world.plan_trend().await;
+    assert_eq!(planned.len(), 1, "{}", world.log().await);
+
+    world.set_portfolio(book(&[CASH]));
+    // Planned before the venue went missing.
+    world.order_trend(planned).await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await, ["sell TOP/USDT"], "{log}");
+    world.evaluate().await;
+    assert!(world.plan_trend().await.is_empty());
+
+    world.set_portfolio(far(0.1));
+    world.evaluate().await;
+    world.order_trend(world.plan_trend().await).await;
+    let log = world.log().await;
+    assert_eq!(
+        world.orders().await,
+        ["sell TOP/USDT", "buy TOP/USDT"],
+        "{log}"
+    );
+    assert_eq!(world.order_sizes().await[1], 20.0);
+}
+
+/// A sale is not held up by a venue it has nothing to do with, and nothing is
+/// planned to be sold on the missing one.
+#[tokio::test]
+async fn sales_use_the_venues_that_answer() {
+    let world = World::with(all(Answer::hold()), trend_overlay).await;
+    let near = ("binance", "QUIET", 3.0, 30.0);
+    world.set_portfolio(book(&[CASH, FAR_CASH, near, ("bitget", "TOP", 0.4, 40.0)]));
+    world.evaluate().await;
+    world.set_trend("TOP", false).await;
+    world.set_trend("QUIET", false).await;
+    world.set_portfolio(book(&[CASH, near]));
+    world.evaluate().await;
+    world.order_trend(world.plan_trend().await).await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await, ["sell QUIET/USDT"], "{log}");
+}
+
+/// OctoBot and Gail both restart, and OctoBot lists one venue first. Nothing
+/// is bought before the other one was read, by an operator neither.
+#[tokio::test]
+async fn after_a_restart_every_known_venue_is_read_before_a_purchase() {
+    let both = book(&[CASH, FAR_CASH]);
+    // The venues are configured, or known from before the restart.
+    for configured in [true, false] {
+        let mut world = World::with(all(Answer::hold()), |config| {
+            unhurried(config);
+            if configured {
+                config.target_exchanges = vec!["Binance".to_string(), "bitget".to_string()];
+            }
+        })
+        .await;
+        if !configured {
+            world.set_portfolio(both.clone());
+            world.evaluate().await;
+        }
+        let data_path = PathBuf::from(&world.config.data_path);
+        world.state.persist(&data_path).await;
+        world.state = SharedTradingState::new(1_000, 100);
+        world.state.restore(&data_path).await;
+
+        world.set_portfolio(book(&[CASH]));
+        world.script().answers = wants(QUIET);
+        world.evaluate().await;
+        world.state.0.lock().await.pending_override = Some(operator_buys_top());
+        world.evaluate().await;
+        let log = world.log().await;
+        assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
+        assert!(log.contains("the holdings on bitget were not read since the start"));
+        let warnings = venue_warnings(&world).await;
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[1].starts_with("OctoBot has not listed bitget since the start"),
+            "{warnings:?}"
+        );
+        {
+            let current = world.state.0.lock().await;
+            let status = current.status_snapshot(true).holdings;
+            assert_eq!(status.venues_not_listed["bitget"], None);
+        }
+
+        if configured {
+            // It stays away for good: taken out by a runtime setting.
+            world
+                .state
+                .0
+                .lock()
+                .await
+                .config_overrides
+                .get_or_insert_default()
+                .target_exchanges = Some(vec!["binance".to_string()]);
+        } else {
+            world.set_portfolio(both.clone());
+        }
+        world.evaluate().await;
+        let log = world.log().await;
+        assert_eq!(world.orders().await, ["buy QUIET/USDT"], "{log}");
+        assert_eq!(venue_warnings(&world).await.len(), 2);
+    }
+}
+
+/// The holdings fail, or only the page with the values does, or OctoBot lists
+/// nothing. The positions stay, also right after the first failure.
+#[tokio::test]
+async fn a_failed_reading_does_not_empty_the_holdings() {
+    for broken in [Some(HOLDINGS), Some(PAGE), None] {
+        let world = World::with(all(Answer::hold()), one_position).await;
+        world.set_page(on_a_page(&holding("TOP", 0.4, 40.0), &["TOP", "USDT"]));
+        world.evaluate().await;
+        match broken {
+            Some(request) => {
+                world.script().failing.insert(request);
+            }
+            None => world.set_page((json!({}), None)),
+        }
+        world.script().answers = wants(QUIET);
+        for _ in 0..3 {
+            world.evaluate().await;
+            let log = world.log().await;
+            assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
+            let current = world.state.0.lock().await;
+            assert_eq!(current.open_position_count(), 1, "{broken:?}");
+            assert!(current.status_snapshot(true).holdings.old, "{broken:?}");
+            drop(current);
+            // The evaluation goes on with them and tells the advisors.
+            let asked = world._advisors[0].received_requests().await.unwrap();
+            let last = String::from_utf8_lossy(&asked.last().unwrap().body).into_owned();
+            let old = "These holdings are old: they could not be read now and are from 20";
+            assert!(last.contains(old), "{broken:?}: {last}");
+        }
+    }
+}
+
+/// OctoBot started a moment ago and its page shows no value yet. A coin with
+/// an amount is held all the same.
+#[tokio::test]
+async fn a_coin_without_a_value_is_held() {
+    let coin = holding("TOP", 0.4, 40.0);
+    // No coin has a value: each one counts as a position.
+    let world = World::with(wants(QUIET), one_position).await;
+    world.set_page(on_a_page(&coin, &["USDT"]));
+    world.evaluate().await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
+
+    // It had a value before: its last price is used.
+    let world = World::with(all(Answer::hold()), one_position).await;
+    let two = holdings(&[("TOP", 0.4, 40.0), ("BTC", 1e-9, 0.000_05)]);
+    world.set_page(on_a_page(&two, &["TOP", "BTC", "USDT"]));
+    world.evaluate().await;
+    world.set_page(on_a_page(&two, &["BTC", "USDT"]));
+    world.script().answers = wants(QUIET);
+    world.evaluate().await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
+
+    // Other coins have a value and this one never had: for a purchase of the
+    // same coin it still counts.
+    let other = holdings(&[("TOP", 0.4, 40.0), ("BTC", 0.001, 50.0)]);
+    let limits: [(usize, &[&str]); 2] = [(2, &[]), (3, &["buy TOP/USDT"])];
+    for (limit, orders) in limits {
+        let world = World::with(wants(TOP), |config| {
+            unhurried(config);
+            config.max_open_positions = limit;
+        })
+        .await;
+        world.set_page(on_a_page(&other, &["BTC", "USDT"]));
+        world.evaluate().await;
+        let log = world.log().await;
+        assert_eq!(world.orders().await, orders, "limit {limit}: {log}");
+    }
+}
+
+/// The trend rule does not buy back a coin that is there without a value.
+#[tokio::test]
+async fn the_trend_rule_counts_a_coin_without_a_value() {
+    let world = World::with(all(Answer::hold()), trend_overlay).await;
+    world.set_portfolio(holding("TOP", 0.3, 30.0));
+    world.evaluate().await;
+    world.set_trend("TOP", false).await;
+    world.order_trend(world.plan_trend().await).await;
+    world.set_portfolio(cash_only());
+    world.evaluate().await;
+    world.set_trend("TOP", true).await;
+    assert_eq!(world.plan_trend().await.len(), 1);
+
+    let back = holding("TOP", 0.3, 30.0);
+    world.set_page(on_a_page(&back, &["USDT"]));
+    world.evaluate().await;
+    let planned = world.plan_trend().await;
+    assert!(planned.is_empty(), "{planned:?}");
+    assert_eq!(world.orders().await, ["sell TOP/USDT"]);
+}
+
+/// The holdings fail when the cycle starts and can be read when it buys. The
+/// purchase is checked against what is there now.
+#[tokio::test]
+async fn a_purchase_planned_without_holdings_is_checked_against_the_new_ones() {
+    for (live, limit) in [(true, 1), (true, 2), (false, 1), (false, 2)] {
+        let world = World::with(wants(QUIET), |config| {
+            unhurried(config);
+            config.max_open_positions = limit;
+            config.live_execution_enabled = live;
+            config.live_execution_auto_gate_enabled = live;
+        })
+        .await;
+        world.set_portfolio(holding("TOP", 0.4, 40.0));
+        world.script().failing.insert(HOLDINGS);
+        world.when_asked(|script| script.failing.clear());
+        let intents = |state: &TradingState| state.paper_qualification.validated_intents;
+        let before = intents(&*world.state.0.lock().await);
+        world.evaluate().await;
+
+        let case = format!("live {live}, limit {limit}");
+        let log = world.log().await;
+        let orders = world.orders().await;
+        let allowed = limit == 2;
+        assert_eq!(orders.len(), usize::from(live && allowed), "{case}: {log}");
+        let current = world.state.0.lock().await;
+        // No paper order either, unless the new holdings allow it.
+        let counted = intents(&current) - before;
+        assert_eq!(counted, u64::from(!live && allowed), "{case}: {log}");
+        assert_eq!(
+            log.contains("max open positions reached (1/1)"),
+            !allowed,
+            "{case}: {log}"
+        );
+
+        // Every record of this cycle says what it rests on.
+        let old = Some("old".to_string());
+        let sample = current.risk_gate.pending.back().unwrap();
+        assert_eq!(sample.holdings, old, "{case}");
+        let shadow = current.quant_migration.pending.back().unwrap();
+        assert_eq!(shadow.holdings, old, "{case}");
+        let entries = &mut current.activity_log.iter();
+        let decided = entries.find(|entry| entry.message.starts_with("Evaluated "));
+        assert_eq!(decided.unwrap().context["holdings_missed"], "old");
+        let ledger = if live {
+            &current.outcome_ledger
+        } else {
+            &current.evidence.shadow_outcomes
+        };
+        let markouts: Vec<_> = ledger.observations.iter().map(|m| &m.holdings).collect();
+        assert_eq!(markouts, vec![&old; usize::from(allowed)], "{case}");
+        drop(current);
+        let asked = world._advisors[0].received_requests().await.unwrap();
+        assert!(asked.iter().any(|request| {
+            String::from_utf8_lossy(&request.body)
+                .contains("The holdings could not be read and are not known.")
+        }));
+    }
+}
+
+/// The reverse: a good reading at the start and none at the purchase.
+#[tokio::test]
+async fn nothing_is_bought_if_the_holdings_fail_at_the_purchase() {
+    let world = World::with(wants(QUIET), unhurried).await;
+    world.when_asked(|script| {
+        script.failing.insert(HOLDINGS);
+    });
+    world.evaluate().await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
+    let current = world.state.0.lock().await;
+    assert!(current.status_snapshot(true).holdings.old);
+    assert_eq!(current.risk_gate.pending.back().unwrap().holdings, None);
+}
+
+/// Something else was bought while the advisors were asked.
+#[tokio::test]
+async fn a_purchase_respects_what_was_bought_meanwhile() {
+    // The limit on positions, for advised and reviewed purchases.
+    for review in [false, true] {
+        let world = World::with(wants(QUIET), one_position).await;
+        world.when_asked(|script| script.portfolio = holding("TOP", 0.4, 40.0));
+        if review {
+            world.review_buys(QUIET, 10.0).await;
+        } else {
+            world.evaluate().await;
+        }
+        let log = world.log().await;
+        assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
+        assert!(log.contains("max open positions reached (1/1)"), "{log}");
+    }
+    // The same coin: a review buys only what is not held, with a value or not.
+    for valued in [&["QUIET", "USDT"][..], &["USDT"]] {
+        let world = World::with(wants(QUIET), unhurried).await;
+        let (amounts, page) = on_a_page(&holding("QUIET", 4.0, 40.0), valued);
+        world.when_asked(move |script| {
+            script.portfolio = amounts;
+            script.page = page;
+        });
+        world.review_buys(QUIET, 10.0).await;
+        let log = world.log().await;
+        assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
+        assert!(log.contains("QUIET is held already"), "{log}");
+    }
+    // The advised purchase of a coin that is held already is allowed, as ever.
+    let world = World::with(wants(QUIET), unhurried).await;
+    world.when_asked(|script| script.portfolio = holding("QUIET", 4.0, 40.0));
+    world.evaluate().await;
+    assert_eq!(world.orders().await, ["buy QUIET/USDT"]);
+}
+
+/// A repurchase of the trend rule is sized on the holdings of its plan. What
+/// was bought since is taken off, and never added.
+#[tokio::test]
+async fn a_repurchase_takes_off_what_is_there_by_now() {
+    let cases: [(f64, &[f64]); 4] = [(0.0, &[20.0]), (0.1, &[10.0]), (0.2, &[]), (0.3, &[])];
+    for (bought, size) in cases {
+        let world = World::with(all(Answer::hold()), trend_overlay).await;
+        world.set_portfolio(holding("TOP", 0.2, 20.0));
+        world.evaluate().await;
+        world.set_trend("TOP", false).await;
+        world.order_trend(world.plan_trend().await).await;
+        world.set_portfolio(cash_only());
+        world.evaluate().await;
+        world.set_trend("TOP", true).await;
+        let planned = world.plan_trend().await;
+        assert_eq!(planned.len(), 1, "{}", world.log().await);
+        assert_eq!(planned[0].amount_usd, 20.0);
+        if bought > 0.0 {
+            world.set_portfolio(holding("TOP", bought, bought * 100.0));
+        }
+        world.order_trend(planned).await;
+        let log = world.log().await;
+        assert_eq!(world.order_sizes().await[1..], *size, "{bought}: {log}");
+        assert_eq!(
+            log.contains("the trend rule wants no more TOP now"),
+            size.is_empty()
+        );
+    }
+}
+
+/// Cycles with good readings: the orders and sizes are those of the version
+/// before the checks.
+#[tokio::test]
+async fn good_readings_change_no_order() {
+    let world = World::with(all(Answer::hold()), trend_overlay).await;
+    let start = [("TOP", 0.6, 60.0), ("BTC", 0.001, 50.0)];
+    world.set_page(on_a_page(&holdings(&start), &["TOP", "BTC", "USDT"]));
+    world.evaluate().await;
+    // Advised, chosen by a review, and staged sales and repurchases.
+    world.script().answers = wants(QUIET);
+    world.evaluate().await;
+    let mut book = vec![("TOP", 0.6, 60.0), ("BTC", 0.001, 50.0)];
+    let show = |coins: &[(&str, f64, f64)]| {
+        let all = holdings(coins);
+        world.set_page(on_a_page(&all, &["TOP", "BTC", "QUIET", "USDT"]));
+    };
+    book.push(("QUIET", 2.0, 20.0));
+    show(&book);
+    world.script().answers = all(Answer::hold());
+    world.evaluate().await;
+    for left in [(0.1, 10.0), (0.0, 0.0)] {
+        world.set_trend("TOP", false).await;
+        world.order_trend(world.plan_trend().await).await;
+        book[0] = ("TOP", left.0, left.1);
+        show(&book);
+        world.evaluate().await;
+    }
+    for back in [(0.25, 25.0), (0.5, 50.0), (0.6, 60.0)] {
+        world.set_trend("TOP", true).await;
+        world.order_trend(world.plan_trend().await).await;
+        book[0] = ("TOP", back.0, back.1);
+        show(&book);
+        world.evaluate().await;
+    }
+    book.pop();
+    show(&book);
+    world.evaluate().await;
+    world.script().answers = wants(QUIET);
+    world.review_buys(QUIET, 10.0).await;
+    world.state.0.lock().await.pending_override = Some(operator_buys_top());
+    world.evaluate().await;
+    let orders: Vec<_> = world
+        .orders()
+        .await
+        .into_iter()
+        .zip(world.order_sizes().await)
+        .collect();
+    let expected = [
+        ("buy QUIET/USDT", 14.57),
+        ("sell TOP/USDT", 50.0),
+        ("sell TOP/USDT", 9.9),
+        ("buy TOP/USDT", 25.0),
+        ("buy TOP/USDT", 25.0),
+        ("buy TOP/USDT", 10.0),
+        ("buy QUIET/USDT", 14.57),
+        ("buy TOP/USDT", 10.0),
+    ];
+    let log = world.log().await;
+    assert_eq!(
+        orders,
+        expected.map(|(order, size)| (order.to_string(), size)),
+        "{log}"
+    );
+    assert!(!log.contains("Buy dropped"), "{log}");
 }

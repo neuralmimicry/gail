@@ -59,8 +59,9 @@ const REFRESH_PARALLEL_REQUESTS: usize = 4;
 /// An asset that is not held and has no exit record is forgotten after this.
 const UNTRACKED_RETENTION_SECONDS: f64 = 2.0 * DAY_SECONDS;
 
-/// Holdings as the overlay sees them: non-stable assets with a positive USD
-/// value, priced at the portfolio's valuation, on the exchange holding most.
+/// Holdings as the overlay sees them: non-stable assets, priced at the
+/// portfolio's valuation, on the exchange holding most. Without a valuation
+/// the price is 0: the asset is held, but nothing of it can be sold.
 pub(super) fn overlay_holdings(portfolio: &OctobotPortfolio) -> Vec<OverlayHolding> {
     let mut holdings = portfolio
         .currencies
@@ -68,10 +69,13 @@ pub(super) fn overlay_holdings(portfolio: &OctobotPortfolio) -> Vec<OverlayHoldi
         .filter(|(asset, _)| !is_stablecoin(asset))
         .filter_map(|(asset, balance)| {
             let quantity = balance.total;
-            let value = balance.value_usd?;
-            if !(quantity.is_finite() && quantity > 0.0 && value.is_finite() && value > 0.0) {
+            if !(quantity.is_finite() && quantity > 0.0) {
                 return None;
             }
+            let value = balance
+                .value_usd
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(0.0);
             let exchange = portfolio
                 .exchange_currencies
                 .iter()
@@ -551,6 +555,11 @@ pub(super) async fn plan_decisions(
     }
     let holdings = overlay_holdings(portfolio);
     let reentry_cash = reentry_cash_usd(portfolio);
+    // Left out rather than refused at the order, so that it has no retry delay.
+    let may_go_out = |action: &OverlayAction| {
+        action.kind != OverlayActionKind::Reentry
+            || portfolio.gaps.purchase_block(&action.asset).is_none()
+    };
     let draft = {
         let mut current = state.0.lock().await;
         let limits = OverlayLimits {
@@ -573,9 +582,11 @@ pub(super) async fn plan_decisions(
                 json!({ "mode": overlay.mode.as_str() }),
             );
         }
-        current
+        let mut draft = current
             .regime_overlay
-            .plan_actions_at(&holdings, &effective, &limits, now)
+            .plan_actions_at(&holdings, &effective, &limits, now);
+        draft.retain(may_go_out);
+        draft
     };
     if draft.is_empty() {
         return Vec::new();
@@ -644,10 +655,11 @@ pub(super) async fn plan_decisions(
             ..overlay_limits(&current, config)
         };
         let effective = effective_overlay(&current, config);
-        let actions =
+        let mut actions =
             current
                 .regime_overlay
                 .plan_actions_at(&repriced, &effective, &limits, now_ts());
+        actions.retain(may_go_out);
         let intents = actions
             .iter()
             .map(|action| {
@@ -689,7 +701,14 @@ pub(super) async fn plan_decisions(
             skipped_assets.push(action.asset.clone());
             continue;
         };
-        decisions.push(overlay_decision(action, &snapshot, intent));
+        decisions.push(TradeDecision {
+            holdings: portfolio.gaps.mark(),
+            trend_prices: repriced
+                .iter()
+                .map(|holding| (holding.asset.clone(), holding.price))
+                .collect(),
+            ..overlay_decision(action, &snapshot, intent)
+        });
     }
     if !skipped_assets.is_empty() {
         // An unplannable order counts as no progress, so the asset waits for
@@ -717,6 +736,42 @@ pub(super) async fn plan_decisions(
         )
         .await;
     decisions
+}
+
+/// What the re-entry order `decision` would buy if it were planned on
+/// `portfolio`, at the prices it was planned on; 0 if it would not be. With
+/// unchanged holdings this is its planned size.
+pub(super) fn reentry_usd_now(
+    state: &TradingState,
+    config: &TradingConfig,
+    decision: &TradeDecision,
+    portfolio: &OctobotPortfolio,
+    asset: &str,
+) -> f64 {
+    let mut holdings = overlay_holdings(portfolio);
+    if !holdings.iter().any(|holding| holding.asset == asset) {
+        holdings.push(OverlayHolding {
+            asset: asset.to_string(),
+            exchange: decision.exchange.clone(),
+            quantity: 0.0,
+            price: 0.0,
+        });
+    }
+    for holding in &mut holdings {
+        if let Some(price) = decision.trend_prices.get(&holding.asset) {
+            holding.price = *price;
+        }
+    }
+    let limits = OverlayLimits {
+        reentry_cash_usd: reentry_cash_usd(portfolio),
+        ..overlay_limits(state, config)
+    };
+    state
+        .regime_overlay
+        .plan_actions(&holdings, &effective_overlay(state, config), &limits)
+        .iter()
+        .find(|action| action.kind == OverlayActionKind::Reentry && action.asset == asset)
+        .map_or(0.0, |action| action.amount_usd)
 }
 
 fn overlay_decision(
@@ -1523,6 +1578,37 @@ mod tests {
         );
     }
 
+    /// `asset` was sold from `sleeve_usd` worth of it and is on again, so what
+    /// is missing now is to be bought back.
+    async fn sold_and_on_again(
+        state: &SharedTradingState,
+        config: &TradingConfig,
+        (asset, exchange, price): (&str, &str, f64),
+        sleeve_usd: f64,
+    ) {
+        set_signal(state, asset, RegimeSignal::Off).await;
+        {
+            let mut current = state.0.lock().await;
+            let limits = overlay_limits(&current, config);
+            let sleeve = OverlayHolding {
+                asset: asset.into(),
+                exchange: exchange.into(),
+                quantity: sleeve_usd / price,
+                price,
+            };
+            current.regime_overlay.sync_exit_records(
+                &[sleeve],
+                &config.quantitative.regime_overlay,
+                &limits,
+                now_ts(),
+            );
+        }
+        set_signal(state, asset, RegimeSignal::On).await;
+    }
+
+    /// $25 more than the $100 of BTC in the fixture book.
+    const BTC_SLEEVE: ((&str, &str, f64), f64) = (("BTC", "binance", 50_000.0), 125.0);
+
     /// Turn `assets` off and record their pre-exit sleeves from the fixture
     /// book, as the pruning review does before it plans exits.
     async fn start_exits(state: &SharedTradingState, config: &TradingConfig, assets: &[&str]) {
@@ -1559,6 +1645,7 @@ mod tests {
             currencies: balances.clone(),
             total_value_usd: Some(100.0 * assets.len() as f64),
             exchange_currencies: HashMap::from([("binance".to_string(), balances)]),
+            ..OctobotPortfolio::default()
         }
     }
 
@@ -2090,7 +2177,7 @@ mod tests {
         }
 
         // A re-entry adds exposure, so the closed gate keeps it a paper intent.
-        set_signal(&state, "BTC", RegimeSignal::On).await;
+        sold_and_on_again(&state, &config, BTC_SLEEVE.0, BTC_SLEEVE.1).await;
         let reentry = overlay_order(OverlayActionKind::Reentry, RegimeOverlayMode::Live);
         let outcome = execute(&client, &reentry, &state, &config, None).await;
         assert!(
@@ -2152,7 +2239,7 @@ mod tests {
             total_trades: 20,
             ..BacktestSummary::incomplete("isolated fixture, never production evidence")
         });
-        set_signal(&state, "BTC", RegimeSignal::On).await;
+        sold_and_on_again(&state, &config, BTC_SLEEVE.0, BTC_SLEEVE.1).await;
         let reentry = overlay_order(OverlayActionKind::Reentry, RegimeOverlayMode::Live);
         let outcome = execute(&client, &reentry, &state, &config, None).await;
         assert!(
@@ -2186,7 +2273,7 @@ mod tests {
             total_trades: 20,
             ..BacktestSummary::incomplete("isolated fixture, never production evidence")
         });
-        set_signal(&state, "BTC", RegimeSignal::On).await;
+        sold_and_on_again(&state, &config, BTC_SLEEVE.0, BTC_SLEEVE.1).await;
 
         let advice = super::super::advisor::AiAdvice {
             provider: "test".into(),
@@ -2255,6 +2342,7 @@ mod tests {
             currencies: balances.clone(),
             total_value_usd: Some(value_usd),
             exchange_currencies: HashMap::from([("binance".to_string(), balances)]),
+            ..OctobotPortfolio::default()
         }
     }
 
@@ -2545,7 +2633,7 @@ mod tests {
             total_trades: 20,
             ..BacktestSummary::incomplete("isolated fixture, never production evidence")
         });
-        set_signal(&state, "ZEC", RegimeSignal::On).await;
+        sold_and_on_again(&state, config, ("ZEC", "bitget", ZEC_PRICE), 20.0).await;
         state
     }
 
@@ -3117,6 +3205,7 @@ mod tests {
                 "bitget".to_string(),
                 HashMap::from([("SOL".to_string(), balance)]),
             )]),
+            ..OctobotPortfolio::default()
         }
     }
 
@@ -3385,7 +3474,7 @@ mod tests {
     }
 
     #[test]
-    fn holdings_skip_cash_and_unvalued_assets_and_pick_the_largest_venue() {
+    fn holdings_skip_cash_and_pick_the_largest_venue() {
         let mut portfolio = sol_portfolio();
         portfolio.currencies.insert(
             "A".into(),
@@ -3409,10 +3498,16 @@ mod tests {
             )]),
         );
         let holdings = overlay_holdings(&portfolio);
-        assert_eq!(holdings.len(), 1);
-        assert_eq!(holdings[0].asset, "SOL");
-        assert_eq!(holdings[0].exchange, "bitget");
-        assert!((holdings[0].value_usd() - 57.0).abs() < 1e-9);
+        assert_eq!(holdings.len(), 2);
+        // Held without a value: it can hold up a repurchase, never cause a sale.
+        assert_eq!(
+            (holdings[0].asset.as_str(), holdings[0].quantity),
+            ("A", 1.0)
+        );
+        assert_eq!(holdings[0].price, 0.0);
+        assert_eq!(holdings[1].asset, "SOL");
+        assert_eq!(holdings[1].exchange, "bitget");
+        assert!((holdings[1].value_usd() - 57.0).abs() < 1e-9);
     }
 
     /// The overlay fixture with `excluded` in `excluded_assets`.

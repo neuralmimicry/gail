@@ -23,6 +23,7 @@ pub mod decision;
 pub mod economics;
 pub mod evidence;
 pub mod fuzzy;
+pub mod holdings;
 pub mod maker_grid;
 pub mod market_sampler;
 pub mod observation;
@@ -1121,7 +1122,7 @@ async fn run_single_evaluation(
     let eval_start = now_ts();
     debug!("trading: starting evaluation cycle");
     state.log_info("eval", "Starting evaluation cycle").await;
-    order_hold::read_holdings_again(octobot, state).await;
+    order_hold::read_holdings_again(octobot, state, config).await;
 
     // --- 1. Fetch market data from OctoBot ---
     let (target_exchanges, target_currencies) = resolve_target_market_filters(config, state).await;
@@ -1276,8 +1277,8 @@ async fn run_single_evaluation(
                 .await
         }
     };
-    let (portfolio_result, open_orders_result, exchange_info_result, log_feedback_result, research) = tokio::join!(
-        octobot.get_portfolio(),
+    let (portfolio, open_orders_result, exchange_info_result, log_feedback_result, research) = tokio::join!(
+        holdings::read_for_evaluation(octobot, state, config),
         octobot.get_open_orders(),
         octobot.get_exchange_info(),
         octobot.get_recent_logs(25),
@@ -1297,22 +1298,6 @@ async fn run_single_evaluation(
         tags
     };
     advisor.set_regime_tags(&regime_tags);
-
-    // Portfolio.
-    let portfolio = match portfolio_result {
-        Ok(p) => {
-            let mut s = state.0.lock().await;
-            s.current_portfolio = Some(p.clone());
-            p
-        }
-        Err(err) => {
-            warn!("trading: portfolio fetch failed: {}", err);
-            state
-                .log_warn("eval", format!("Portfolio fetch failed: {err}"))
-                .await;
-            OctobotPortfolio::default()
-        }
-    };
 
     // Open orders.
     match open_orders_result {
@@ -1368,6 +1353,7 @@ async fn run_single_evaluation(
             &portfolio_config,
             &asset_exclusions,
         );
+        signal.holdings = portfolio.gaps.mark();
         let entry_side = if signal.signal < 0.0 { "sell" } else { "buy" };
         let round_trip_cost_bps = market_snapshots
             .iter()
@@ -1682,6 +1668,7 @@ async fn run_single_evaluation(
         target_selection.snapshot.as_ref(),
         &historical_features,
         &regime_tags,
+        &portfolio,
         quant_primary,
     )
     .await;
@@ -1753,6 +1740,7 @@ async fn run_single_evaluation(
             };
             (decision, stopped, applied_override)
         };
+        decision.holdings = portfolio.gaps.mark();
         if let Some(reason) = stopped {
             warn!("trading: {reason}");
             state.log_warn("decision", reason).await;
@@ -1970,6 +1958,7 @@ async fn run_single_evaluation(
                 "observation_screen": observation_screen,
                 "excluded_markets": excluded_markets,
                 "asset_exclusions": asset_exclusions.summary(),
+                "holdings_missed": portfolio.gaps.mark(),
                 "target_selection": {
                     "note": target_selection.note,
                     "used_target_signal": target_selection.used_target_signal,
@@ -2854,7 +2843,7 @@ async fn plan_non_portfolio_discovery_cycle(
         return None;
     }
 
-    let Some(portfolio) = load_current_portfolio_snapshot(state, octobot).await else {
+    let Some(portfolio) = load_current_portfolio_snapshot(config, state, octobot).await else {
         warn!("trading: discovery review skipped because portfolio is unavailable");
         state
             .log_warn(
@@ -3123,7 +3112,7 @@ async fn plan_portfolio_pruning_cycle(
     if config.quantitative.regime_overlay.enabled {
         // Asked before the holdings, so that it is never newer than they are.
         let holdings_reading = state.0.lock().await.order_hold.reading();
-        let Some(portfolio) = load_current_portfolio_snapshot(state, octobot).await else {
+        let Some(portfolio) = load_current_portfolio_snapshot(config, state, octobot).await else {
             return decisions;
         };
         let mut overlay = regime_overlay::plan_decisions(config, state, octobot, &portfolio).await;
@@ -3162,7 +3151,7 @@ async fn plan_signal_pruning(
         market_data_lake,
     } = services;
 
-    let Some(portfolio) = load_current_portfolio_snapshot(state, octobot).await else {
+    let Some(portfolio) = load_current_portfolio_snapshot(config, state, octobot).await else {
         warn!("trading: pruning review skipped because portfolio is unavailable");
         state
             .log_warn("pruning", "Portfolio unavailable; pruning review skipped")
@@ -3348,6 +3337,7 @@ fn held_value_usd(
 }
 
 async fn load_current_portfolio_snapshot(
+    config: &TradingConfig,
     state: &SharedTradingState,
     octobot: &OctobotClient,
 ) -> Option<OctobotPortfolio> {
@@ -3357,12 +3347,8 @@ async fn load_current_portfolio_snapshot(
     } {
         return Some(cached);
     }
-    match octobot.get_portfolio().await {
-        Ok(portfolio) => {
-            let mut s = state.0.lock().await;
-            s.current_portfolio = Some(portfolio.clone());
-            Some(portfolio)
-        }
+    match holdings::read(octobot, state, config).await {
+        Ok(portfolio) => Some(portfolio),
         Err(err) => {
             warn!(
                 "trading: failed to refresh portfolio for discovery/pruning review: {}",
@@ -3450,6 +3436,7 @@ async fn evaluate_symbol_candidate(
             Some(snapshot),
             &historical_features_map(snapshot, historical_features),
             &regime_tags,
+            portfolio,
             quant_primary,
         )
         .await;
@@ -3468,7 +3455,10 @@ async fn evaluate_symbol_candidate(
     let fuzzy = fuzzy_engine.evaluate(&fuzzy_inputs);
     let mut decision = {
         let s = state.0.lock().await;
-        decision_engine.decide_market(&fuzzy, &consensus, Some(snapshot), &s, config)
+        TradeDecision {
+            holdings: portfolio.gaps.mark(),
+            ..decision_engine.decide_market(&fuzzy, &consensus, Some(snapshot), &s, config)
+        }
     };
     if !quant_primary {
         let (checked, stopped) = only_for_a_named_coin(decision, &consensus);
@@ -3851,7 +3841,7 @@ fn listed_base_assets(snapshots: &[MarketSnapshot]) -> HashSet<String> {
 }
 
 /// Whether discovery may buy this market: priced against a stablecoin, not an
-/// excluded asset, and not held beyond dust.
+/// excluded asset, and not held beyond dust, as far as the holdings are known.
 fn is_discovery_candidate(
     snapshot: &MarketSnapshot,
     portfolio: &OctobotPortfolio,
@@ -3864,10 +3854,20 @@ fn is_discovery_candidate(
         && symbol_base_asset(&snapshot.symbol).is_some_and(|base| {
             is_discoverable_base_asset(&snapshot.exchange, base, listed_bases, exclusions)
         })
-        && (!snapshot_in_portfolio(snapshot, portfolio)
-            || sellable_value_usd_for_snapshot(portfolio, snapshot).is_some_and(|value| {
-                value.is_finite() && value > 0.0 && value < dust_investment_threshold_usd.max(0.01)
-            }))
+        && symbol_base_asset(&snapshot.symbol)
+            .is_some_and(|base| portfolio.gaps.purchase_block(base).is_none())
+        && !held_beyond_dust(snapshot, portfolio, dust_investment_threshold_usd)
+}
+
+/// Whether the coin is held and not known to be worth less than `dust_usd`.
+fn held_beyond_dust(
+    snapshot: &MarketSnapshot,
+    portfolio: &OctobotPortfolio,
+    dust_usd: f64,
+) -> bool {
+    snapshot_in_portfolio(snapshot, portfolio)
+        && !sellable_value_usd_for_snapshot(portfolio, snapshot)
+            .is_some_and(|value| value.is_finite() && value > 0.0 && value < dust_usd.max(0.01))
 }
 
 /// Choose discovery's scoring pool.
@@ -4650,6 +4650,7 @@ fn risk_sample(
     features: Option<&MarketHistoricalFeatures>,
     consensus: &advisor::AiConsensus,
     regime: &RegimeTags,
+    portfolio: &OctobotPortfolio,
 ) -> RiskSample {
     // The horizon runs from when the price was read, which can be a whole
     // advisor round before now.
@@ -4668,6 +4669,7 @@ fn risk_sample(
         cost_bps: assumed_round_trip_cost_bps(config),
         min_edge_bps: config.minimum_net_edge_bps,
         exit_price: None,
+        holdings: portfolio.gaps.mark(),
     }
 }
 
@@ -4676,6 +4678,7 @@ fn risk_sample(
 ///
 /// With quant primary there is no advisor score: its own risk score keeps the
 /// rule it always had.
+#[allow(clippy::too_many_arguments)]
 async fn judge_advisor_risk(
     config: &TradingConfig,
     state: &SharedTradingState,
@@ -4683,13 +4686,14 @@ async fn judge_advisor_risk(
     target: Option<&MarketSnapshot>,
     features: &HashMap<String, MarketHistoricalFeatures>,
     regime: &RegimeTags,
+    portfolio: &OctobotPortfolio,
     quant_primary: bool,
 ) -> GateVerdict {
     let Some(target) = target.filter(|_| !quant_primary && consensus.responders > 0) else {
         return GateVerdict::bootstrap(consensus_average_risk(consensus));
     };
     let features = features.get(&market_feature_key(&target.exchange, &target.symbol));
-    let sample = risk_sample(config, target, features, consensus, regime);
+    let sample = risk_sample(config, target, features, consensus, regime, portfolio);
     let side = if consensus.signal < 0.0 {
         GateSide::Sell
     } else {
@@ -5004,7 +5008,9 @@ pub(crate) enum ExecutionOutcome {
     /// retained until expiry.
     Uncertain,
     /// It waits until the holdings show what an earlier order did
-    /// ([`order_hold`]). Nothing was sent; the next cycle plans it anew.
+    /// ([`order_hold`]), or the holdings read right before it do not allow it
+    /// ([`holdings::purchase_now`]). Nothing was sent; the next cycle plans it
+    /// anew.
     Held,
     /// The order is below the venue's minimal order size and was not
     /// created: OctoBot refused it, or Gail's venue order rules held it
@@ -5372,9 +5378,14 @@ async fn execute_with_gate_record(
 
     if side == "buy" {
         let quote_asset = symbol_quote_asset(&decision.symbol).unwrap_or("quote");
-        let Some(max_buy_amount_usd) =
-            max_buy_amount_usd_from_balance(octobot, state, &execution_exchange, &decision.symbol)
-                .await
+        let Some((max_buy_amount_usd, holdings)) = max_buy_amount_usd_from_balance(
+            octobot,
+            state,
+            config,
+            &execution_exchange,
+            &decision.symbol,
+        )
+        .await
         else {
             warn!(
                 "trading: buy skipped — {} balance unavailable for {}/{} after portfolio refresh",
@@ -5433,6 +5444,35 @@ async fn execute_with_gate_record(
                 .await;
             execution_amount_usd = max_buy_amount_usd;
         }
+
+        // Decided on holdings that can be minutes old, or not complete.
+        let allowed = holdings::purchase_now(
+            &*state.0.lock().await,
+            config,
+            decision,
+            &holdings,
+            execution_amount_usd,
+            min_execution_usd,
+        );
+        match allowed {
+            Ok(amount_usd) => execution_amount_usd = amount_usd,
+            Err(reason) => {
+                state
+                    .log_skip(
+                        "warn",
+                        "execute",
+                        format!("Buy dropped by the holdings read just now: {reason}"),
+                        json!({
+                            "exchange": execution_exchange,
+                            "symbol": decision.symbol,
+                            "source": source,
+                            "decided_on_holdings_missing": decision.holdings,
+                        }),
+                    )
+                    .await;
+                return ExecutionOutcome::Held;
+            }
+        }
     }
 
     if side == "sell" {
@@ -5450,7 +5490,7 @@ async fn execute_with_gate_record(
                 &execution_exchange,
                 base_asset,
                 &decision.symbol,
-                config.strict_exchange_selection,
+                config,
             )
             .await;
 
@@ -5488,7 +5528,7 @@ async fn execute_with_gate_record(
                     &execution_exchange,
                     base_asset,
                     &decision.symbol,
-                    config.strict_exchange_selection,
+                    config,
                 )
                 .await;
             }
@@ -5773,6 +5813,7 @@ async fn execute_with_gate_record(
             adverse_drift_bps,
             round_trip_cost_bps: execution_round_trip_cost_bps,
         }),
+        holdings: decision.holdings.clone(),
         ..TradeMarkout::default()
     };
 
@@ -6762,8 +6803,9 @@ async fn ensure_sell_balance_available(
     exchange: &str,
     base_asset: &str,
     symbol: &str,
-    strict_exchange_selection: bool,
+    config: &TradingConfig,
 ) -> SellBalanceAvailability {
+    let strict_exchange_selection = config.strict_exchange_selection;
     let initial = cached_sell_balance(state, exchange, base_asset, strict_exchange_selection).await;
 
     // Always request one explicit OctoBot refresh cycle before executing a sell.
@@ -6779,16 +6821,13 @@ async fn ensure_sell_balance_available(
         );
     }
 
-    match octobot.get_portfolio().await {
+    match holdings::read(octobot, state, config).await {
         Ok(portfolio) => {
-            let availability = if strict_exchange_selection {
+            if strict_exchange_selection {
                 portfolio_balance_state_for_exchange(&portfolio, exchange, base_asset)
             } else {
                 portfolio_balance_state(&portfolio, base_asset)
-            };
-            let mut s = state.0.lock().await;
-            s.current_portfolio = Some(portfolio);
-            availability
+            }
         }
         Err(err) => {
             warn!(
@@ -6818,12 +6857,15 @@ async fn cached_sell_balance(
     }
 }
 
+/// What the free quote on `exchange` can buy, with the holdings it was read
+/// from.
 async fn max_buy_amount_usd_from_balance(
     octobot: &OctobotClient,
     state: &SharedTradingState,
+    config: &TradingConfig,
     exchange: &str,
     symbol: &str,
-) -> Option<f64> {
+) -> Option<(f64, OctobotPortfolio)> {
     // Refresh portfolio before buy execution so quote balances are current.
     debug!(
         "trading: refreshing OctoBot portfolio before buy precheck for {} ({})",
@@ -6836,12 +6878,10 @@ async fn max_buy_amount_usd_from_balance(
         );
     }
 
-    match octobot.get_portfolio().await {
+    match holdings::read(octobot, state, config).await {
         Ok(portfolio) => {
-            let max_buy = max_buy_amount_usd_for_exchange(&portfolio, exchange, symbol);
-            let mut s = state.0.lock().await;
-            s.current_portfolio = Some(portfolio);
-            max_buy
+            let max_buy = max_buy_amount_usd_for_exchange(&portfolio, exchange, symbol)?;
+            Some((max_buy, portfolio))
         }
         Err(err) => {
             warn!(

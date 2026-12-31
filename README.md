@@ -508,6 +508,15 @@ State is persisted to `data_path` (default `./data/trading_state.json`) after ea
 
 **One order at a time.** After an order request Gail holds back further orders until the holdings show what it did: only those of the same coin on that venue if the answer was clear (accepted with an order id, or proven not created), every order on that venue if it was not (a timeout, an error, no id). At the start of the next cycle Gail has OctoBot read the holdings from the exchanges again. The wait ends when the coin's holding moved as ordered, or when a second reading, a full cycle later, shows no change, provided that no market order of the coin is open there. After an unclear answer the orders of other coins that waited go first, for at most two cycles, so that a coin the venue refuses every time does not keep the others waiting. Each cycle that does not end a wait logs one warning, and `waiting_orders` in `GET /v1/trading/status` lists the venue, the coin, the reason, since when, and the trend rule's sales that wait. After a restart every order waits for one such reading.
 
+**Limits from the holdings.** The number of positions, "not held yet" for a reviewed purchase, and the size of a repurchase all come from the holdings OctoBot lists. Gail reads the holdings once more right before each purchase and applies these limits again; a purchase they no longer allow is dropped with the reason, and a repurchase is reduced to what is still missing. A reading that misses something never makes a coin look as if it were not held:
+
+- After a failed or empty reading the evaluation uses the last known holdings, and its records carry `holdings: "old"`.
+- If OctoBot does not list a venue, for example while it starts, the holdings last read there still count as positions, and no coin held there is bought on any venue. Other purchases and all sales go on. The venues Gail expects are `target_exchanges`, or if that is empty every venue it has read before.
+- After a restart nothing is bought until each expected venue was read once. If a venue stays away for good, or never holds anything, list the others in `target_exchanges`; as a runtime setting (`POST /v1/trading/config`) this needs no restart.
+- A coin with an amount and no value keeps its last known price, and counts as held for its own purchase.
+
+Each evaluation logs one warning for every venue that is not listed. `holdings` in `GET /v1/trading/status` shows when the holdings were read, whether they are old or without values, and the venues that are not listed. The maker grid and the BGB fee float have their own order loops and do not use this check.
+
 **Fail-safe restore.** Only a missing state file means a fresh, unpaused start. If the file exists but cannot be read (after three attempts, to ride out brief shared-storage errors) or is not a valid trading state (corrupt, truncated, wrong shape), Gail does not start from empty state, because the next persist would overwrite the operator's pause, in-flight execution leases, paper/quant evidence and trade history. Instead it:
 
 1. moves the file aside to `<data_path>.corrupt-<unix ms>` (it is never deleted);

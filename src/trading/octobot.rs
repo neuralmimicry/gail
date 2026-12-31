@@ -70,6 +70,12 @@ pub struct OctobotPortfolio {
     #[serde(default)]
     pub exchange_currencies:
         std::collections::HashMap<String, std::collections::HashMap<String, CurrencyBalance>>,
+    /// What is missing above ([`super::holdings`]).
+    #[serde(
+        default,
+        skip_serializing_if = "super::holdings::HoldingsGaps::is_empty"
+    )]
+    pub gaps: super::holdings::HoldingsGaps,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -4524,7 +4530,7 @@ fn parse_exchange_tooltip_balances(value: &str) -> Vec<(String, f64)> {
         .collect()
 }
 
-fn normalize_exchange_name(value: &str) -> Option<String> {
+pub(super) fn normalize_exchange_name(value: &str) -> Option<String> {
     let mut normalized = decode_basic_html_entities(value)
         .trim()
         .to_ascii_lowercase();

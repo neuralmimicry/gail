@@ -393,6 +393,7 @@ pub(super) mod tests {
             currencies,
             total_value_usd: Some(total_usd),
             exchange_currencies: std::collections::HashMap::new(),
+            ..OctobotPortfolio::default()
         }
     }
 
@@ -416,6 +417,7 @@ pub(super) mod tests {
             currencies,
             total_value_usd,
             exchange_currencies: std::collections::HashMap::new(),
+            ..OctobotPortfolio::default()
         }
     }
 
@@ -1721,6 +1723,7 @@ pub(super) mod tests {
                                "spent_today_usd": 3.0, "last_error": "test" },
                 "state_restore_failure": { "detected_at": 1.0, "state_path": "a", "kind": "parse", "error": "test" },
                 "advised_markets": [{ "exchange": "venue-a", "symbol": "AAA/USDT", "last_advised_at": 5.0 }],
+                "venues_read": ["venue-a"],
                 "setting_changes": { "changes": [{ "at": 3.0, "setting": "max_open_positions", "value": 3,
                                                    "source": "operator" }] },
                 "observations": { "pairs": { "venue-a|AAA/USDT": { "signature": 7, "price": 2.0, "first_seen_at": 1.0,
@@ -4246,6 +4249,7 @@ pub(super) mod tests {
             currencies,
             total_value_usd: Some(5800.0),
             exchange_currencies: std::collections::HashMap::new(),
+            ..OctobotPortfolio::default()
         };
         let snapshots = vec![
             make_snapshot("binance", "ETH/USDT", 3500.0, -7.0, 9_000_000.0),
@@ -7059,7 +7063,15 @@ pub(super) mod tests {
 
         let client = OctobotClient::new(&server.uri(), None, 10.0);
         let availability = crate::trading::ensure_sell_balance_available(
-            &client, &state, "binance", "ETH", "ETH/USDT", false,
+            &client,
+            &state,
+            "binance",
+            "ETH",
+            "ETH/USDT",
+            &TradingConfig {
+                strict_exchange_selection: false,
+                ..TradingConfig::default()
+            },
         )
         .await;
 
@@ -7104,6 +7116,7 @@ pub(super) mod tests {
                     },
                 )]),
             )]),
+            ..OctobotPortfolio::default()
         };
         let exchanges = vec![
             OctobotExchange {
@@ -7171,6 +7184,7 @@ pub(super) mod tests {
                     )]),
                 ),
             ]),
+            ..OctobotPortfolio::default()
         };
         let exchanges = vec![
             OctobotExchange {
@@ -7289,6 +7303,7 @@ pub(super) mod tests {
                     },
                 )]),
             )]),
+            ..OctobotPortfolio::default()
         };
 
         let max_buy =
@@ -7319,6 +7334,7 @@ pub(super) mod tests {
                     },
                 )]),
             )]),
+            ..OctobotPortfolio::default()
         };
 
         let max_buy =
@@ -7344,6 +7360,7 @@ pub(super) mod tests {
                     },
                 )]),
             )]),
+            ..OctobotPortfolio::default()
         };
 
         let max_buy =

@@ -348,14 +348,18 @@ fn held(holdings: &OctobotPortfolio, (exchange, coin): &(String, String)) -> Opt
 
 /// At the start of a cycle: read the holdings again if an order waits for it,
 /// and warn about every wait that this does not end.
-pub(super) async fn read_holdings_again(octobot: &OctobotClient, state: &SharedTradingState) {
+pub(super) async fn read_holdings_again(
+    octobot: &OctobotClient,
+    state: &SharedTradingState,
+    config: &TradingConfig,
+) {
     if state.0.lock().await.order_hold.waiting().is_empty() {
         return;
     }
     let reading = async {
         // Without this OctoBot answers from its memory.
         octobot.refresh_portfolio().await?;
-        let holdings = octobot.get_portfolio().await?;
+        let holdings = holdings::read(octobot, state, config).await?;
         Ok::<_, String>((holdings, octobot.get_open_orders().await?))
     }
     .await;
@@ -363,7 +367,6 @@ pub(super) async fn read_holdings_again(octobot: &OctobotClient, state: &SharedT
     match reading {
         Ok((holdings, open_orders)) => {
             current.order_hold.read(&holdings, &open_orders);
-            current.current_portfolio = Some(holdings);
         }
         Err(error) => current.order_hold.not_read(error),
     }

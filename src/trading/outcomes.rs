@@ -42,6 +42,9 @@ pub struct TradeMarkout {
     /// How the intent travelled to the point of being sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<ExecutionPath>,
+    /// What the holdings behind the decision missed, if anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holdings: Option<String>,
 }
 
 /// Execution-path measurements of one intent.
@@ -77,6 +80,7 @@ impl Default for TradeMarkout {
             gate_percentile: None,
             gate_reason: None,
             path: None,
+            holdings: None,
         }
     }
 }
