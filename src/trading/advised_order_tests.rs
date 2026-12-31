@@ -2055,3 +2055,158 @@ async fn good_readings_change_no_order() {
     );
     assert!(!log.contains("Buy dropped"), "{log}");
 }
+
+// -- a venue that is gone although the refresh ended well -------------------
+
+/// What OctoBot lists while binance is gone: the other venue alone, or binance
+/// without any amount.
+fn without_binance() -> [Value; 2] {
+    let empty = [("binance", "TOP", 0.0, 0.0), ("binance", "USDT", 0.0, 0.0)];
+    [book(&[FAR_CASH]), book(&[FAR_CASH, empty[0], empty[1]])]
+}
+
+/// OctoBot can report a good refresh and no longer list a venue. That is no
+/// reading of the venue: it settles neither a sale nor a purchase there,
+/// however often it comes.
+#[tokio::test]
+async fn a_venue_that_is_gone_settles_no_order() {
+    let cases = ["sell", "buy"].map(|side| without_binance().map(|gone| (side, gone)));
+    for (side, gone) in cases.into_iter().flatten() {
+        let world = World::with(all(Answer::hold()), trend_overlay).await;
+        let here = holding("TOP", 0.6, 60.0);
+        world.set_portfolio(here.clone());
+        world.evaluate().await;
+        if side == "sell" {
+            world.set_trend("TOP", false).await;
+        } else {
+            world.script().answers = wants(QUIET);
+        }
+        let cycle = async || {
+            world.evaluate().await;
+            if side == "sell" {
+                world.order_trend(world.plan_trend().await).await;
+            }
+            world.orders().await.len()
+        };
+        assert_eq!(cycle().await, 1, "{side}: {}", world.log().await);
+
+        world.set_portfolio(gone);
+        for _ in 0..3 {
+            assert_eq!(cycle().await, 1, "{side}: {}", world.log().await);
+            let waiting = waiting_orders(&world).await;
+            assert_eq!(waiting.len(), 1, "{side}");
+            let reason = &waiting[0].reason;
+            assert!(reason.ends_with("do not list the venue"), "{reason}");
+        }
+
+        // Listed again and unchanged: from here two readings are needed.
+        world.set_portfolio(here);
+        assert_eq!(cycle().await, 1, "{side}: {}", world.log().await);
+        assert_eq!(cycle().await, 2, "{side}: {}", world.log().await);
+    }
+}
+
+/// The venue is gone when the holdings are read right before a purchase.
+/// Nothing is bought there, because its cash is not known, and no coin that
+/// was held there is bought on another venue.
+#[tokio::test]
+async fn nothing_is_bought_on_a_venue_that_is_gone() {
+    let world = World::with(wants(QUIET), unhurried).await;
+    let refused = async || {
+        let log = world.log().await;
+        assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
+        log.matches("USDT balance unavailable after portfolio refresh")
+            .count()
+    };
+    world.when_asked(|script| script.portfolio = book(&[FAR_CASH]));
+    world.evaluate().await;
+    assert_eq!(refused().await, 1, "advised");
+    world.review_buys(QUIET, 10.0).await;
+    assert_eq!(refused().await, 2, "chosen by a review");
+    world.script().answers = all(Answer::hold());
+    world.state.0.lock().await.pending_override = Some(operator_buys_top());
+    world.evaluate().await;
+    assert_eq!(refused().await, 3, "an operator's");
+
+    let world = World::with(wants(TOP), unhurried).await;
+    world.set_portfolio(book(&[CASH, FAR_CASH, ("bitget", "TOP", 0.4, 40.0)]));
+    world.when_asked(|script| script.portfolio = book(&[CASH]));
+    world.evaluate().await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
+    assert!(log.contains("Buy dropped by the holdings read just now: TOP was held on bitget"));
+}
+
+/// A venue that is gone looks like a sale of everything on it. The trend rule
+/// books none: no record begins, moves on or ends with it.
+#[tokio::test]
+async fn a_venue_that_is_gone_changes_no_trend_record() {
+    let world = World::with(all(Answer::hold()), trend_overlay).await;
+    let record = async || {
+        let current = world.state.0.lock().await;
+        json!(current.regime_overlay.assets["TOP"].exit)
+    };
+    let here = holding("TOP", 0.6, 60.0);
+    world.set_portfolio(here.clone());
+    world.evaluate().await;
+    world.set_trend("TOP", false).await;
+    for gone in without_binance() {
+        world.set_portfolio(gone);
+        world.evaluate().await;
+        assert!(world.plan_trend().await.is_empty());
+        assert_eq!(record().await, Value::Null);
+    }
+
+    // The first of two stages is sold, then the venue is gone.
+    world.set_portfolio(here);
+    world.evaluate().await;
+    world.order_trend(world.plan_trend().await).await;
+    let sold = record().await;
+    assert_eq!(sold["pre_exit_quantity"], 0.6);
+    assert_eq!(sold["exit_orders"], 1);
+    let [unlisted, empty] = without_binance();
+    for (up, gone) in [
+        (false, unlisted.clone()),
+        (false, empty.clone()),
+        (true, unlisted),
+        (true, empty),
+    ] {
+        world.set_portfolio(gone);
+        world.evaluate().await;
+        world.set_trend("TOP", up).await;
+        world.order_trend(world.plan_trend().await).await;
+        assert_eq!(record().await, sold, "{up}");
+    }
+    assert_eq!(world.orders().await, ["sell TOP/USDT"]);
+
+    // Back with what the first stage left: what it sold is bought again.
+    world.set_portfolio(holding("TOP", 0.1, 10.0));
+    world.evaluate().await;
+    world.order_trend(world.plan_trend().await).await;
+    let log = world.log().await;
+    let orders = world.orders().await;
+    assert_eq!(orders, ["sell TOP/USDT", "buy TOP/USDT"], "{log}");
+    assert_eq!(world.order_sizes().await, [50.0, 25.0]);
+}
+
+/// Everything on a venue was sold. Its cash keeps it listed: the sale is seen
+/// and the next purchase there goes out.
+#[tokio::test]
+async fn a_venue_with_only_cash_left_stays_listed() {
+    let world = World::with(all(Answer::hold()), trend_overlay).await;
+    let cash = |amount: f64| ("binance", "USDT", amount, amount);
+    world.set_portfolio(book(&[FAR_CASH, cash(20.0), ("binance", "TOP", 0.4, 40.0)]));
+    world.evaluate().await;
+    world.set_trend("TOP", false).await;
+    world.order_trend(world.plan_trend().await).await;
+    world.set_portfolio(book(&[FAR_CASH, cash(60.0)]));
+    world.script().answers = wants(QUIET);
+    world.evaluate().await;
+    let log = world.log().await;
+    let orders = world.orders().await;
+    assert_eq!(orders, ["sell TOP/USDT", "buy QUIET/USDT"], "{log}");
+    assert_eq!(venue_warnings(&world).await, Vec::<String>::new());
+    let waiting = waiting_orders(&world).await;
+    assert_eq!(waiting.len(), 1, "only the purchase just sent");
+    assert_eq!(waiting[0].coin.as_deref(), Some("QUIET"));
+}

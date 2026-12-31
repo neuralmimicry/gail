@@ -287,9 +287,14 @@ impl TradingState {
     /// file remembers.
     fn holdings_read(
         &mut self,
-        read: OctobotPortfolio,
+        mut read: OctobotPortfolio,
         config: &TradingConfig,
     ) -> OctobotPortfolio {
+        // Without any amount, not even cash, a venue was not read.
+        read.exchange_currencies.retain(|_, currencies| {
+            let mut balances = currencies.values();
+            balances.any(|balance| positive(Some(balance.total)).is_some())
+        });
         let configured: BTreeSet<String> = self
             .config_overrides
             .as_ref()
@@ -551,6 +556,38 @@ mod tests {
         let unread = near().completed(None, &both);
         assert_eq!(unread.gaps.unread_venues, venues(&["far"]));
         assert!(unread.gaps.purchase_block("CCC").is_some());
+    }
+
+    /// Only cash is an amount as well. A venue that never had any is not
+    /// expected either.
+    #[test]
+    fn a_venue_without_any_amount_is_not_listed() {
+        let mut state = TradingState::new(10, 10);
+        let mut config = TradingConfig::default();
+        let far = |coins: f64, cash: f64| {
+            reading(&[
+                ("near", "USDT", 5.0, Some(5.0)),
+                ("far", "AAA", coins, Some(coins * 10.0)),
+                ("far", "USDT", cash, Some(cash)),
+            ])
+        };
+        let never = state.holdings_read(far(0.0, 0.0), &config);
+        assert_eq!(never.gaps.mark(), None);
+        assert_eq!(state.venues_read, venues(&["near"]));
+
+        for (coins, cash) in [(3.0, 1.0), (0.0, 31.0)] {
+            let listed = state.holdings_read(far(coins, cash), &config);
+            assert_eq!(listed.gaps.mark(), None);
+        }
+        let empty = state.holdings_read(far(0.0, 0.0), &config);
+        assert_eq!(empty.gaps.mark().as_deref(), Some("venue_missing"));
+        let last = &empty.gaps.missing_venues["far"].currencies;
+        assert_eq!(last["USDT"].total, 31.0);
+
+        // The account was emptied for good: no longer configured.
+        config.target_exchanges = vec!["near".to_string()];
+        let without = state.holdings_read(far(0.0, 0.0), &config);
+        assert_eq!(without.gaps.mark(), None);
     }
 
     #[test]
