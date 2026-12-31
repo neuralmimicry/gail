@@ -937,6 +937,8 @@ pub(super) async fn execute(
         ExecutionOutcome::NotExecuted
         | ExecutionOutcome::Uncertain
         | ExecutionOutcome::RejectedBelowVenueMinimum(_) => false,
+        // No attempt was made, so there is no retry delay either.
+        ExecutionOutcome::Held => return outcome,
     };
     {
         let mut current = state.0.lock().await;
@@ -2806,7 +2808,11 @@ mod tests {
             }));
         }
 
-        // The same exit again is a duplicate of a filled intent: never resent.
+        // The same exit again waits for the holdings. Without that it is a
+        // duplicate of a filled intent: never resent.
+        let outcome = execute(&client, &exit, &state, &config, None).await;
+        assert_eq!(outcome, ExecutionOutcome::Held);
+        state.0.lock().await.order_hold = Default::default();
         let outcome = execute(&client, &exit, &state, &config, None).await;
         assert!(
             matches!(outcome, ExecutionOutcome::NotExecuted),

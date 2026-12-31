@@ -161,6 +161,10 @@ pub struct OctobotOrderResult {
     pub amount: f64,
     pub price: Option<f64>,
     pub status: String,
+    /// OctoBot answered with the order's id. Otherwise an order that looks like
+    /// it was found among the orders or trades, which is no proof.
+    #[serde(default)]
+    pub acknowledged: bool,
 }
 
 /// OctoBot's refusal of an order below the venue's minimal order size: an
@@ -813,7 +817,16 @@ impl OctobotClient {
     }
 
     async fn get_optional_text(&self, path: &str, label: &str) -> Result<Option<String>, String> {
-        if self.should_skip("GET", path).await {
+        self.request_optional_text(path, label, true).await
+    }
+
+    async fn request_optional_text(
+        &self,
+        path: &str,
+        label: &str,
+        adaptive_backoff: bool,
+    ) -> Result<Option<String>, String> {
+        if adaptive_backoff && self.should_skip("GET", path).await {
             debug!(
                 "trading: skipping OctoBot {} at {} due to adaptive schema backoff",
                 label, path
@@ -944,10 +957,18 @@ impl OctobotClient {
     // Portfolio
     // -----------------------------------------------------------------------
 
+    /// The holdings, or an error if they could not be read.
+    ///
+    /// Every request is made, also right after it failed. Skipping one for a
+    /// while would return holdings without coins or without values, and an
+    /// order would be planned as if nothing were held.
     pub async fn get_portfolio(&self) -> Result<OctobotPortfolio, String> {
         // OctoBot builds differ: some expose `/api/portfolio`, others only the
         // HTML `/portfolio` page.
-        let api_portfolio = match self.get_optional_json("/api/portfolio", "portfolio").await {
+        let api_portfolio = match self
+            .request_optional_json("/api/portfolio", "portfolio", false)
+            .await
+        {
             Ok(body) => body,
             Err(err) if err.contains("parse failed") => {
                 warn!(
@@ -974,15 +995,16 @@ impl OctobotClient {
                 self.enrich_portfolio_total_from_history(&mut portfolio)
                     .await?;
             }
-            if !portfolio.currencies.is_empty() || portfolio.total_value_usd.is_some() {
+            if !portfolio.currencies.is_empty() {
                 return Ok(portfolio);
             }
         }
 
         if let Some(page) = self
-            .get_optional_text("/portfolio", "portfolio page")
+            .request_optional_text("/portfolio", "portfolio page", false)
             .await?
             && let Some(mut portfolio) = parse_portfolio_html(&page)
+            && !portfolio.currencies.is_empty()
         {
             if portfolio.total_value_usd.is_none() {
                 self.enrich_portfolio_total_from_history(&mut portfolio)
@@ -991,10 +1013,8 @@ impl OctobotClient {
             return Ok(portfolio);
         }
 
-        let mut portfolio = OctobotPortfolio::default();
-        self.enrich_portfolio_total_from_history(&mut portfolio)
-            .await?;
-        Ok(portfolio)
+        // OctoBot answers like this while it starts.
+        Err("OctoBot lists no holdings".to_string())
     }
 
     async fn enrich_portfolio_from_html(
@@ -1002,7 +1022,7 @@ impl OctobotClient {
         portfolio: &mut OctobotPortfolio,
     ) -> Result<(), String> {
         let Some(page) = self
-            .get_optional_text("/portfolio", "portfolio page enrichment")
+            .request_optional_text("/portfolio", "portfolio page enrichment", false)
             .await?
         else {
             return Ok(());
@@ -1054,9 +1074,10 @@ impl OctobotClient {
             return Ok(());
         }
         if let Some(body) = self
-            .get_optional_json(
+            .request_optional_json(
                 "/api/historical_portfolio_value?currency=USDT",
                 "historical portfolio",
+                false,
             )
             .await?
         {
@@ -2033,6 +2054,7 @@ impl OctobotClient {
                     } else {
                         order.status
                     },
+                    acknowledged: false,
                 });
             }
 
@@ -2063,6 +2085,7 @@ impl OctobotClient {
                     },
                     price: Some(trade.price),
                     status: "filled".to_string(),
+                    acknowledged: false,
                 });
             }
 
@@ -3324,6 +3347,7 @@ fn parse_order_result_object(
         amount,
         price,
         status,
+        acknowledged: true,
     })
 }
 

@@ -502,8 +502,11 @@ Every order (signal, regime overlay, maker grid, BGB float) is first checked aga
 - `config_overrides` — runtime-mutable subset of config
 - `last_error` — most recent error string
 - `state_restore_failure` — set when startup could not restore the state file (see below); cleared when an operator resumes trading
+- `order_hold` — orders that wait until the holdings show what an earlier order did (see below); in memory only, shown as `waiting_orders` in the trading status
 
 State is persisted to `data_path` (default `./data/trading_state.json`) after each evaluation, immediately after fills, before order submission when a lease is claimed, and on shutdown. It is restored at startup.
+
+**One order at a time.** After an order request Gail holds back further orders until the holdings show what it did: only those of the same coin on that venue if the answer was clear (accepted with an order id, or proven not created), every order on that venue if it was not (a timeout, an error, no id). At the start of the next cycle Gail has OctoBot read the holdings from the exchanges again. The wait ends when the coin's holding moved as ordered, or when a second reading, a full cycle later, shows no change, provided that no market order of the coin is open there. After an unclear answer the orders of other coins that waited go first, for at most two cycles, so that a coin the venue refuses every time does not keep the others waiting. Each cycle that does not end a wait logs one warning, and `waiting_orders` in `GET /v1/trading/status` lists the venue, the coin, the reason, since when, and the trend rule's sales that wait. After a restart every order waits for one such reading.
 
 **Fail-safe restore.** Only a missing state file means a fresh, unpaused start. If the file exists but cannot be read (after three attempts, to ride out brief shared-storage errors) or is not a valid trading state (corrupt, truncated, wrong shape), Gail does not start from empty state, because the next persist would overwrite the operator's pause, in-flight execution leases, paper/quant evidence and trade history. Instead it:
 

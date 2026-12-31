@@ -18,6 +18,13 @@ const TOP: &str = "TOP/USDT";
 /// A quieter market.
 const QUIET: &str = "QUIET/USDT";
 
+/// OctoBot asks the exchanges for the holdings.
+const REFRESH: &str = "POST /api/refresh_portfolio";
+/// OctoBot tells the holdings it knows.
+const HOLDINGS: &str = "GET /api/portfolio";
+/// An order. A server error leaves it open whether it was created.
+const ORDER: &str = "POST /api/orders";
+
 #[derive(Clone)]
 struct Answer {
     action: &'static str,
@@ -56,6 +63,22 @@ struct Script {
     answer_delay: Duration,
     /// Runs once, when an advisor is next asked about the market.
     when_asked: Option<Hook>,
+    /// OctoBot requests that end in a server error, as "METHOD path".
+    failing: HashSet<&'static str>,
+    /// The venue refuses every order of this market.
+    refused: Option<&'static str>,
+    /// OctoBot lists a new order but does not answer with its id.
+    unnamed: bool,
+    open_orders: Vec<Value>,
+}
+
+/// `body`, or a server error while OctoBot is to fail this request.
+fn answer(script: &Arc<Mutex<Script>>, request: &'static str, body: Value) -> ResponseTemplate {
+    if script.lock().unwrap().failing.contains(request) {
+        ResponseTemplate::new(500)
+    } else {
+        ResponseTemplate::new(200).set_body_json(body)
+    }
 }
 
 struct World {
@@ -113,7 +136,6 @@ async fn mount_octobot(server: &MockServer, script: &Arc<Mutex<Script>>) {
                 "symbols": symbols.clone()}]),
         ),
         ("/api/get_all_symbols/binance", symbols),
-        ("/api/orders", json!([])),
         ("/api/trades", json!([])),
     ] {
         Mock::given(method("GET"))
@@ -127,16 +149,18 @@ async fn mount_octobot(server: &MockServer, script: &Arc<Mutex<Script>>) {
         .respond_with(ResponseTemplate::new(200).set_body_string(page))
         .mount(server)
         .await;
+    let refresh = script.clone();
     Mock::given(method("POST"))
         .and(path("/api/refresh_portfolio"))
-        .respond_with(ResponseTemplate::new(200).set_body_json("Portfolio(s) refreshed"))
+        .respond_with(move |_: &Request| answer(&refresh, REFRESH, json!("Portfolio(s) refreshed")))
         .mount(server)
         .await;
     let portfolio = script.clone();
     Mock::given(method("GET"))
         .and(path("/api/portfolio"))
         .respond_with(move |_: &Request| {
-            ResponseTemplate::new(200).set_body_json(portfolio.lock().unwrap().portfolio.clone())
+            let holdings = portfolio.lock().unwrap().portfolio.clone();
+            answer(&portfolio, HOLDINGS, holdings)
         })
         .mount(server)
         .await;
@@ -157,12 +181,39 @@ async fn mount_octobot(server: &MockServer, script: &Arc<Mutex<Script>>) {
         })
         .mount(server)
         .await;
+    let order = script.clone();
     Mock::given(method("POST"))
         .and(path("/api/orders"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"id": "test-order", "status": "submitted"})),
-        )
+        .respond_with(move |request: &Request| {
+            {
+                let mut script = order.lock().unwrap();
+                let sent = String::from_utf8_lossy(&request.body).into_owned();
+                if script.refused.is_some_and(|symbol| sent.contains(symbol)) {
+                    return ResponseTemplate::new(400);
+                }
+                if script.unnamed {
+                    script.open_orders = vec![json!({
+                        "id": "listed", "exchange": "binance", "symbol": QUIET,
+                        "side": "buy", "type": "BUY MARKET", "amount": 2.5,
+                        "status": "open", "timestamp": now_ts()
+                    })];
+                    return ResponseTemplate::new(200).set_body_json(json!({"status": "queued"}));
+                }
+            }
+            answer(
+                &order,
+                ORDER,
+                json!({"id": "test-order", "status": "submitted"}),
+            )
+        })
+        .mount(server)
+        .await;
+    let open = script.clone();
+    Mock::given(method("GET"))
+        .and(path("/api/orders"))
+        .respond_with(move |_: &Request| {
+            ResponseTemplate::new(200).set_body_json(open.lock().unwrap().open_orders.clone())
+        })
         .mount(server)
         .await;
 }
@@ -247,6 +298,10 @@ impl World {
             answers,
             answer_delay: Duration::ZERO,
             when_asked: None,
+            failing: HashSet::new(),
+            refused: None,
+            unnamed: false,
+            open_orders: Vec::new(),
         }));
         let venue = MockServer::start().await;
         mount_octobot(&venue, &script).await;
@@ -387,6 +442,60 @@ impl World {
                 format!("{side} {symbol}")
             })
             .collect()
+    }
+
+    /// The size of each order OctoBot received, in USD.
+    async fn order_sizes(&self) -> Vec<f64> {
+        self.venue
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.method.as_str() == "POST")
+            .filter(|request| request.url.path() == "/api/orders")
+            .map(|request| request.body_json::<Value>().unwrap()["amount_usd"].clone())
+            .map(|size| size.as_f64().unwrap())
+            .collect()
+    }
+
+    /// The daily close of `asset` is above its mean, or not.
+    async fn set_trend(&self, asset: &str, up: bool) {
+        let signal = if up {
+            quantitative::regime::RegimeSignal::On
+        } else {
+            quantitative::regime::RegimeSignal::Off
+        };
+        let close = self
+            .script()
+            .prices
+            .get(format!("{asset}/USDT").as_str())
+            .copied();
+        self.state.0.lock().await.regime_overlay.apply_evaluation(
+            asset,
+            Some("binance".to_string()),
+            quantitative::regime::RegimeEvaluation {
+                signal,
+                as_of: Some(now_ts() - 3_600.0),
+                close,
+                completed_bars: 60,
+                ..Default::default()
+            },
+            None,
+            now_ts(),
+        );
+    }
+
+    /// The orders the trend overlay wants now.
+    async fn plan_trend(&self) -> Vec<TradeDecision> {
+        plan_portfolio_pruning_cycle(&self.config, &self.state, self.services(), false).await
+    }
+
+    /// Hand trend orders to the loop.
+    async fn order_trend(&self, planned: Vec<TradeDecision>) {
+        let kind = MaintenanceKind::Pruning {
+            signal_review: false,
+        };
+        self.finish_review(kind, planned).await;
     }
 
     async fn log(&self) -> String {
@@ -892,4 +1001,439 @@ async fn nothing_older_than_its_limit_reaches_an_order() {
             }
         }
     }
+}
+
+// -- no second order before the holdings show the first ---------------------
+
+const WAITS: &str = "Trade held until the next cycle";
+
+fn holdings(coins: &[(&str, f64, f64)]) -> Value {
+    let mut all = cash_only();
+    for (asset, amount, value_usd) in coins {
+        all[*asset] = holding(asset, *amount, *value_usd)[*asset].clone();
+    }
+    all
+}
+
+/// The trend rule may trade, and no other limit on repeated orders is left.
+fn trend_overlay(config: &mut TradingConfig) {
+    config.quantitative.regime_overlay = quantitative::regime::RegimeOverlayConfig {
+        enabled: true,
+        mode: quantitative::regime::RegimeOverlayMode::Live,
+        exit_order_max_usd: 50.0,
+        ..Default::default()
+    };
+    config.execution_lease_seconds = 0.0;
+    config.min_trade_interval_seconds = 0;
+}
+
+async fn waiting_orders(world: &World) -> Vec<order_hold::WaitingOrders> {
+    let current = world.state.0.lock().await;
+    current.status_snapshot(true).waiting_orders
+}
+
+/// The warnings about orders that wait.
+async fn warnings(world: &World) -> Vec<String> {
+    let current = world.state.0.lock().await;
+    let entries = current.activity_log.iter();
+    entries
+        .filter(|entry| entry.level == "warn" && entry.message.contains("rder"))
+        .filter(|entry| entry.message.contains(" since 20"))
+        .map(|entry| entry.message.clone())
+        .collect()
+}
+
+/// A clear purchase of one coin does not hold up the sale of another.
+#[tokio::test]
+async fn after_a_clear_order_only_its_own_coin_waits() {
+    let world = World::with(
+        all(Answer::new("strong_buy", QUIET, 0.9, 0.2)),
+        trend_overlay,
+    )
+    .await;
+    world.script().portfolio = holding("TOP", 0.4, 40.0);
+    world.evaluate().await;
+    world.set_trend("TOP", false).await;
+    world.order_trend(world.plan_trend().await).await;
+    let sent = ["buy QUIET/USDT", "sell TOP/USDT"];
+    assert_eq!(world.orders().await, sent, "{}", world.log().await);
+    assert!(waiting_orders(&world).await.iter().all(|w| !w.every_coin));
+
+    // The same coin again, while the holdings do not show the first purchase.
+    let again = review_choice(TradeAction::Buy, QUIET, 10.0, 0.0);
+    world
+        .finish_review(MaintenanceKind::Discovery, vec![again])
+        .await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await, sent, "{log}");
+    assert!(
+        log.contains(&format!(
+            "{WAITS}: buy binance/QUIET/USDT: the last buy of QUIET was answered and the holdings were not read again yet"
+        )),
+        "{log}"
+    );
+
+    world.script().portfolio = holding("QUIET", 2.5, 25.0);
+    world.script().answers = all(Answer::hold());
+    world.evaluate().await;
+    assert!(waiting_orders(&world).await.is_empty());
+    assert_eq!(warnings(&world).await, Vec::<String>::new());
+}
+
+/// An unclear purchase holds up the whole venue. The trend rule's sale waits
+/// there, and every cycle says so until the holdings are read.
+#[tokio::test]
+async fn after_an_unclear_order_the_venue_waits_and_every_cycle_says_so() {
+    let world = World::with(
+        all(Answer::new("strong_buy", QUIET, 0.9, 0.2)),
+        trend_overlay,
+    )
+    .await;
+    world.script().portfolio = holding("TOP", 0.4, 40.0);
+    world.script().failing.insert(ORDER);
+    world.evaluate().await;
+    world.script().answers = all(Answer::hold());
+    world.set_trend("TOP", false).await;
+    world.order_trend(world.plan_trend().await).await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await, ["buy QUIET/USDT"], "{log}");
+    assert!(
+        log.contains(&format!("{WAITS}: sell binance/TOP/USDT")),
+        "{log}"
+    );
+    let since = waiting_orders(&world).await[0].since;
+
+    for (cycle, broken) in [REFRESH, REFRESH, REFRESH, HOLDINGS]
+        .into_iter()
+        .enumerate()
+    {
+        world.script().failing = HashSet::from([broken]);
+        world.evaluate().await;
+        // Everything works again when the sale is due: too late.
+        world.script().failing.clear();
+        world.order_trend(world.plan_trend().await).await;
+        assert_eq!(world.orders().await, ["buy QUIET/USDT"]);
+
+        let warnings = warnings(&world).await;
+        assert_eq!(warnings.len(), cycle + 1, "{warnings:?}");
+        let last = &warnings[cycle];
+        assert!(
+            last.starts_with("Every order on binance waits (last order: QUIET) since 20")
+                && last.contains("the last buy of QUIET had no clear answer")
+                && last.contains("could not be read again: ")
+                && last.ends_with("the trend rule's sale of TOP is among them"),
+            "{last}"
+        );
+        let waiting = waiting_orders(&world).await;
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].exchange.as_deref(), Some("binance"));
+        assert_eq!(waiting[0].coin.as_deref(), Some("QUIET"));
+        assert!(waiting[0].every_coin && waiting[0].since == since);
+        assert_eq!(waiting[0].trend_sales, ["TOP"]);
+    }
+
+    world.script().portfolio = holdings(&[("TOP", 0.4, 40.0), ("QUIET", 2.5, 25.0)]);
+    world.evaluate().await;
+    world.order_trend(world.plan_trend().await).await;
+    assert_eq!(
+        world.orders().await,
+        ["buy QUIET/USDT", "sell TOP/USDT"],
+        "{}",
+        world.log().await
+    );
+    // The venue is free again. Only the first coin waits, for the sale.
+    let warnings = warnings(&world).await;
+    assert_eq!(warnings.len(), 5);
+    assert!(
+        warnings[4].starts_with("Orders of QUIET on binance wait since 20")
+            && warnings[4].ends_with("the orders that waited for it go first: TOP"),
+        "{}",
+        warnings[4]
+    );
+}
+
+/// The advisors want QUIET in every cycle and the venue refuses it every time.
+/// Advised orders come before the review of the trend rule, so QUIET is always
+/// tried first. The sale of TOP goes out in the third cycle at the latest, or
+/// in the fourth if the review runs only every second cycle.
+#[tokio::test]
+async fn a_coin_refused_every_time_does_not_keep_a_sale_waiting() {
+    let cases: [(&[usize], usize, &[usize]); 3] = [
+        (&[1, 2, 3, 4, 5, 6], 3, &[1, 4, 6]),
+        (&[1, 3, 5], 3, &[1, 4, 6]),
+        (&[2, 4, 6], 4, &[1, 5]),
+    ];
+    for (reviews, sale, tries) in cases {
+        let world = World::with(
+            all(Answer::new("strong_buy", QUIET, 0.9, 0.2)),
+            trend_overlay,
+        )
+        .await;
+        world.script().portfolio = holding("TOP", 0.4, 40.0);
+        world.script().refused = Some(QUIET);
+        let count = async |order: &str| {
+            let orders = world.orders().await;
+            orders.iter().filter(|sent| *sent == order).count()
+        };
+        let (mut tried, mut sold) = (Vec::new(), Vec::new());
+        for cycle in 1..=6 {
+            let before = count("buy QUIET/USDT").await;
+            world.evaluate().await;
+            if count("buy QUIET/USDT").await > before {
+                tried.push(cycle);
+            }
+            if !reviews.contains(&cycle) {
+                continue;
+            }
+            let before = count("sell TOP/USDT").await;
+            world.set_trend("TOP", false).await;
+            world.order_trend(world.plan_trend().await).await;
+            if count("sell TOP/USDT").await > before {
+                sold.push(cycle);
+                world.script().portfolio = cash_only();
+            }
+        }
+        let log = world.log().await;
+        assert_eq!(sold, [sale], "reviews {reviews:?}: {log}");
+        assert_eq!(tried, tries, "reviews {reviews:?}: {log}");
+    }
+}
+
+/// An order without an id that is then found in the list may be another one:
+/// the whole venue waits.
+#[tokio::test]
+async fn an_order_that_was_only_found_in_the_list_is_unclear() {
+    let world = World::with(
+        all(Answer::new("strong_buy", QUIET, 0.9, 0.2)),
+        trend_overlay,
+    )
+    .await;
+    world.script().portfolio = holding("TOP", 0.4, 40.0);
+    world.script().unnamed = true;
+    world.evaluate().await;
+    let log = world.log().await;
+    assert!(log.contains("id=listed"), "{log}");
+    world.set_trend("TOP", false).await;
+    world.order_trend(world.plan_trend().await).await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await, ["buy QUIET/USDT"], "{log}");
+    let waiting = waiting_orders(&world).await;
+    assert!(waiting.len() == 1 && waiting[0].every_coin, "{waiting:?}");
+    assert_eq!(waiting[0].trend_sales, ["TOP"]);
+}
+
+/// Without a request nothing is asked for and nothing waits.
+#[tokio::test]
+async fn without_a_request_nothing_changes() {
+    let world = World::new(all(Answer::hold())).await;
+    world.script().failing.insert(REFRESH);
+    world.evaluate().await;
+    world.evaluate().await;
+    let requests = world.venue.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.url.path() != "/api/refresh_portfolio")
+    );
+    // A failed refresh alone never stopped an order, and does not now.
+    world.script().answers = all(Answer::new("strong_buy", QUIET, 0.9, 0.2));
+    world.evaluate().await;
+    assert_eq!(world.orders().await, ["buy QUIET/USDT"]);
+}
+
+/// Two coins turn down and the answer to the first sale is lost. The second
+/// waits without the delay of a failed attempt, and is sized anew.
+#[tokio::test]
+async fn a_trend_sale_that_waited_is_planned_anew() {
+    let world = World::with(all(Answer::hold()), trend_overlay).await;
+    world.script().portfolio = holdings(&[("TOP", 0.4, 40.0), ("QUIET", 4.0, 40.0)]);
+    world.evaluate().await;
+    world.set_trend("TOP", false).await;
+    world.set_trend("QUIET", false).await;
+    let planned = world.plan_trend().await;
+    assert_eq!(planned.len(), 2, "{}", world.log().await);
+    let first = format!("sell {}", planned[0].symbol);
+    let second = format!("sell {}", planned[1].symbol);
+    world.script().failing.insert(ORDER);
+    world.order_trend(planned.clone()).await;
+    assert_eq!(world.orders().await, [first.clone()]);
+
+    // The first was filled after all, and part of the second coin is gone.
+    world.script().failing.clear();
+    world.script().portfolio = if planned[0].symbol == TOP {
+        holdings(&[("QUIET", 3.0, 30.0)])
+    } else {
+        holdings(&[("TOP", 0.3, 30.0)])
+    };
+    world.evaluate().await;
+    // What was planned on the older holdings stays out.
+    world.order_trend(planned).await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await, [first.clone()], "{log}");
+    assert!(log.contains("it was planned before the holdings were read again"));
+    world.order_trend(world.plan_trend().await).await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await, [first, second], "{log}");
+    assert!(world.order_sizes().await[1] <= 30.0, "today's holding");
+}
+
+/// The case behind the rule. A repurchase is filled but its answer is lost.
+/// The holdings cannot be read when the next one is planned, and can be read
+/// again when it is ordered: the plan would buy the same coins twice.
+#[tokio::test]
+async fn a_filled_repurchase_is_not_repeated_from_old_holdings() {
+    let world = World::with(all(Answer::hold()), trend_overlay).await;
+    let retry_delay_over = async || {
+        let mut current = world.state.0.lock().await;
+        current.regime_overlay.record_attempt("TOP", true, 0.0);
+    };
+    world.script().portfolio = holding("TOP", 0.2, 20.0);
+    world.evaluate().await;
+    world.set_trend("TOP", false).await;
+    world.order_trend(world.plan_trend().await).await;
+    assert_eq!(world.orders().await, ["sell TOP/USDT"]);
+    world.script().portfolio = cash_only();
+    world.evaluate().await;
+
+    world.set_trend("TOP", true).await;
+    world.script().failing.insert(ORDER);
+    world.order_trend(world.plan_trend().await).await;
+    let sent = ["sell TOP/USDT", "buy TOP/USDT"];
+    assert_eq!(world.orders().await, sent, "{}", world.log().await);
+
+    world.script().portfolio = holding("TOP", 0.2, 20.0);
+    world.script().failing = HashSet::from([HOLDINGS]);
+    world.evaluate().await;
+    retry_delay_over().await;
+    let planned = world.plan_trend().await;
+    assert_eq!(planned.len(), 1, "the old holdings still call for it");
+    world.script().failing.clear();
+    world.order_trend(planned).await;
+    assert_eq!(world.orders().await, sent, "{}", world.log().await);
+
+    // Read again, the coins are there and nothing is left to buy.
+    world.evaluate().await;
+    retry_delay_over().await;
+    assert!(world.plan_trend().await.is_empty());
+}
+
+/// The first order was never created. What waited for it goes after a full
+/// cycle without a change.
+#[tokio::test]
+async fn an_order_never_created_holds_up_the_next_one_for_a_full_cycle() {
+    let world = World::with(all(Answer::hold()), trend_overlay).await;
+    world.script().portfolio = holdings(&[("TOP", 0.4, 40.0), ("QUIET", 4.0, 40.0)]);
+    world.evaluate().await;
+    world.set_trend("TOP", false).await;
+    world.set_trend("QUIET", false).await;
+    world.script().failing.insert(ORDER);
+    world.order_trend(world.plan_trend().await).await;
+    world.script().failing.clear();
+    // The first new reading may simply be too early.
+    world.evaluate().await;
+    world.order_trend(world.plan_trend().await).await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await.len(), 1, "{log}");
+    let warnings = warnings(&world).await;
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("the new holdings do not show it yet"));
+    // The second one is a full cycle later.
+    world.evaluate().await;
+    world.order_trend(world.plan_trend().await).await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await.len(), 2, "{log}");
+}
+
+/// A restart forgets the holdings and what was ordered. The first reading is
+/// a new one, no order goes out before it, and nothing is saved for this.
+#[tokio::test]
+async fn after_a_restart_the_first_order_waits_for_a_new_reading() {
+    let mut world = World::new(all(Answer::new("strong_buy", QUIET, 0.9, 0.2))).await;
+    let data_path = PathBuf::from(&world.config.data_path);
+    world.script().failing.insert(ORDER);
+    world.evaluate().await;
+    assert_eq!(world.orders().await, ["buy QUIET/USDT"]);
+    world.state.persist(&data_path).await;
+    let saved = std::fs::read_to_string(&data_path).unwrap();
+    for name in ["order_hold", "waiting_orders", "holdings_reading"] {
+        assert!(!saved.contains(name), "{name}");
+    }
+
+    world.state = SharedTradingState::new(1_000, 100);
+    world.state.restore(&data_path).await;
+    assert!(world.state.0.lock().await.current_portfolio.is_none());
+    world.script().answers = all(Answer::new("strong_buy", TOP, 0.9, 0.2));
+    world.script().failing = HashSet::from([REFRESH]);
+    world.evaluate().await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await, ["buy QUIET/USDT"], "{log}");
+    assert!(log.contains(WAITS), "{log}");
+    let warnings = warnings(&world).await;
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].starts_with("Every order waits since 20"));
+
+    world.script().failing.clear();
+    world.evaluate().await;
+    let log = world.log().await;
+    assert_eq!(
+        world.orders().await,
+        ["buy QUIET/USDT", "buy TOP/USDT"],
+        "{log}"
+    );
+}
+
+/// Mixed rounds of advice, alone and after an earlier request on the venue:
+/// the rule may delay the same order, never add or enlarge one.
+#[tokio::test]
+async fn the_rule_only_holds_orders_back() {
+    let vote = |action, target| Answer::new(action, target, 0.9, 0.2);
+    let (top, quiet) = (vote("strong_buy", TOP), vote("strong_buy", QUIET));
+    let sell = vote("strong_sell", TOP);
+    let rounds = [
+        all(top.clone()),
+        all(quiet.clone()),
+        all(sell.clone()),
+        [top.clone(), top.clone(), quiet.clone()],
+        [top.clone(), quiet.clone(), Answer::hold()],
+        [quiet.clone(), quiet.clone(), sell.clone()],
+        [sell.clone(), sell.clone(), quiet.clone()],
+        all(Answer::hold()),
+    ];
+    let start = async |answers: &[Answer; 3]| {
+        let world = World::new(answers.clone()).await;
+        world.script().portfolio = holding("TOP", 0.5, 50.0);
+        world
+    };
+    let sent = async |world: &World| (world.orders().await, world.order_sizes().await);
+    let mut ordered = 0;
+    for (number, answers) in rounds.iter().enumerate() {
+        let free = start(answers).await;
+        free.evaluate().await;
+        let expected = sent(&free).await;
+        ordered += expected.0.len();
+
+        for clear in [true, false] {
+            let world = start(answers).await;
+            {
+                let mut current = world.state.0.lock().await;
+                let hold = &mut current.order_hold;
+                hold.requested("binance", "BTC/USDT", "sell", None);
+                if clear {
+                    hold.answered("binance", "BTC/USDT");
+                }
+            }
+            world.evaluate().await;
+            if !clear {
+                assert_eq!(world.orders().await, Vec::<String>::new(), "round {number}");
+                world.evaluate().await;
+            }
+            let log = world.log().await;
+            assert_eq!(
+                sent(&world).await,
+                expected,
+                "round {number}, {clear}: {log}"
+            );
+        }
+    }
+    assert!(ordered >= 3, "rounds that order: {ordered}");
 }

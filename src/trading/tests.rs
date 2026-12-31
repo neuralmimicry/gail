@@ -4890,6 +4890,9 @@ pub(super) mod tests {
             ),
             "restart must preserve qualification before testing deduplication"
         );
+        // The order after a restart waits for the holdings. That is tested
+        // elsewhere; here the intent guard has to stop it alone.
+        restarted.0.lock().await.order_hold = Default::default();
         super::super::execute_if_warranted(&client, &decision, &restarted, &config, None).await;
         assert_eq!(restarted.0.lock().await.trade_count, 1);
         assert!(

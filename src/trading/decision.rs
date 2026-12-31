@@ -78,6 +78,10 @@ pub struct TradeDecision {
     /// per-trade edge; see `execute_if_warranted` for the gates they skip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regime_overlay: Option<RegimeOverlayIntent>,
+    /// The reading of the holdings it was planned on
+    /// ([`OrderHold`](super::order_hold::OrderHold)).
+    #[serde(skip)]
+    pub holdings_reading: u64,
 }
 
 /// Why the regime overlay produced a decision, carried into execution, logs
@@ -131,6 +135,7 @@ impl TradeDecision {
             holding_horizon_seconds: None,
             portfolio_target_weight: None,
             regime_overlay: None,
+            holdings_reading: 0,
         }
     }
 }
@@ -197,7 +202,10 @@ impl DecisionEngine {
         config: &TradingConfig,
     ) -> TradeDecision {
         match state.pending_override {
-            Some(ref ov) => self.apply_override(ov, config),
+            Some(ref ov) => TradeDecision {
+                holdings_reading: state.order_hold.reading(),
+                ..self.apply_override(ov, config)
+            },
             None => self.decide_market(fuzzy, consensus, best_market, state, config),
         }
     }
@@ -490,6 +498,7 @@ impl DecisionEngine {
             holding_horizon_seconds,
             portfolio_target_weight,
             regime_overlay: None,
+            holdings_reading: state.order_hold.reading(),
         }
     }
 
@@ -537,6 +546,7 @@ impl DecisionEngine {
             holding_horizon_seconds: None,
             portfolio_target_weight: None,
             regime_overlay: None,
+            holdings_reading: 0,
         }
     }
 }

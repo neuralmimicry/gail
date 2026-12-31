@@ -27,6 +27,7 @@ pub mod maker_grid;
 pub mod market_sampler;
 pub mod observation;
 pub mod octobot;
+pub mod order_hold;
 pub mod outcomes;
 pub mod qualification;
 pub mod quant;
@@ -1120,6 +1121,7 @@ async fn run_single_evaluation(
     let eval_start = now_ts();
     debug!("trading: starting evaluation cycle");
     state.log_info("eval", "Starting evaluation cycle").await;
+    order_hold::read_holdings_again(octobot, state).await;
 
     // --- 1. Fetch market data from OctoBot ---
     let (target_exchanges, target_currencies) = resolve_target_market_filters(config, state).await;
@@ -3119,10 +3121,15 @@ async fn plan_portfolio_pruning_cycle(
         decisions.extend(plan_signal_pruning(config, state, services, &overlay_managed).await);
     }
     if config.quantitative.regime_overlay.enabled {
+        // Asked before the holdings, so that it is never newer than they are.
+        let holdings_reading = state.0.lock().await.order_hold.reading();
         let Some(portfolio) = load_current_portfolio_snapshot(state, octobot).await else {
             return decisions;
         };
-        let overlay = regime_overlay::plan_decisions(config, state, octobot, &portfolio).await;
+        let mut overlay = regime_overlay::plan_decisions(config, state, octobot, &portfolio).await;
+        for planned in &mut overlay {
+            planned.holdings_reading = holdings_reading;
+        }
         // The overlay owns the exit of an `off` asset; never sell it twice.
         decisions.retain(|decision| {
             !overlay.iter().any(|planned| {
@@ -4996,6 +5003,9 @@ pub(crate) enum ExecutionOutcome {
     /// The order failed or its acknowledgement was lost; the intent lease is
     /// retained until expiry.
     Uncertain,
+    /// It waits until the holdings show what an earlier order did
+    /// ([`order_hold`]). Nothing was sent; the next cycle plans it anew.
+    Held,
     /// The order is below the venue's minimal order size and was not
     /// created: OctoBot refused it, or Gail's venue order rules held it
     /// before OctoBot was called (`checked_by: "gail"`). The intent lease
@@ -6000,6 +6010,31 @@ async fn execute_with_gate_record(
             )
             .await;
     }
+    let waits = state.0.lock().await.order_hold.check(
+        &execution_exchange,
+        &decision.symbol,
+        decision.holdings_reading,
+        side == "sell" && overlay_intent.is_some(),
+    );
+    if let Some(reason) = waits {
+        state
+            .log_skip(
+                "info",
+                "execute",
+                format!(
+                    "Trade held until the next cycle: {side} {}/{}: {reason}",
+                    execution_exchange, decision.symbol
+                ),
+                json!({
+                    "exchange": execution_exchange,
+                    "symbol": decision.symbol,
+                    "side": side,
+                    "source": source,
+                }),
+            )
+            .await;
+        return ExecutionOutcome::Held;
+    }
     if let Err(reason) =
         claim_execution_intent(state, &intent_key, config, decision.override_applied).await
     {
@@ -6134,6 +6169,16 @@ async fn execute_with_gate_record(
         return ExecutionOutcome::NotExecuted;
     }
 
+    {
+        let mut current = state.0.lock().await;
+        let current = &mut *current;
+        current.order_hold.requested(
+            &execution_exchange,
+            &decision.symbol,
+            side,
+            current.current_portfolio.as_ref(),
+        );
+    }
     let result = octobot
         .place_order_at(
             &execution_exchange,
@@ -6143,6 +6188,17 @@ async fn execute_with_gate_record(
             execution_reference_price,
         )
         .await;
+    let clear = match &result {
+        Ok(order) => order.acknowledged,
+        Err(OrderPlacementError::BelowVenueMinimum(_)) => true,
+        Err(OrderPlacementError::Failed(_)) => false,
+    };
+    if clear {
+        let mut current = state.0.lock().await;
+        current
+            .order_hold
+            .answered(&execution_exchange, &decision.symbol);
+    }
 
     match result {
         Ok(order) => {

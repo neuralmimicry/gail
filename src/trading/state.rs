@@ -325,6 +325,9 @@ pub struct TradingStatusSnapshot {
     /// why trading is paused and where the damaged file was moved.
     #[serde(default)]
     pub state_restore_failure: Option<StateRestoreFailure>,
+    /// Orders that wait until the holdings show what an earlier one did.
+    #[serde(default)]
+    pub waiting_orders: Vec<super::order_hold::WaitingOrders>,
 }
 
 // ---------------------------------------------------------------------------
@@ -453,6 +456,10 @@ pub struct TradingState {
     /// Runtime-only.
     #[serde(skip)]
     pub asset_exclusions: Option<Arc<AssetExclusions>>,
+    /// Orders that wait until the holdings show what an earlier one did.
+    /// Runtime-only: after a restart every order waits for one new reading.
+    #[serde(skip)]
+    pub order_hold: super::order_hold::OrderHold,
 }
 
 impl TradingState {
@@ -526,6 +533,7 @@ impl TradingState {
             reversal: Default::default(),
             unmoved_unreadable_state: None,
             asset_exclusions: None,
+            order_hold: Default::default(),
         }
     }
 
@@ -740,6 +748,7 @@ impl TradingState {
                 .map(|_| self.llm_risk_overlay.risk_score),
             llm_risk_overlay_veto: self.llm_risk_overlay.veto,
             state_restore_failure: self.state_restore_failure.clone(),
+            waiting_orders: self.order_hold.waiting(),
         }
     }
 
@@ -964,6 +973,7 @@ impl SharedTradingState {
     /// silently dropping the operator's pause, in-flight execution leases,
     /// paper/quant evidence and trade history.
     pub async fn restore(&self, path: &Path) -> StateRestoreOutcome {
+        self.0.lock().await.order_hold = super::order_hold::OrderHold::after_restart();
         let raw = match read_state_file(path).await {
             Ok(Some(raw)) => raw,
             Ok(None) => {
@@ -1039,6 +1049,7 @@ impl SharedTradingState {
             // Never saved.
             unmoved_unreadable_state: _,
             asset_exclusions: _,
+            order_hold: _,
         } = restored;
 
         let mut state = self.0.lock().await;
