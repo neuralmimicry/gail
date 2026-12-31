@@ -7004,26 +7004,40 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn octobot_client_refresh_portfolio_surfaces_http_error() {
-        let server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path("/api/refresh_portfolio"))
-            .respond_with(ResponseTemplate::new(500).set_body_json(json!({
-                "message": "No portfolio to refresh"
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let client = OctobotClient::new(&server.uri(), None, 10.0);
-        let err = client
-            .refresh_portfolio()
-            .await
-            .expect_err("refresh_portfolio should fail");
-        assert!(err.contains("refresh portfolio failed"));
-        assert!(err.contains("No portfolio to refresh"));
-        server.verify().await;
+    async fn octobot_client_refresh_portfolio_names_only_the_kind_of_error() {
+        let body = json!({ "message": "account 4711, signature=abc" });
+        let answers = [
+            (
+                ResponseTemplate::new(500).set_body_json(body),
+                10.0,
+                "HTTP 500",
+            ),
+            (
+                ResponseTemplate::new(503).set_body_string("<p>signature=abc</p>"),
+                10.0,
+                "HTTP 503",
+            ),
+            (
+                ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(20)),
+                0.5,
+                "timeout",
+            ),
+        ];
+        for (answer, timeout_seconds, kind) in answers {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/refresh_portfolio"))
+                .respond_with(answer)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = OctobotClient::new(&server.uri(), None, timeout_seconds);
+            assert_eq!(client.refresh_portfolio().await, Err(kind.to_string()));
+            server.verify().await;
+        }
+        let nobody = OctobotClient::new("http://127.0.0.1:9", None, 10.0);
+        let error = nobody.refresh_portfolio().await;
+        assert_eq!(error, Err("no connection".to_string()));
     }
 
     #[tokio::test]

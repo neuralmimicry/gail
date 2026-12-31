@@ -24,6 +24,8 @@ const REFRESH: &str = "POST /api/refresh_portfolio";
 const HOLDINGS: &str = "GET /api/portfolio";
 /// An order. A server error leaves it open whether it was created.
 const ORDER: &str = "POST /api/orders";
+/// The orders that are open now.
+const OPEN_ORDERS: &str = "GET /api/orders";
 /// OctoBot's page with the value of each coin.
 const PAGE: &str = "GET /portfolio";
 
@@ -76,10 +78,13 @@ struct Script {
     page: Option<String>,
 }
 
+/// What a server error says. It must not reach the trading status.
+const DETAILS: &str = "account 4711, signature=abc";
+
 /// `body`, or a server error while OctoBot is to fail this request.
 fn answer(script: &Arc<Mutex<Script>>, request: &'static str, body: Value) -> ResponseTemplate {
     if script.lock().unwrap().failing.contains(request) {
-        ResponseTemplate::new(500)
+        ResponseTemplate::new(500).set_body_string(DETAILS)
     } else {
         ResponseTemplate::new(200).set_body_json(body)
     }
@@ -229,7 +234,8 @@ async fn mount_octobot(server: &MockServer, script: &Arc<Mutex<Script>>) {
     Mock::given(method("GET"))
         .and(path("/api/orders"))
         .respond_with(move |_: &Request| {
-            ResponseTemplate::new(200).set_body_json(open.lock().unwrap().open_orders.clone())
+            let orders = open.lock().unwrap().open_orders.clone();
+            answer(&open, OPEN_ORDERS, json!(orders))
         })
         .mount(server)
         .await;
@@ -1121,10 +1127,13 @@ async fn after_an_unclear_order_the_venue_waits_and_every_cycle_says_so() {
     );
     let since = waiting_orders(&world).await[0].since;
 
-    for (cycle, broken) in [REFRESH, REFRESH, REFRESH, HOLDINGS]
-        .into_iter()
-        .enumerate()
-    {
+    let broken = [
+        (REFRESH, "OctoBot's refresh failed: HTTP 500;"),
+        (REFRESH, "OctoBot's refresh failed: HTTP 500;"),
+        (HOLDINGS, "OctoBot gave no holdings;"),
+        (OPEN_ORDERS, "OctoBot gave no list of open orders;"),
+    ];
+    for (cycle, (broken, kind)) in broken.into_iter().enumerate() {
         world.script().failing = HashSet::from([broken]);
         world.evaluate().await;
         // Everything works again when the sale is due: too late.
@@ -1138,7 +1147,7 @@ async fn after_an_unclear_order_the_venue_waits_and_every_cycle_says_so() {
         assert!(
             last.starts_with("Every order on binance waits (last order: QUIET) since 20")
                 && last.contains("the last buy of QUIET had no clear answer")
-                && last.contains("could not be read again: ")
+                && last.contains(&format!("could not be read again: {kind}"))
                 && last.ends_with("the trend rule's sale of TOP is among them"),
             "{last}"
         );
@@ -1148,6 +1157,7 @@ async fn after_an_unclear_order_the_venue_waits_and_every_cycle_says_so() {
         assert_eq!(waiting[0].coin.as_deref(), Some("QUIET"));
         assert!(waiting[0].every_coin && waiting[0].since == since);
         assert_eq!(waiting[0].trend_sales, ["TOP"]);
+        assert!(!json!(waiting).to_string().contains(DETAILS));
     }
 
     world.script().portfolio = holdings(&[("TOP", 0.4, 40.0), ("QUIET", 2.5, 25.0)]);
@@ -1240,23 +1250,24 @@ async fn an_order_that_was_only_found_in_the_list_is_unclear() {
     assert_eq!(waiting[0].trend_sales, ["TOP"]);
 }
 
-/// Without a request nothing is asked for and nothing waits.
+/// Without a request nothing waits. The holdings are read from the exchanges
+/// once in each cycle, and if that fails no order waits for it either.
 #[tokio::test]
-async fn without_a_request_nothing_changes() {
+async fn without_a_request_nothing_waits() {
     let world = World::new(all(Answer::hold())).await;
-    world.script().failing.insert(REFRESH);
-    world.evaluate().await;
-    world.evaluate().await;
-    let requests = world.venue.received_requests().await.unwrap();
-    assert!(
-        requests
+    for cycle in 1..=3 {
+        if cycle == 3 {
+            world.script().failing.insert(REFRESH);
+        }
+        world.evaluate().await;
+        let requests = world.venue.received_requests().await.unwrap();
+        let refreshes = requests
             .iter()
-            .all(|request| request.url.path() != "/api/refresh_portfolio")
-    );
-    // A failed refresh alone never stopped an order, and does not now.
-    world.script().answers = all(Answer::new("strong_buy", QUIET, 0.9, 0.2));
-    world.evaluate().await;
-    assert_eq!(world.orders().await, ["buy QUIET/USDT"]);
+            .filter(|request| request.url.path() == "/api/refresh_portfolio");
+        assert_eq!(refreshes.count(), cycle);
+        assert!(waiting_orders(&world).await.is_empty());
+        assert_eq!(warnings(&world).await, Vec::<String>::new());
+    }
 }
 
 /// Two coins turn down and the answer to the first sale is lost. The second
@@ -1403,6 +1414,8 @@ async fn after_a_restart_the_first_order_waits_for_a_new_reading() {
     assert!(world.state.0.lock().await.current_portfolio.is_none());
     world.script().answers = all(Answer::new("strong_buy", TOP, 0.9, 0.2));
     world.script().failing = HashSet::from([REFRESH]);
+    // Everything works again when the purchase is due: too late.
+    world.when_asked(|script| script.failing.clear());
     world.evaluate().await;
     let log = world.log().await;
     assert_eq!(world.orders().await, ["buy QUIET/USDT"], "{log}");
@@ -1411,7 +1424,6 @@ async fn after_a_restart_the_first_order_waits_for_a_new_reading() {
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].starts_with("Every order waits since 20"));
 
-    world.script().failing.clear();
     world.evaluate().await;
     let log = world.log().await;
     assert_eq!(
@@ -2209,4 +2221,197 @@ async fn a_venue_with_only_cash_left_stays_listed() {
     let waiting = waiting_orders(&world).await;
     assert_eq!(waiting.len(), 1, "only the purchase just sent");
     assert_eq!(waiting[0].coin.as_deref(), Some("QUIET"));
+}
+
+// -- a refresh that fails while OctoBot goes on listing the old amounts ------
+
+const NOT_REFRESHED: &str = "HTTP 500";
+
+/// The refresh fails and OctoBot still lists the holdings it had. Whoever
+/// wants a purchase, live or on paper, it does not go out, and it goes out in
+/// the next cycle if the refresh works again.
+#[tokio::test]
+async fn nothing_is_bought_if_the_refresh_before_it_fails() {
+    for kind in [
+        "advised",
+        "on paper",
+        "quantitative",
+        "reviewed",
+        "operator",
+        "trend",
+    ] {
+        let live = kind != "on paper";
+        let world = World::with(all(Answer::hold()), |config| {
+            trend_overlay(config);
+            config.live_execution_enabled = live;
+            config.live_execution_auto_gate_enabled = live;
+        })
+        .await;
+        world.set_portfolio(holding("TOP", 0.2, 20.0));
+        world.evaluate().await;
+        if kind == "trend" {
+            world.set_trend("TOP", false).await;
+            world.order_trend(world.plan_trend().await).await;
+            world.set_portfolio(cash_only());
+            world.evaluate().await;
+            world.set_trend("TOP", true).await;
+        }
+        world.script().answers = match kind {
+            "operator" | "trend" => all(Answer::hold()),
+            _ => wants(QUIET),
+        };
+        let bought = async || {
+            let orders = world.orders().await;
+            let current = world.state.0.lock().await;
+            let on_paper = current.paper_qualification.validated_intents;
+            let live = orders.iter().filter(|order| order.starts_with("buy "));
+            live.count() as u64 + if kind == "on paper" { on_paper } else { 0 }
+        };
+        let attempt = async || match kind {
+            "reviewed" => world.review_buys(QUIET, 10.0).await,
+            "trend" => world.order_trend(world.plan_trend().await).await,
+            "quantitative" => {
+                let mut decision = review_choice(TradeAction::Buy, QUIET, 10.0, 0.0);
+                decision.sized_on_holding = Some(0.0);
+                let config = &world.config;
+                let outcome =
+                    execute_if_warranted(&world.octobot, &decision, &world.state, config, None);
+                outcome.await;
+            }
+            _ => {
+                if kind == "operator" {
+                    world.state.0.lock().await.pending_override = Some(operator_buys_top());
+                }
+                world.evaluate().await;
+            }
+        };
+
+        let before = bought().await;
+        // The evaluation itself still had a good reading.
+        let from_the_loop = ["advised", "on paper"].contains(&kind);
+        if from_the_loop {
+            world.when_asked(|script| {
+                script.failing.insert(REFRESH);
+            });
+        } else {
+            world.script().failing.insert(REFRESH);
+        }
+        attempt().await;
+        let log = world.log().await;
+        assert_eq!(bought().await, before, "{kind}: {log}");
+        let dropped = format!("Buy dropped: the holdings could not be refreshed: {NOT_REFRESHED}");
+        assert_eq!(log.matches(&dropped).count(), 1, "{kind}: {log}");
+        assert!(!log.contains("balance unavailable"), "{kind}: {log}");
+        assert!(!log.contains(DETAILS), "{kind}: {log}");
+        {
+            let current = world.state.0.lock().await;
+            let status = current.status_snapshot(true).holdings;
+            assert!(status.old, "{kind}");
+            assert_eq!(status.not_refreshed.as_deref(), Some(NOT_REFRESHED));
+        }
+
+        world.script().failing.clear();
+        attempt().await;
+        let log = world.log().await;
+        assert_eq!(bought().await, before + 1, "{kind}: {log}");
+        let current = world.state.0.lock().await;
+        let status = current.status_snapshot(true).holdings;
+        assert!(!status.old && status.not_refreshed.is_none(), "{kind}");
+    }
+}
+
+/// The venue that failed may be another one, so a sale goes out on the amounts
+/// that OctoBot still lists. It is marked, and those amounts settle no wait.
+#[tokio::test]
+async fn a_sale_goes_on_with_old_holdings_and_is_marked() {
+    for broken in [Some(REFRESH), None] {
+        let world = World::with(all(Answer::hold()), trend_overlay).await;
+        world.set_portfolio(holding("TOP", 0.4, 40.0));
+        world.evaluate().await;
+        world.set_trend("TOP", false).await;
+        let planned = world.plan_trend().await;
+        assert_eq!(planned[0].holdings, None);
+        world.script().failing.extend(broken);
+        world.order_trend(planned).await;
+        world.script().failing.clear();
+
+        let old = broken.map(|_| "old".to_string());
+        let log = world.log().await;
+        assert_eq!(world.orders().await, ["sell TOP/USDT"], "{log}");
+        {
+            let current = world.state.0.lock().await;
+            let sale = current.outcome_ledger.observations.back().unwrap();
+            assert_eq!(sale.holdings, old, "{log}");
+            let mut entries = current.activity_log.iter();
+            let warning = entries.find(|entry| {
+                entry
+                    .message
+                    .starts_with("The sale goes on with old holdings")
+            });
+            assert_eq!(warning.is_some(), old.is_some(), "{log}");
+            if let Some(warning) = warning {
+                assert!(warning.message.ends_with(": HTTP 500"));
+                assert_eq!(warning.context["holdings"], "old");
+            }
+        }
+
+        // Less is there now. That is the sale only if the amount before it was
+        // no old one.
+        world.set_portfolio(holding("TOP", 0.3, 30.0));
+        world.evaluate().await;
+        let waiting = waiting_orders(&world).await;
+        assert_eq!(waiting.len(), usize::from(old.is_some()), "{waiting:?}");
+        world.evaluate().await;
+        assert!(waiting_orders(&world).await.is_empty());
+    }
+}
+
+/// An evaluation goes on without a refresh. Its records, the status and the
+/// question to the advisors say so until a refresh works again.
+#[tokio::test]
+async fn an_evaluation_without_a_refresh_is_marked() {
+    for known in [true, false] {
+        let world = World::with(all(Answer::hold()), unhurried).await;
+        world.set_portfolio(holding("TOP", 0.4, 40.0));
+        let mark = async || {
+            let current = world.state.0.lock().await;
+            let entries = &mut current.activity_log.iter().rev();
+            let decided = entries.find(|entry| entry.message.starts_with("Evaluated "));
+            let mark = decided.unwrap().context["holdings_missed"].clone();
+            (mark, current.status_snapshot(true).holdings)
+        };
+        let mut read_at = None;
+        if known {
+            world.evaluate().await;
+            let (missed, status) = mark().await;
+            assert!(missed.is_null() && !status.old);
+            read_at = status.read_at;
+            assert!(read_at.is_some());
+        }
+
+        world.script().failing.insert(REFRESH);
+        for cycle in 1..=2 {
+            world.evaluate().await;
+            let (missed, status) = mark().await;
+            assert_eq!(missed, "old");
+            assert!(status.old);
+            assert_eq!(status.not_refreshed.as_deref(), Some(NOT_REFRESHED));
+            assert_eq!(status.read_at, read_at, "of the last good refresh");
+            let warnings = venue_warnings(&world).await;
+            assert_eq!(warnings.len(), cycle, "{warnings:?}");
+            assert!(warnings[cycle - 1].ends_with(": HTTP 500"));
+            let asked = world._advisors[0].received_requests().await.unwrap();
+            let last = String::from_utf8_lossy(&asked.last().unwrap().body).into_owned();
+            let old = "OctoBot could not read them from the exchanges now.";
+            assert!(last.contains(old), "{last}");
+            assert_eq!(last.contains("now. They are from 20"), known, "{last}");
+        }
+
+        world.script().failing.clear();
+        world.evaluate().await;
+        let (missed, status) = mark().await;
+        assert!(missed.is_null() && !status.old && status.not_refreshed.is_none());
+        assert!(status.read_at > read_at);
+        assert_eq!(venue_warnings(&world).await.len(), 2);
+    }
 }

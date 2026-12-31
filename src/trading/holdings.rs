@@ -46,6 +46,9 @@ pub struct HoldingsGaps {
     /// known at all.
     pub old: bool,
     pub read_at: Option<f64>,
+    /// Why OctoBot could not read them from the exchanges when it was last
+    /// asked to. It goes on listing the amounts it had, of every venue.
+    pub not_refreshed: Option<String>,
     /// OctoBot gave no coin a value.
     pub without_values: bool,
     /// Venues the reading does not list, as they were last read.
@@ -67,6 +70,8 @@ pub struct MissingVenue {
 pub struct HoldingsStatus {
     pub read_at: Option<f64>,
     pub old: bool,
+    /// Why OctoBot could not read them from the exchanges, if it could not.
+    pub not_refreshed: Option<String>,
     pub without_values: bool,
     /// Venues that are not listed, with the time they were last read. `None`:
     /// not since the start, so nothing is bought.
@@ -86,12 +91,17 @@ impl HoldingsGaps {
         self.mark().is_none()
     }
 
+    /// The amounts are not from now.
+    pub(super) fn is_old(&self) -> bool {
+        self.old || self.not_refreshed.is_some()
+    }
+
     /// For records that rest on these holdings, so that a later analysis can
     /// leave them out. `None` for a complete new reading.
     pub fn mark(&self) -> Option<String> {
         let unlisted = !self.missing_venues.is_empty() || !self.unread_venues.is_empty();
         let marks: Vec<_> = [
-            (self.old, "old"),
+            (self.is_old(), "old"),
             (unlisted, "venue_missing"),
             (self.without_values, "without_values"),
         ]
@@ -129,6 +139,14 @@ impl HoldingsGaps {
                 ),
                 None => "The holdings could not be read and are not known.".to_string(),
             });
+        } else if self.not_refreshed.is_some() {
+            let since = self
+                .read_at
+                .map(|at| format!(" They are from {}.", utc(at)));
+            lines.push(format!(
+                "These holdings are old: OctoBot could not read them from the exchanges now.{}",
+                since.unwrap_or_default()
+            ));
         }
         if self.without_values {
             lines.push("No current values: they use earlier prices or are missing.".to_string());
@@ -234,7 +252,7 @@ impl OctobotPortfolio {
                 .or_else(|| self.price(asset).map(|price| balance.total * price));
         }
         Some(MissingVenue {
-            read_at: self.gaps.read_at.unwrap_or_default(),
+            read_at: self.gaps.read_at.unwrap_or_else(now_ts),
             currencies,
         })
     }
@@ -316,7 +334,12 @@ impl TradingState {
         } else {
             &configured
         };
-        let read = read.completed(self.current_portfolio.as_ref(), venues);
+        let last = self.current_portfolio.as_ref();
+        let mut read = read.completed(last, venues);
+        if self.holdings_not_refreshed.is_some() {
+            read.gaps.not_refreshed = self.holdings_not_refreshed.clone();
+            read.gaps.read_at = last.and_then(|last| last.gaps.read_at);
+        }
         self.current_portfolio = Some(read.clone());
         read
     }
@@ -330,7 +353,8 @@ impl TradingState {
         let unread = gaps.unread_venues.iter();
         HoldingsStatus {
             read_at: gaps.read_at,
-            old: gaps.old,
+            old: gaps.is_old(),
+            not_refreshed: gaps.not_refreshed.clone(),
             without_values: gaps.without_values,
             venues_not_listed: missing
                 .map(|(name, venue)| (name.clone(), Some(venue.read_at)))
@@ -359,6 +383,33 @@ impl TradingState {
             );
         }
     }
+}
+
+/// Have OctoBot read the holdings from the exchanges. If one venue fails, it
+/// goes on listing the old amounts of all of them and does not say so. The
+/// readings that follow are marked for that until a refresh ends well.
+pub(super) async fn refresh(
+    octobot: &OctobotClient,
+    state: &SharedTradingState,
+) -> Result<(), String> {
+    let result = octobot.refresh_portfolio().await;
+    let mut current = state.0.lock().await;
+    let failure = result.clone().err();
+    if failure.is_some()
+        && let Some(portfolio) = current.current_portfolio.as_mut()
+    {
+        portfolio.gaps.not_refreshed = failure.clone();
+    }
+    current.holdings_not_refreshed = failure;
+    result
+}
+
+/// Two marks ([`HoldingsGaps::mark`]) as one.
+pub(super) fn both_marks(one: Option<&str>, other: Option<&str>) -> Option<String> {
+    let marks = one.into_iter().chain(other);
+    let names: BTreeSet<_> = marks.flat_map(|mark| mark.split(',')).collect();
+    let names: Vec<_> = names.into_iter().collect();
+    (!names.is_empty()).then(|| names.join(","))
 }
 
 /// Read the holdings and keep them. On an error the last known ones stay and
@@ -405,6 +456,16 @@ pub(super) async fn read_for_evaluation(
                 })
         }
     };
+    if let Some(error) = &portfolio.gaps.not_refreshed {
+        current.log_skip(
+            "warn",
+            "holdings",
+            format!(
+                "OctoBot could not read the holdings from the exchanges and lists old ones: {error}"
+            ),
+            json!({ "last_read_at": portfolio.gaps.read_at }),
+        );
+    }
     current.warn_of_missing_venues();
     portfolio
 }
@@ -588,6 +649,21 @@ mod tests {
         config.target_exchanges = vec!["near".to_string()];
         let without = state.holdings_read(far(0.0, 0.0), &config);
         assert_eq!(without.gaps.mark(), None);
+    }
+
+    #[test]
+    fn two_marks_become_one() {
+        let marks = [None, Some("old"), Some("venue_missing,without_values")];
+        let both: Vec<_> = marks
+            .iter()
+            .flat_map(|one| marks.map(|other| both_marks(*one, other)))
+            .collect();
+        let all = Some("old,venue_missing,without_values");
+        let [none, old, two] = marks;
+        assert_eq!(
+            both.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            [none, old, two, old, old, all, two, all, two]
+        );
     }
 
     #[test]

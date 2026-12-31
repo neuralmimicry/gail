@@ -873,14 +873,19 @@ impl OctobotClient {
         body: &Value,
         label: &str,
     ) -> Result<(StatusCode, Value), String> {
-        let url = format!("{}{}", self.base_url, path);
-        let resp = self
-            .client
-            .post(&url)
-            .json(body)
-            .send()
+        self.post_json(path, body, label)
             .await
-            .map_err(|e| format!("OctoBot {label} request failed: {e}"))?;
+            .map_err(|e| format!("OctoBot {label} request failed: {e}"))
+    }
+
+    async fn post_json(
+        &self,
+        path: &str,
+        body: &Value,
+        label: &str,
+    ) -> Result<(StatusCode, Value), reqwest::Error> {
+        let url = format!("{}{}", self.base_url, path);
+        let resp = self.client.post(&url).json(body).send().await?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         let parsed = if text.trim().is_empty() {
@@ -1097,20 +1102,20 @@ impl OctobotClient {
     /// This is useful right before sell decisions: OctoBot can lag briefly
     /// after fills/transfers, and stale balances can lead to avoidable
     /// "balance unavailable" skips in Gail.
+    ///
+    /// An error names only its kind, because the trading status shows it: the
+    /// answer or the address may hold what does not belong there.
     pub async fn refresh_portfolio(&self) -> Result<(), String> {
-        let (status, body) = self
-            .post_json_with_status("/api/refresh_portfolio", &json!({}), "refresh portfolio")
-            .await?;
-        if status.is_success() {
-            return Ok(());
+        let answer = self
+            .post_json("/api/refresh_portfolio", &json!({}), "refresh portfolio")
+            .await;
+        match answer {
+            Ok((status, _)) if status.is_success() => Ok(()),
+            Ok((status, _)) => Err(format!("HTTP {}", status.as_u16())),
+            Err(error) if error.is_timeout() => Err("timeout".to_string()),
+            Err(error) if error.is_connect() => Err("no connection".to_string()),
+            Err(_) => Err("no answer".to_string()),
         }
-
-        let detail =
-            extract_attempt_message(&body).unwrap_or_else(|| summarize_order_attempt_body(&body));
-        Err(format!(
-            "OctoBot refresh portfolio failed: HTTP {}: {detail}",
-            status.as_u16()
-        ))
     }
 
     // -----------------------------------------------------------------------

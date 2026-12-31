@@ -146,7 +146,10 @@ impl OrderHold {
             side: side.to_string(),
             unclear: true,
             since: now_ts(),
-            held_before: holdings.and_then(|holdings| held(holdings, &key)),
+            // An old amount would seem to move with the next reading.
+            held_before: holdings
+                .filter(|holdings| !holdings.gaps.is_old())
+                .and_then(|holdings| held(holdings, &key)),
             open_before: open_orders
                 .iter()
                 .filter(|order| self::key(&order.exchange, &order.symbol) == key)
@@ -365,21 +368,26 @@ fn held(holdings: &OctobotPortfolio, (exchange, coin): &(String, String)) -> Opt
     )
 }
 
-/// At the start of a cycle: read the holdings again if an order waits for it,
+/// At the start of a cycle: have the holdings read from the exchanges again,
 /// and warn about every wait that this does not end.
 pub(super) async fn read_holdings_again(
     octobot: &OctobotClient,
     state: &SharedTradingState,
     config: &TradingConfig,
 ) {
+    // Without this OctoBot answers from its memory.
+    let refreshed = holdings::refresh(octobot, state).await;
     if state.0.lock().await.order_hold.waiting().is_empty() {
         return;
     }
+    // The trading status shows the reason, so it names no answer of OctoBot.
     let reading = async {
-        // Without this OctoBot answers from its memory.
-        octobot.refresh_portfolio().await?;
-        let holdings = holdings::read(octobot, state, config).await?;
-        Ok::<_, String>((holdings, octobot.get_open_orders().await?))
+        refreshed.map_err(|kind| format!("OctoBot's refresh failed: {kind}"))?;
+        let holdings = holdings::read(octobot, state, config).await;
+        let holdings = holdings.map_err(|_| "OctoBot gave no holdings")?;
+        let open_orders = octobot.get_open_orders().await;
+        let open_orders = open_orders.map_err(|_| "OctoBot gave no list of open orders")?;
+        Ok::<_, String>((holdings, open_orders))
     }
     .await;
     let mut current = state.0.lock().await;

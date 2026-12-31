@@ -5008,7 +5008,8 @@ pub(crate) enum ExecutionOutcome {
     /// retained until expiry.
     Uncertain,
     /// It waits until the holdings show what an earlier order did
-    /// ([`order_hold`]), or the holdings read right before it do not allow it
+    /// ([`order_hold`]), or it is a purchase and the holdings could not be read
+    /// from the exchanges right before it, or do not allow it
     /// ([`holdings::purchase_now`]). Nothing was sent; the next cycle plans it
     /// anew.
     Held,
@@ -5378,6 +5379,22 @@ async fn execute_with_gate_record(
 
     if side == "buy" {
         let quote_asset = symbol_quote_asset(&decision.symbol).unwrap_or("quote");
+        // On an error OctoBot goes on listing the old holdings of every venue.
+        if let Err(error) = holdings::refresh(octobot, state).await {
+            state
+                .log_skip(
+                    "warn",
+                    "execute",
+                    format!("Buy dropped: the holdings could not be refreshed: {error}"),
+                    json!({
+                        "exchange": execution_exchange,
+                        "symbol": decision.symbol,
+                        "source": source,
+                    }),
+                )
+                .await;
+            return ExecutionOutcome::Held;
+        }
         let Some((max_buy_amount_usd, holdings)) = max_buy_amount_usd_from_balance(
             octobot,
             state,
@@ -5792,7 +5809,16 @@ async fn execute_with_gate_record(
         .holding_horizon_seconds
         .unwrap_or(config.markout_horizon_seconds)
         .clamp(60, 30 * 86_400);
-    let regime_tags = state.0.lock().await.evidence.regime_tags.clone();
+    let (regime_tags, holdings_mark) = {
+        let current = state.0.lock().await;
+        // A sale also goes out on holdings that could not be refreshed.
+        let read = current.current_portfolio.as_ref();
+        let now = read.and_then(|holdings| holdings.gaps.mark());
+        (
+            current.evidence.regime_tags.clone(),
+            holdings::both_marks(decision.holdings.as_deref(), now.as_deref()),
+        )
+    };
     let markout = |order_id: String, executed_at: f64, entry_price: f64| TradeMarkout {
         order_id,
         executed_at,
@@ -5813,7 +5839,7 @@ async fn execute_with_gate_record(
             adverse_drift_bps,
             round_trip_cost_bps: execution_round_trip_cost_bps,
         }),
-        holdings: decision.holdings.clone(),
+        holdings: holdings_mark.clone(),
         ..TradeMarkout::default()
     };
 
@@ -6815,11 +6841,19 @@ async fn ensure_sell_balance_available(
         "trading: refreshing OctoBot portfolio before sell precheck for {} ({})",
         symbol, base_asset
     );
-    if let Err(err) = octobot.refresh_portfolio().await {
-        warn!(
-            "trading: portfolio refresh request failed before sell precheck for {}: {}",
-            symbol, err
-        );
+    // If one venue fails, OctoBot goes on listing the old balances of all of
+    // them. That must not stop a sale on a venue that works.
+    if let Err(err) = holdings::refresh(octobot, state).await {
+        state
+            .log_skip(
+                "warn",
+                "execute",
+                format!(
+                    "The sale goes on with old holdings, because they could not be refreshed: {err}"
+                ),
+                json!({ "exchange": exchange, "symbol": symbol, "holdings": "old" }),
+            )
+            .await;
     }
 
     match holdings::read(octobot, state, config).await {
@@ -6859,7 +6893,7 @@ async fn cached_sell_balance(
 }
 
 /// What the free quote on `exchange` can buy, with the holdings it was read
-/// from.
+/// from. They were refreshed just before.
 async fn max_buy_amount_usd_from_balance(
     octobot: &OctobotClient,
     state: &SharedTradingState,
@@ -6867,18 +6901,6 @@ async fn max_buy_amount_usd_from_balance(
     exchange: &str,
     symbol: &str,
 ) -> Option<(f64, OctobotPortfolio)> {
-    // Refresh portfolio before buy execution so quote balances are current.
-    debug!(
-        "trading: refreshing OctoBot portfolio before buy precheck for {} ({})",
-        symbol, exchange
-    );
-    if let Err(err) = octobot.refresh_portfolio().await {
-        warn!(
-            "trading: portfolio refresh request failed before buy precheck for {}/{}: {}",
-            exchange, symbol, err
-        );
-    }
-
     match holdings::read(octobot, state, config).await {
         Ok(portfolio) => {
             let max_buy = max_buy_amount_usd_for_exchange(&portfolio, exchange, symbol)?;

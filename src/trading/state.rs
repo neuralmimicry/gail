@@ -467,6 +467,11 @@ pub struct TradingState {
     /// bought until each of them was read again ([`super::holdings`]).
     #[serde(default)]
     pub venues_read: std::collections::BTreeSet<String>,
+    /// Why OctoBot could not read the holdings from the exchanges when it was
+    /// last asked to ([`super::holdings::refresh`]). Runtime-only: every
+    /// evaluation asks.
+    #[serde(skip)]
+    pub holdings_not_refreshed: Option<String>,
 }
 
 impl TradingState {
@@ -527,6 +532,7 @@ impl TradingState {
             asset_exclusions: None,
             order_hold: Default::default(),
             venues_read: Default::default(),
+            holdings_not_refreshed: None,
         }
     }
 
@@ -1045,6 +1051,7 @@ impl SharedTradingState {
             unmoved_unreadable_state: _,
             asset_exclusions: _,
             order_hold: _,
+            holdings_not_refreshed: _,
         } = restored;
 
         let mut state = self.0.lock().await;
