@@ -276,10 +276,8 @@ impl OrderHold {
                     now < before
                 }
             });
-            // Gail trades at market; a resting limit order is somebody else's.
             let open = open_orders.iter().any(|order| {
-                self::key(&order.exchange, &order.symbol) == *key
-                    && !order.order_type.to_ascii_lowercase().contains("limit")
+                self::key(&order.exchange, &order.symbol) == *key && !rests(&order.order_type)
             });
             if open {
                 request.open_point = "a market order of the coin is still open".to_string();
@@ -330,6 +328,16 @@ impl OrderRequest {
         };
         format!("the last {} of {coin} {answer} and {open_point}", self.side)
     }
+}
+
+/// Whether an open order of this type (`SELL LIMIT`, `STOP LOSS`) can stay open
+/// for days. Gail trades at market, so such an order is somebody else's. An
+/// unknown type may be Gail's.
+fn rests(order_type: &str) -> bool {
+    let order_type = order_type.to_ascii_lowercase().replace('_', " ");
+    ["limit", "stop", "take profit"]
+        .iter()
+        .any(|resting| order_type.contains(resting))
 }
 
 /// The holding of the coin on the venue, or `None` if the venue is not listed.
@@ -435,8 +443,13 @@ mod tests {
     fn a_request_is_settled_by_what_the_holdings_show() {
         let none: &[OctobotOrder] = &[];
         let market: &[OctobotOrder] = &[open_order("venue", "AAA/USDT", "SELL MARKET")];
+        let unknown: &[OctobotOrder] = &[open_order("venue", "AAA/USDT", "UNKNOWN")];
         let others: &[OctobotOrder] = &[
             open_order("venue", "AAA/USDT", "SELL LIMIT"),
+            open_order("venue", "AAA/USDT", "STOP LOSS"),
+            open_order("venue", "AAA/USDT", "TRAILING STOP"),
+            open_order("venue", "AAA/USDT", "TAKE PROFIT"),
+            open_order("venue", "AAA/USDT", "take_profit"),
             open_order("venue", "BBB/USDT", "SELL MARKET"),
             open_order("elsewhere", "AAA/USDT", "SELL MARKET"),
         ];
@@ -456,6 +469,7 @@ mod tests {
             ("buy", &sold, none, Some(2)),
             ("sell", &sold, market, None),
             ("sell", &same, market, None),
+            ("sell", &sold, unknown, None),
             ("sell", &elsewhere, none, None),
         ];
         for (index, (side, now, open, settled)) in cases.into_iter().enumerate() {
