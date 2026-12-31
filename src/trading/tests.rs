@@ -4629,8 +4629,11 @@ pub(super) mod tests {
     // Backtesting integration tests (using wiremock to simulate OctoBot)
     // =======================================================================
 
+    use crate::trading::advised_order_tests::pairs_page;
     use crate::trading::backtest::{ApproachAssessment, BacktestEngine, BacktestSummary};
-    use crate::trading::octobot::{BacktestStartRequest, OctobotClient, OrderPlacementError};
+    use crate::trading::octobot::{
+        BacktestStartRequest, OctobotClient, OrderPlacementError, TradingPairStatus,
+    };
     use std::time::Duration;
     use tempfile::tempdir;
     use wiremock::matchers::{body_string_contains, method, path, path_regex, query_param};
@@ -6470,237 +6473,103 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn octobot_client_pair_activation_ready_when_pair_is_in_market_status() {
-        let server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/trading"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(
-                r#"
-                <html><body>
-                  <a href="/symbol_market_status?exchange_id=bitget-id&amp;symbol=DOGE%2FUSDT">Bitget : NEUTRAL (Indexing 6 coins)</a>
-                </body></html>
-                "#,
-            ))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/api/get_config_currency"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("should not call config"))
-            .expect(0)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/set_config_currency"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("should not set config"))
-            .expect(0)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/watched_symbols"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("should not update watched"))
-            .expect(0)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/commands/restart"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("should not restart"))
-            .expect(0)
-            .mount(&server)
-            .await;
-
-        let client = OctobotClient::new(&server.uri(), None, 10.0);
-        let activation = client
-            .ensure_trading_pair_active_for_order("bitget", "DOGE/USDT")
-            .await
-            .expect("pair activation should succeed");
-        assert!(activation.ready);
-        assert!(!activation.restart_required);
-        assert!(!activation.changed);
-        server.verify().await;
-    }
-
-    #[tokio::test]
-    async fn octobot_client_pair_activation_adds_config_and_restarts_when_pair_is_missing() {
-        let server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/trading"))
-            .respond_with(ResponseTemplate::new(404))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/api/get_config_currency"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/set_config_currency"))
-            .and(body_string_contains("\"action\":\"update\""))
-            .and(body_string_contains("\"DOGE/USDT\""))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "message": "Currencies list updated"
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/watched_symbols"))
-            .and(body_string_contains("\"action\":\"add\""))
-            .and(body_string_contains("\"DOGE/USDT\""))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!("DOGE/USDT added to watched markets")),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/commands/restart"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!("Success")))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let client = OctobotClient::new(&server.uri(), None, 10.0);
-        let activation = client
-            .ensure_trading_pair_active_for_order("bitget", "DOGE/USDT")
-            .await
-            .expect("pair activation should succeed");
-        assert!(!activation.ready);
-        assert!(activation.restart_required);
-        assert!(activation.changed);
-        assert!(activation.message.contains("requested OctoBot restart"));
-        server.verify().await;
-    }
-
-    #[tokio::test]
-    async fn octobot_client_pair_activation_uses_restart_cooldown_when_still_inactive() {
-        let server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/trading"))
-            .respond_with(ResponseTemplate::new(404))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/api/get_config_currency"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "DOGE": {
-                    "enabled": true,
-                    "pairs": ["DOGE/USDT"]
-                }
-            })))
-            .expect(2)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/set_config_currency"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("should not update config"))
-            .expect(0)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/watched_symbols"))
-            .and(body_string_contains("\"action\":\"add\""))
-            .and(body_string_contains("\"DOGE/USDT\""))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!("DOGE/USDT added to watched markets")),
-            )
-            .expect(2)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/commands/restart"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!("Success")))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let client = OctobotClient::new(&server.uri(), None, 10.0);
-        let first = client
-            .ensure_trading_pair_active_for_order("bitget", "DOGE/USDT")
-            .await
-            .expect("first activation");
-        let second = client
-            .ensure_trading_pair_active_for_order("bitget", "DOGE/USDT")
-            .await
-            .expect("second activation");
-
-        assert!(!first.ready);
-        assert!(first.restart_required);
-        assert!(!second.ready);
-        assert!(second.restart_required);
-        assert!(
-            second
-                .message
-                .contains("restart already requested recently")
+    async fn a_pair_is_missing_only_when_its_venue_is_listed_without_it() {
+        let ok = |markets: &[&str]| ResponseTemplate::new(200).set_body_string(pairs_page(markets));
+        for (case, answer, expected) in [
+            (
+                "listed",
+                ok(&["Bitget BTC/USDT", "Bitget DOGE/USDT"]),
+                TradingPairStatus::Listed,
+            ),
+            (
+                "the venue has other pairs only",
+                ok(&["Binance DOGE/USDT", "Bitget BTC/USDT"]),
+                TradingPairStatus::Missing,
+            ),
+            (
+                "the venue is not loaded yet",
+                ok(&["Binance DOGE/USDT"]),
+                TradingPairStatus::Unknown,
+            ),
+            (
+                "the page names the venue without any pair of it",
+                ResponseTemplate::new(200).set_body_string(format!(
+                    "{}\n<span>Bitget</span> exchange is overloaded",
+                    pairs_page(&["Binance DOGE/USDT"])
+                )),
+                TradingPairStatus::Unknown,
+            ),
+            (
+                "no venue is loaded yet",
+                ok(&[]),
+                TradingPairStatus::Unknown,
+            ),
+            (
+                "no such page",
+                ResponseTemplate::new(404).set_body_string(pairs_page(&["Bitget BTC/USDT"])),
+                TradingPairStatus::Unknown,
+            ),
+            (
+                "an error",
+                ResponseTemplate::new(500).set_body_string(pairs_page(&["Bitget BTC/USDT"])),
+                TradingPairStatus::Unknown,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/trading"))
+                .respond_with(answer)
+                .mount(&server)
+                .await;
+            let client = OctobotClient::new(&server.uri(), None, 10.0);
+            assert_eq!(
+                client.trading_pair_status("bitget", "DOGE/USDT").await,
+                expected,
+                "{case}"
+            );
+            // It reads this one page and sends nothing else.
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1, "{case}");
+            assert_eq!(requests[0].method.as_str(), "GET", "{case}");
+        }
+        // Nobody answers.
+        let client = OctobotClient::new("http://127.0.0.1:9", None, 1.0);
+        assert_eq!(
+            client.trading_pair_status("bitget", "DOGE/USDT").await,
+            TradingPairStatus::Unknown
         );
-        server.verify().await;
     }
 
     #[tokio::test]
-    async fn octobot_client_remove_trading_pair_configuration_replaces_config_and_restarts() {
+    async fn the_trading_page_is_read_again_after_a_failure() {
         let server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/api/get_config_currency"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "Bitcoin": {
-                    "enabled": true,
-                    "pairs": ["BTC/USDT", "DOGE/USDT"]
-                },
-                "Ethereum": {
-                    "enabled": true,
-                    "pairs": ["ETH/USDT"]
-                }
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/set_config_currency"))
-            .and(body_string_contains("\"action\":\"replace\""))
-            .and(body_string_contains("\"BTC/USDT\""))
-            .and(body_string_contains("\"ETH/USDT\""))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "message": "Currencies list updated"
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/watched_symbols"))
-            .and(body_string_contains("\"action\":\"remove\""))
-            .and(body_string_contains("\"DOGE/USDT\""))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!("DOGE/USDT removed from watched markets")),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/commands/restart"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!("Success")))
-            .expect(1)
-            .mount(&server)
-            .await;
-
+        for (answer, times) in [
+            (ResponseTemplate::new(404), 1),
+            (ResponseTemplate::new(500), 1),
+            (
+                ResponseTemplate::new(200).set_body_string(pairs_page(&["Bitget DOGE/USDT"])),
+                2,
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/trading"))
+                .respond_with(answer)
+                .up_to_n_times(times)
+                .mount(&server)
+                .await;
+        }
         let client = OctobotClient::new(&server.uri(), None, 10.0);
-        let activation = client
-            .remove_trading_pair_configuration("DOGE/USDT")
-            .await
-            .expect("remove pair configuration");
-        assert!(!activation.ready);
-        assert!(activation.restart_required);
-        assert!(activation.changed);
-        server.verify().await;
+        for expected in [
+            TradingPairStatus::Unknown,
+            TradingPairStatus::Unknown,
+            TradingPairStatus::Listed,
+            TradingPairStatus::Listed,
+        ] {
+            assert_eq!(
+                client.trading_pair_status("bitget", "DOGE/USDT").await,
+                expected
+            );
+        }
     }
 
     #[tokio::test]

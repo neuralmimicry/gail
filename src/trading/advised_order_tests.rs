@@ -29,6 +29,9 @@ const OPEN_ORDERS: &str = "GET /api/orders";
 /// OctoBot's page with the value of each coin.
 const PAGE: &str = "GET /portfolio";
 
+/// Every pair of the tests, on the venue that is there.
+const ALL_PAIRS: [&str; 3] = ["Binance BTC/USDT", "Binance QUIET/USDT", "Binance TOP/USDT"];
+
 #[derive(Clone)]
 struct Answer {
     action: &'static str,
@@ -73,9 +76,14 @@ struct Script {
     refused: Option<&'static str>,
     /// OctoBot lists a new order but does not answer with its id.
     unnamed: bool,
+    /// How OctoBot accepts an order: 200, or 202 while it has not seen it
+    /// filled.
+    accepted: u16,
     open_orders: Vec<Value>,
     /// The page with the values, or 404.
     page: Option<String>,
+    /// OctoBot's page with the pairs it trades: its status and the markets.
+    trading_page: (u16, Vec<&'static str>),
 }
 
 /// What a server error says. It must not reach the trading status.
@@ -124,16 +132,20 @@ fn holding(asset: &str, amount: f64, value_usd: f64) -> Value {
     portfolio
 }
 
+/// OctoBot's page with the pairs it trades, each as "venue SYMBOL".
+pub(super) fn pairs_page(markets: &[&str]) -> String {
+    let link = |market: &&str| {
+        let (venue, symbol) = market.split_once(' ').unwrap();
+        let symbol = symbol.replace('/', "%2F");
+        format!(
+            r#"<a href="/symbol_market_status?exchange_id={venue}-id&amp;symbol={symbol}">{venue} : NEUTRAL</a>"#
+        )
+    };
+    markets.iter().map(link).collect::<Vec<_>>().join("\n")
+}
+
 async fn mount_octobot(server: &MockServer, script: &Arc<Mutex<Script>>) {
     let symbols = json!(["BTC/USDT", QUIET, TOP]);
-    let page = ["BTC/USDT", QUIET, TOP]
-        .map(|symbol| {
-            format!(
-                r#"<a href="/symbol_market_status?exchange_id=binance-id&amp;symbol={}">Binance</a>"#,
-                symbol.replace('/', "%2F")
-            )
-        })
-        .join("\n");
     for (route, body) in [
         (
             "/api/first_exchange_details",
@@ -153,9 +165,13 @@ async fn mount_octobot(server: &MockServer, script: &Arc<Mutex<Script>>) {
             .mount(server)
             .await;
     }
+    let trading_page = script.clone();
     Mock::given(method("GET"))
         .and(path("/trading"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(page))
+        .respond_with(move |_: &Request| {
+            let (status, markets) = trading_page.lock().unwrap().trading_page.clone();
+            ResponseTemplate::new(status).set_body_string(pairs_page(&markets))
+        })
         .mount(server)
         .await;
     let refresh = script.clone();
@@ -207,26 +223,24 @@ async fn mount_octobot(server: &MockServer, script: &Arc<Mutex<Script>>) {
     Mock::given(method("POST"))
         .and(path("/api/orders"))
         .respond_with(move |request: &Request| {
-            {
-                let mut script = order.lock().unwrap();
-                let sent = String::from_utf8_lossy(&request.body).into_owned();
-                if script.refused.is_some_and(|symbol| sent.contains(symbol)) {
-                    return ResponseTemplate::new(400);
-                }
-                if script.unnamed {
-                    script.open_orders = vec![json!({
-                        "id": "listed", "exchange": "binance", "symbol": QUIET,
-                        "side": "buy", "type": "BUY MARKET", "amount": 2.5,
-                        "status": "open", "timestamp": now_ts()
-                    })];
-                    return ResponseTemplate::new(200).set_body_json(json!({"status": "queued"}));
-                }
+            let mut script = order.lock().unwrap();
+            let sent = String::from_utf8_lossy(&request.body).into_owned();
+            if script.refused.is_some_and(|symbol| sent.contains(symbol)) {
+                return ResponseTemplate::new(400);
             }
-            answer(
-                &order,
-                ORDER,
-                json!({"id": "test-order", "status": "submitted"}),
-            )
+            if script.unnamed {
+                script.open_orders = vec![json!({
+                    "id": "listed", "exchange": "binance", "symbol": QUIET,
+                    "side": "buy", "type": "BUY MARKET", "amount": 2.5,
+                    "status": "open", "timestamp": now_ts()
+                })];
+                return ResponseTemplate::new(200).set_body_json(json!({"status": "queued"}));
+            }
+            if script.failing.contains(ORDER) {
+                return ResponseTemplate::new(500).set_body_string(DETAILS);
+            }
+            ResponseTemplate::new(script.accepted)
+                .set_body_json(json!({"id": "test-order", "status": "submitted"}))
         })
         .mount(server)
         .await;
@@ -324,8 +338,10 @@ impl World {
             failing: HashSet::new(),
             refused: None,
             unnamed: false,
+            accepted: 200,
             open_orders: Vec::new(),
             page: None,
+            trading_page: (200, ALL_PAIRS.to_vec()),
         }));
         let venue = MockServer::start().await;
         mount_octobot(&venue, &script).await;
@@ -2526,5 +2542,187 @@ async fn an_unclear_sale_is_not_repeated_while_the_refresh_fails() {
         sell().await;
         let log = world.log().await;
         assert_eq!(world.order_sizes().await, [first[0]; 2], "{case}: {log}");
+    }
+}
+
+/// No order goes out unless OctoBot's page lists its pair right then. Gail
+/// asks for nothing but holdings and orders: it neither adds the pair nor
+/// restarts OctoBot. As soon as the page lists the pair, the order follows.
+#[tokio::test]
+async fn an_order_needs_its_pair_on_the_trading_page() {
+    const MISSING: &str = "OctoBot does not trade this pair on this venue";
+    const UNKNOWN: &str = "it is not known whether the pair is traded";
+    for (page, reason) in [
+        (
+            (200, vec!["Binance BTC/USDT", "Binance QUIET/USDT"]),
+            MISSING,
+        ),
+        ((200, vec!["Bitget TOP/USDT", "Bitget BTC/USDT"]), UNKNOWN),
+        ((200, vec![]), UNKNOWN),
+        ((404, vec![]), UNKNOWN),
+        ((500, ALL_PAIRS.to_vec()), UNKNOWN),
+    ] {
+        for order in ["buy TOP/USDT", "sell TOP/USDT", "buy by hand"] {
+            let case = format!("{order}, page {page:?}");
+            let answers = if order == "buy TOP/USDT" {
+                all(Answer::new("strong_buy", TOP, 0.9, 0.2))
+            } else {
+                all(Answer::hold())
+            };
+            let world = World::with(answers, trend_overlay).await;
+            let go = async || match order {
+                "sell TOP/USDT" => {
+                    // Without the delay after an attempt that sent nothing.
+                    let mut current = world.state.0.lock().await;
+                    current.regime_overlay.record_attempt("TOP", true, 0.0);
+                    drop(current);
+                    world.order_trend(world.plan_trend().await).await;
+                }
+                "buy by hand" => {
+                    world.state.0.lock().await.pending_override = Some(operator_buys_top());
+                    world.evaluate().await;
+                }
+                _ => world.evaluate().await,
+            };
+            if order == "sell TOP/USDT" {
+                world.set_portfolio(holding("TOP", 0.4, 40.0));
+                world.evaluate().await;
+                world.set_trend("TOP", false).await;
+            }
+
+            world.script().trading_page = page.clone();
+            go().await;
+            let log = world.log().await;
+            assert_eq!(world.orders().await, Vec::<String>::new(), "{case}: {log}");
+            let (reason, start) = match (page.0, order) {
+                (_, "sell TOP/USDT") => (reason, "execute: SELL skipped for binance/TOP/USDT: "),
+                // An evaluation reads its markets from the same page: with an
+                // error there it ends before it asks an advisor.
+                (500, _) => ("No fresh market data available", "market_data: "),
+                _ => (reason, "execute: BUY skipped for binance/TOP/USDT: "),
+            };
+            let skipped: Vec<_> = log.lines().filter(|line| line.contains(reason)).collect();
+            assert_eq!(skipped.len(), 1, "{case}: {log}");
+            assert!(skipped[0].starts_with(start), "{case}: {}", skipped[0]);
+            // Nothing was sent, so this is no order without an answer.
+            assert!(!log.contains("acknowledgement was uncertain"), "{case}");
+            assert!(
+                world
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .in_flight_order_intents
+                    .is_empty(),
+                "{case}"
+            );
+
+            world.script().trading_page = (200, ALL_PAIRS.to_vec());
+            go().await;
+            let log = world.log().await;
+            let side = &order[..order.find(' ').unwrap()];
+            assert_eq!(
+                world.orders().await,
+                [format!("{side} TOP/USDT")],
+                "{case}: {log}"
+            );
+            let requests = world.venue.received_requests().await.unwrap();
+            for request in requests.iter().filter(|r| r.method.as_str() != "GET") {
+                assert!(
+                    ["/api/refresh_portfolio", "/api/orders"].contains(&request.url.path()),
+                    "{case}: {}",
+                    request.url
+                );
+            }
+        }
+    }
+}
+
+/// OctoBot accepts a sale and never lists it as a trade. Gail's own record
+/// has it at once, and the holdings settle it. If the list shows it later under
+/// another id, it is a second row that is marked as OctoBot's.
+#[tokio::test]
+async fn an_accepted_sale_is_recorded_without_a_trade_in_the_list() {
+    for (accepted, trend) in [(200, true), (202, true), (200, false), (202, false)] {
+        let case = format!("HTTP {accepted}, trend rule: {trend}");
+        let world = World::with(all(Answer::hold()), |config| {
+            if trend {
+                trend_overlay(config);
+            }
+            config.portfolio_pruning_min_composite_score = 0.3;
+        })
+        .await;
+        let (asset, symbol, price, held) = if trend {
+            ("TOP", TOP, 100.0, 0.4)
+        } else {
+            ("QUIET", QUIET, 10.0, 2.0)
+        };
+        world.script().accepted = accepted;
+        world.set_portfolio(holding(asset, held, held * price));
+        if trend {
+            world.evaluate().await;
+            world.set_trend(asset, false).await;
+            world.order_trend(world.plan_trend().await).await;
+        } else {
+            world.script().answers = all(Answer::new("strong_sell", symbol, 0.9, 0.2));
+            let choice = review_choice(TradeAction::Sell, symbol, price, 961.0);
+            let kind = MaintenanceKind::Pruning {
+                signal_review: true,
+            };
+            world.finish_review(kind, vec![choice]).await;
+            world.script().answers = all(Answer::hold());
+        }
+        let log = world.log().await;
+        assert_eq!(
+            world.orders().await,
+            [format!("sell {symbol}")],
+            "{case}: {log}"
+        );
+        let sold = {
+            let current = world.state.0.lock().await;
+            assert_eq!(current.trade_history.len(), 1, "{case}: {log}");
+            assert!(current.in_flight_order_intents.is_empty(), "{case}");
+            current.trade_history[0].clone()
+        };
+        assert_eq!(sold.source, TradeRecordSource::Gail, "{case}");
+        assert_eq!(sold.action, TradeAction::Sell, "{case}");
+        assert_eq!(sold.order_id.as_deref(), Some("test-order"), "{case}");
+        assert_eq!(sold.regime_overlay.is_some(), trend, "{case}");
+        assert!(sold.amount_usd > 0.0 && sold.price == Some(price), "{case}");
+        // It is on disk, where the state is read again after a restart.
+        let saved = std::fs::read_to_string(&world.config.data_path).unwrap();
+        assert!(saved.contains("test-order"), "{case}");
+
+        // Until the holdings show the sale, the coin's next order waits.
+        let waiting = waiting_orders(&world).await;
+        assert_eq!(waiting.len(), 1, "{case}");
+        assert!(!waiting[0].every_coin, "{case}");
+        world.set_portfolio(cash_only());
+        world.evaluate().await;
+        assert!(waiting_orders(&world).await.is_empty(), "{case}");
+
+        let listed = ExecutedTrade {
+            ts: sold.ts - 0.5,
+            order_id: Some("another-id".to_string()),
+            source: TradeRecordSource::OctobotImported,
+            regime_overlay: None,
+            ..sold
+        };
+        let mut current = world.state.0.lock().await;
+        assert_eq!(current.import_trade_history([listed.clone()]), 1);
+        assert_eq!(current.import_trade_history([listed]), 0, "{case}");
+        let sources: Vec<_> = current
+            .trade_history
+            .iter()
+            .map(|row| &row.source)
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                &TradeRecordSource::OctobotImported,
+                &TradeRecordSource::Gail
+            ],
+            "{case}"
+        );
     }
 }

@@ -87,7 +87,8 @@ use evidence::{
 use fuzzy::{FuzzyDecision, FuzzyEngine, FuzzyInputs};
 use octobot::{
     MarketSnapshot, OCTOBOT_MARKET_SNAPSHOT_HARD_LIMIT, OctobotClient, OctobotExchange,
-    OctobotLogEntry, OctobotPortfolio, OctobotTrade, OrderPlacementError, VenueMinimumRejection,
+    OctobotLogEntry, OctobotPortfolio, OctobotTrade, OrderPlacementError, TradingPairStatus,
+    VenueMinimumRejection,
 };
 use outcomes::{ExecutionPath, TradeMarkout};
 use qualification::PaperQualificationPolicy;
@@ -6187,50 +6188,32 @@ async fn execute_with_gate_record(
         }
     }
 
-    let pair_activation = match octobot
-        .ensure_trading_pair_active_for_order(&execution_exchange, &decision.symbol)
-        .await
-    {
-        Ok(status) => status,
-        Err(err) => {
-            record_live_attempt(state, source, AttemptResult::PairInactive).await;
-            release_and_persist_execution_intent(state, &intent_key, config).await;
-            warn!(
-                "trading: {} skipped — failed to validate OctoBot market-status activation for {}/{}: {}",
-                side, execution_exchange, decision.symbol, err
-            );
-            state
-                .log_error(
-                    "execute",
-                    format!(
-                        "{} skipped for {}/{}: failed to validate OctoBot market-status activation ({err})",
-                        side.to_ascii_uppercase(),
-                        execution_exchange,
-                        decision.symbol
-                    ),
-                )
-                .await;
-            return ExecutionOutcome::NotExecuted;
-        }
-    };
-
-    if !pair_activation.ready {
+    let pair = octobot
+        .trading_pair_status(&execution_exchange, &decision.symbol)
+        .await;
+    if pair != TradingPairStatus::Listed {
         record_live_attempt(state, source, AttemptResult::PairInactive).await;
         release_and_persist_execution_intent(state, &intent_key, config).await;
-        warn!(
-            "trading: {} skipped — OctoBot pair activation pending for {}/{}: {}",
-            side, execution_exchange, decision.symbol, pair_activation.message
-        );
+        let reason = if pair == TradingPairStatus::Missing {
+            "OctoBot does not trade this pair on this venue, and Gail does not add it"
+        } else {
+            "OctoBot's trading page does not list this venue now, so it is not known whether the pair is traded"
+        };
         state
-            .log_warn(
+            .log_skip(
+                "warn",
                 "execute",
                 format!(
-                    "{} skipped for {}/{}: {}",
+                    "{} skipped for {execution_exchange}/{}: {reason}",
                     side.to_ascii_uppercase(),
-                    execution_exchange,
                     decision.symbol,
-                    pair_activation.message
                 ),
+                json!({
+                    "exchange": execution_exchange,
+                    "symbol": decision.symbol,
+                    "side": side,
+                    "source": source,
+                }),
             )
             .await;
         return ExecutionOutcome::NotExecuted;
