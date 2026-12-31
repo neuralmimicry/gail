@@ -128,6 +128,9 @@ pub struct RiskSample {
     /// First price at or after the horizon.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_price: Option<f64>,
+    /// What the holdings the advisors were shown missed, if anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holdings: Option<String>,
 }
 
 impl RiskSample {

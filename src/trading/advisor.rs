@@ -1831,13 +1831,14 @@ fn portfolio_prompt_section(portfolio: &OctobotPortfolio) -> String {
     holdings.sort_by(|left, right| right.2.total_cmp(&left.2).then_with(|| left.0.cmp(right.0)));
     unvalued.sort_unstable();
 
-    let mut lines = vec![
+    let mut lines = portfolio.gaps.prompt_lines();
+    lines.extend([
         format!("Total portfolio value: {total}"),
         format!(
             "Holdings of ${PORTFOLIO_DUST_THRESHOLD_USD:.2} or more, largest first: {}",
             holdings.len()
         ),
-    ];
+    ]);
     lines.extend(
         holdings
             .iter()

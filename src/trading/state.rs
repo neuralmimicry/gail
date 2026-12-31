@@ -325,6 +325,12 @@ pub struct TradingStatusSnapshot {
     /// why trading is paused and where the damaged file was moved.
     #[serde(default)]
     pub state_restore_failure: Option<StateRestoreFailure>,
+    /// Orders that wait until the holdings show what an earlier one did.
+    #[serde(default)]
+    pub waiting_orders: Vec<super::order_hold::WaitingOrders>,
+    /// What the holdings Gail works with are missing.
+    #[serde(default)]
+    pub holdings: super::holdings::HoldingsStatus,
 }
 
 // ---------------------------------------------------------------------------
@@ -453,6 +459,19 @@ pub struct TradingState {
     /// Runtime-only.
     #[serde(skip)]
     pub asset_exclusions: Option<Arc<AssetExclusions>>,
+    /// Orders that wait until the holdings show what an earlier one did.
+    /// Runtime-only: after a restart every order waits for one new reading.
+    #[serde(skip)]
+    pub order_hold: super::order_hold::OrderHold,
+    /// Venues whose holdings were read before. After a restart nothing is
+    /// bought until each of them was read again ([`super::holdings`]).
+    #[serde(default)]
+    pub venues_read: std::collections::BTreeSet<String>,
+    /// Why OctoBot could not read the holdings from the exchanges when it was
+    /// last asked to ([`super::holdings::refresh`]). Runtime-only: every
+    /// evaluation asks.
+    #[serde(skip)]
+    pub holdings_not_refreshed: Option<String>,
 }
 
 impl TradingState {
@@ -460,24 +479,9 @@ impl TradingState {
     /// excluded: an order is not a position, and treating the two as the same
     /// caused both premature gating and unbounded exposure after filled orders.
     pub fn open_position_count(&self) -> usize {
-        let Some(portfolio) = self.current_portfolio.as_ref() else {
-            return 0;
-        };
-        portfolio
-            .currencies
-            .iter()
-            .filter(|(asset, balance)| {
-                !is_cash_asset(asset)
-                    && balance.total.is_finite()
-                    && balance.total > 0.0
-                    // Without a reliable USD valuation we cannot establish
-                    // that the asset is an economically meaningful position.
-                    // Do not let unvalued dust block new entries.
-                    && balance
-                        .value_usd
-                        .is_some_and(|value| value.is_finite() && value > 0.01)
-            })
-            .count()
+        self.current_portfolio
+            .as_ref()
+            .map_or(0, |portfolio| portfolio.open_positions().len())
     }
 
     pub fn new(log_ring_size: usize, trade_ring_size: usize) -> Self {
@@ -526,6 +530,9 @@ impl TradingState {
             reversal: Default::default(),
             unmoved_unreadable_state: None,
             asset_exclusions: None,
+            order_hold: Default::default(),
+            venues_read: Default::default(),
+            holdings_not_refreshed: None,
         }
     }
 
@@ -740,6 +747,8 @@ impl TradingState {
                 .map(|_| self.llm_risk_overlay.risk_score),
             llm_risk_overlay_veto: self.llm_risk_overlay.veto,
             state_restore_failure: self.state_restore_failure.clone(),
+            waiting_orders: self.order_hold.waiting(),
+            holdings: self.holdings_status(),
         }
     }
 
@@ -802,7 +811,7 @@ impl TradingState {
     }
 }
 
-fn is_cash_asset(asset: &str) -> bool {
+pub(super) fn is_cash_asset(asset: &str) -> bool {
     matches!(
         asset.trim().to_ascii_uppercase().as_str(),
         "USD" | "USDT" | "USDC" | "BUSD" | "DAI" | "EUR" | "GBP"
@@ -964,6 +973,7 @@ impl SharedTradingState {
     /// silently dropping the operator's pause, in-flight execution leases,
     /// paper/quant evidence and trade history.
     pub async fn restore(&self, path: &Path) -> StateRestoreOutcome {
+        self.0.lock().await.order_hold = super::order_hold::OrderHold::after_restart();
         let raw = match read_state_file(path).await {
             Ok(Some(raw)) => raw,
             Ok(None) => {
@@ -1020,6 +1030,7 @@ impl SharedTradingState {
             risk_gate,
             evidence,
             reversal,
+            venues_read,
             // Everything below is left out on purpose.
             // Read again from OctoBot; saved values would be out of date.
             current_portfolio: _,
@@ -1039,6 +1050,8 @@ impl SharedTradingState {
             // Never saved.
             unmoved_unreadable_state: _,
             asset_exclusions: _,
+            order_hold: _,
+            holdings_not_refreshed: _,
         } = restored;
 
         let mut state = self.0.lock().await;
@@ -1086,6 +1099,7 @@ impl SharedTradingState {
         state.risk_gate = risk_gate;
         state.evidence = evidence;
         state.reversal = reversal;
+        state.venues_read = venues_read;
         // An earlier fail-safe start stays visible until an operator resumes.
         state.state_restore_failure = state_restore_failure;
         if !same_writer {

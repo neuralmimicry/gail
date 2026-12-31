@@ -55,11 +55,9 @@ pub(super) async fn confirm(
     let started_at = now_ts();
 
     // The review may have read holdings that are minutes old.
-    let portfolio = octobot
-        .get_portfolio()
+    let portfolio = holdings::read(octobot, state, config)
         .await
         .map_err(|error| format!("holdings unavailable: {error}"))?;
-    state.0.lock().await.current_portfolio = Some(portfolio.clone());
 
     let (target_exchanges, target_currencies) = resolve_target_market_filters(config, state).await;
     let sampled = octobot
@@ -163,6 +161,7 @@ pub(super) async fn confirm(
     if score < minimum {
         return Err(format!("its fresh score {score:.3} is below {minimum:.3}"));
     }
+    decision.reviewed = true;
     if side == "sell" {
         decision.amount_usd = held_value_usd(&portfolio, &snapshots, &decision)
             .ok_or("the value of the holding is unknown")?

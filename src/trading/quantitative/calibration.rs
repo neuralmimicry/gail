@@ -80,6 +80,9 @@ pub struct PendingHorizonObservation {
     pub confidence: f64,
     pub regime: String,
     pub estimated_round_trip_cost_bps: f64,
+    /// What the holdings behind the signal missed, if anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holdings: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -97,6 +100,9 @@ pub struct ResolvedHorizonObservation {
     pub gross_return_bps: f64,
     pub estimated_round_trip_cost_bps: f64,
     pub net_return_bps: f64,
+    /// What the holdings behind the signal missed, if anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holdings: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -173,6 +179,7 @@ impl MultiHorizonCalibrationState {
                 confidence: signal.confidence,
                 regime: regime.to_string(),
                 estimated_round_trip_cost_bps: estimated_round_trip_cost_bps.max(0.0),
+                holdings: signal.holdings.clone(),
             });
             self.last_recorded_by_horizon.insert(*horizon, now);
             recorded += 1;
@@ -221,6 +228,7 @@ impl MultiHorizonCalibrationState {
                     gross_return_bps,
                     estimated_round_trip_cost_bps: pending.estimated_round_trip_cost_bps,
                     net_return_bps: gross_return_bps - pending.estimated_round_trip_cost_bps,
+                    holdings: pending.holdings,
                 });
                 summary.resolved += 1;
             }

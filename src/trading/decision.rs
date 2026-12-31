@@ -78,6 +78,24 @@ pub struct TradeDecision {
     /// per-trade edge; see `execute_if_warranted` for the gates they skip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regime_overlay: Option<RegimeOverlayIntent>,
+    /// The reading of the holdings it was planned on
+    /// ([`OrderHold`](super::order_hold::OrderHold)).
+    #[serde(skip)]
+    pub holdings_reading: u64,
+    /// What the holdings behind it missed
+    /// ([`HoldingsGaps::mark`](super::holdings::HoldingsGaps::mark)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdings: Option<String>,
+    /// A review chose it, among coins that are not held yet if it buys.
+    #[serde(skip)]
+    pub reviewed: bool,
+    /// How much of the coin was held when its size was worked out, if the
+    /// size depends on that.
+    #[serde(skip)]
+    pub sized_on_holding: Option<f64>,
+    /// The prices by coin that the trend rule sized it on.
+    #[serde(skip)]
+    pub trend_prices: std::collections::BTreeMap<String, f64>,
 }
 
 /// Why the regime overlay produced a decision, carried into execution, logs
@@ -131,6 +149,11 @@ impl TradeDecision {
             holding_horizon_seconds: None,
             portfolio_target_weight: None,
             regime_overlay: None,
+            holdings_reading: 0,
+            holdings: None,
+            reviewed: false,
+            sized_on_holding: None,
+            trend_prices: Default::default(),
         }
     }
 }
@@ -197,7 +220,10 @@ impl DecisionEngine {
         config: &TradingConfig,
     ) -> TradeDecision {
         match state.pending_override {
-            Some(ref ov) => self.apply_override(ov, config),
+            Some(ref ov) => TradeDecision {
+                holdings_reading: state.order_hold.reading(),
+                ..self.apply_override(ov, config)
+            },
             None => self.decide_market(fuzzy, consensus, best_market, state, config),
         }
     }
@@ -442,6 +468,9 @@ impl DecisionEngine {
             effective_config.micro_trade_max_usd,
         ) * portfolio_target_weight.unwrap_or(1.0);
 
+        let sized_on_holding = portfolio_target_weight
+            .map(|_| super::holdings::held_amount(state.current_portfolio.as_ref(), &symbol));
+
         // Build rationale from top AI opinions and ROI feedback context.
         let rationale = build_rationale(
             &action,
@@ -490,6 +519,11 @@ impl DecisionEngine {
             holding_horizon_seconds,
             portfolio_target_weight,
             regime_overlay: None,
+            holdings_reading: state.order_hold.reading(),
+            holdings: None,
+            reviewed: false,
+            sized_on_holding,
+            trend_prices: Default::default(),
         }
     }
 
@@ -537,6 +571,11 @@ impl DecisionEngine {
             holding_horizon_seconds: None,
             portfolio_target_weight: None,
             regime_overlay: None,
+            holdings_reading: 0,
+            holdings: None,
+            reviewed: false,
+            sized_on_holding: None,
+            trend_prices: Default::default(),
         }
     }
 }
@@ -544,6 +583,11 @@ impl DecisionEngine {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// The limit on open positions in force.
+pub(super) fn max_open_positions(state: &TradingState, config: &TradingConfig) -> usize {
+    EffectiveConfig::from(config, &state.config_overrides, config.fuzzy_weight).max_open_positions
+}
 
 struct EffectiveConfig {
     fuzzy_weight: f64,

@@ -243,6 +243,8 @@ pub struct QuantSignal {
     pub cross_sectional_score: f64,
     pub portfolio_allocations: Vec<PortfolioAllocation>,
     pub rationale: String,
+    /// What the holdings behind it missed, if anything.
+    pub holdings: Option<String>,
 }
 
 impl QuantSignal {
@@ -338,6 +340,9 @@ pub struct QuantPendingEvaluation {
     pub llm_actionable: bool,
     pub predictions: Vec<QuantPrediction>,
     pub regime_tags: RegimeTags,
+    /// What the holdings behind it missed, if anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holdings: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -367,6 +372,9 @@ pub struct QuantResolvedEvaluation {
     pub candidate_outcomes: Vec<QuantCandidateOutcome>,
     /// The market regime when the evaluation was made.
     pub regime_tags: RegimeTags,
+    /// What the holdings behind it missed, if anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holdings: Option<String>,
 }
 
 /// Persisted controller state. New fields use serde defaults so older trading
@@ -584,6 +592,7 @@ impl QuantMigrationState {
                 llm_net_return_bps,
                 candidate_outcomes,
                 regime_tags: pending.regime_tags,
+                holdings: pending.holdings,
             });
             self.total_resolved = self.total_resolved.saturating_add(1);
             update.resolved += 1;
@@ -685,6 +694,7 @@ impl QuantMigrationState {
             llm_actionable,
             predictions,
             regime_tags: regime_tags.clone(),
+            holdings: portfolio.gaps.mark(),
         });
         while self.pending.len() > config.quant_shadow_ledger_size {
             self.pending.pop_front();

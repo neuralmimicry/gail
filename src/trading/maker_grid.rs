@@ -1540,6 +1540,7 @@ mod tests {
                 amount: amount_usd,
                 price: Some(90.0),
                 status: "filled".into(),
+                acknowledged: true,
             })
         }
     }
