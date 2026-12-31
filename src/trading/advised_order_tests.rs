@@ -2324,45 +2324,87 @@ async fn nothing_is_bought_if_the_refresh_before_it_fails() {
 /// that OctoBot still lists. It is marked, and those amounts settle no wait.
 #[tokio::test]
 async fn a_sale_goes_on_with_old_holdings_and_is_marked() {
-    for broken in [Some(REFRESH), None] {
-        let world = World::with(all(Answer::hold()), trend_overlay).await;
-        world.set_portfolio(holding("TOP", 0.4, 40.0));
-        world.evaluate().await;
-        world.set_trend("TOP", false).await;
-        let planned = world.plan_trend().await;
-        assert_eq!(planned[0].holdings, None);
-        world.script().failing.extend(broken);
-        world.order_trend(planned).await;
+    for (kind, broken) in [
+        ("trend", true),
+        ("trend", false),
+        ("reviewed", true),
+        ("reviewed", false),
+    ] {
+        let case = format!("{kind}, the refresh fails: {broken}");
+        let trend = kind == "trend";
+        let world = World::with(all(Answer::hold()), |config| {
+            if trend {
+                trend_overlay(config);
+            }
+            config.portfolio_pruning_min_composite_score = 0.3;
+        })
+        .await;
+        let (asset, symbol, price, held) = if trend {
+            ("TOP", TOP, 100.0, 0.4)
+        } else {
+            ("QUIET", QUIET, 10.0, 2.0)
+        };
+        world.set_portfolio(holding(asset, held, held * price));
+        if trend {
+            world.evaluate().await;
+            world.set_trend(asset, false).await;
+            let planned = world.plan_trend().await;
+            assert_eq!(planned[0].holdings, None);
+            if broken {
+                world.script().failing.insert(REFRESH);
+            }
+            world.order_trend(planned).await;
+        } else {
+            world.script().answers = all(Answer::new("strong_sell", symbol, 0.9, 0.2));
+            world.when_asked(move |script| {
+                if broken {
+                    script.failing.insert(REFRESH);
+                }
+            });
+            let choice = review_choice(TradeAction::Sell, symbol, price, 961.0);
+            let kind = MaintenanceKind::Pruning {
+                signal_review: true,
+            };
+            world.finish_review(kind, vec![choice]).await;
+            world.script().answers = all(Answer::hold());
+        }
         world.script().failing.clear();
 
-        let old = broken.map(|_| "old".to_string());
         let log = world.log().await;
-        assert_eq!(world.orders().await, ["sell TOP/USDT"], "{log}");
+        assert_eq!(
+            world.orders().await,
+            [format!("sell {symbol}")],
+            "{case}: {log}"
+        );
         {
             let current = world.state.0.lock().await;
-            let sale = current.outcome_ledger.observations.back().unwrap();
-            assert_eq!(sale.holdings, old, "{log}");
+            // The trend rule's orders are kept out of this ledger.
+            let ledger = &current.outcome_ledger.observations;
+            let marks: Vec<_> = ledger.iter().map(|sale| sale.holdings.as_deref()).collect();
+            let mark = broken.then_some("old");
+            assert_eq!(marks, vec![mark; usize::from(!trend)], "{case}: {log}");
             let mut entries = current.activity_log.iter();
             let warning = entries.find(|entry| {
                 entry
                     .message
                     .starts_with("The sale goes on with old holdings")
             });
-            assert_eq!(warning.is_some(), old.is_some(), "{log}");
+            assert_eq!(warning.is_some(), broken, "{case}: {log}");
             if let Some(warning) = warning {
-                assert!(warning.message.ends_with(": HTTP 500"));
-                assert_eq!(warning.context["holdings"], "old");
+                assert!(warning.message.ends_with(": HTTP 500"), "{case}");
+                assert_eq!(warning.context["holdings"], "old", "{case}");
             }
         }
 
         // Less is there now. That is the sale only if the amount before it was
         // no old one.
-        world.set_portfolio(holding("TOP", 0.3, 30.0));
+        let left = held * 0.75;
+        world.set_portfolio(holding(asset, left, left * price));
         world.evaluate().await;
         let waiting = waiting_orders(&world).await;
-        assert_eq!(waiting.len(), usize::from(old.is_some()), "{waiting:?}");
+        assert_eq!(waiting.len(), usize::from(broken), "{case}: {waiting:?}");
         world.evaluate().await;
-        assert!(waiting_orders(&world).await.is_empty());
+        assert!(waiting_orders(&world).await.is_empty(), "{case}");
     }
 }
 
@@ -2413,5 +2455,76 @@ async fn an_evaluation_without_a_refresh_is_marked() {
         assert!(missed.is_null() && !status.old && status.not_refreshed.is_none());
         assert!(status.read_at > read_at);
         assert_eq!(venue_warnings(&world).await.len(), 2);
+    }
+}
+
+/// The answer to a sale is lost, and in the next cycles the refresh fails, so
+/// OctoBot goes on listing what was there before the sale. The coin is not
+/// sold again before the refresh works, neither all of it nor the next stage.
+#[tokio::test]
+async fn an_unclear_sale_is_not_repeated_while_the_refresh_fails() {
+    for (held, left, filled) in [
+        (0.4, 0.0, true),
+        (0.4, 0.4, false),
+        (0.6, 0.1, true),
+        (0.6, 0.6, false),
+    ] {
+        let case = format!("{held} held, {left} left");
+        let world = World::with(all(Answer::hold()), trend_overlay).await;
+        world.set_portfolio(holding("TOP", held, held * 100.0));
+        world.evaluate().await;
+        world.set_trend("TOP", false).await;
+        let sell = async || {
+            // Without the delay after a failed attempt: only the wait counts.
+            let mut current = world.state.0.lock().await;
+            current.regime_overlay.record_attempt("TOP", true, 0.0);
+            drop(current);
+            let planned = world.plan_trend().await;
+            let wanted = planned.len();
+            world.order_trend(planned).await;
+            wanted
+        };
+        world.script().failing.insert(ORDER);
+        assert_eq!(sell().await, 1, "{case}");
+        let first = world.order_sizes().await;
+        assert_eq!(first.len(), 1, "{case}: {}", world.log().await);
+
+        world.script().failing = HashSet::from([REFRESH]);
+        for cycle in 1..=3 {
+            // The advisors want to sell it, too.
+            world.script().answers = all(Answer::new("strong_sell", TOP, 0.9, 0.2));
+            world.evaluate().await;
+            assert_eq!(sell().await, 1, "{case}: the old holdings call for it");
+            let log = world.log().await;
+            assert_eq!(world.order_sizes().await, first, "{case}: {log}");
+            let held_back = log.matches("held until the next cycle: sell binance/TOP/USDT");
+            assert!(held_back.count() >= cycle, "{case}: {log}");
+        }
+
+        world.script().answers = all(Answer::hold());
+        world.script().failing.clear();
+        world.set_portfolio(if left > 0.0 {
+            holding("TOP", left, left * 100.0)
+        } else {
+            cash_only()
+        });
+        world.evaluate().await;
+        sell().await;
+        let log = world.log().await;
+        let sizes = world.order_sizes().await;
+        if filled {
+            // Seen in the first good reading. What is left is sold, once.
+            assert_eq!(sizes.len(), 1 + usize::from(left > 0.0), "{case}: {log}");
+            assert!(
+                sizes[1..].iter().all(|size| *size <= left * 100.0),
+                "{case}"
+            );
+            continue;
+        }
+        assert_eq!(sizes, first, "{case}: one reading is too early: {log}");
+        world.evaluate().await;
+        sell().await;
+        let log = world.log().await;
+        assert_eq!(world.order_sizes().await, [first[0]; 2], "{case}: {log}");
     }
 }

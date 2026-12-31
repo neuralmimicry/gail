@@ -1918,6 +1918,14 @@ impl OctobotClient {
                 *direct = None;
             }
 
+            // A server error can occur after OctoBot has already handed the
+            // order to an exchange, whatever its text says. Never send the
+            // order again, in full or smaller, here or to another endpoint,
+            // when the server cannot prove that the request was rejected.
+            if status.is_server_error() {
+                return Ok(OrderSubmissionAttempt::AmbiguousAccepted);
+            }
+
             if normalize_order_side(side) == Some("sell")
                 && body_has_portfolio_negative_rejection(&body)
             {
@@ -1930,13 +1938,6 @@ impl OctobotClient {
 
             if body_has_non_positive_quantity_rejection(&body) {
                 return Ok(OrderSubmissionAttempt::RejectedNonPositiveQuantity);
-            }
-
-            // A server error can occur after OctoBot has already handed the
-            // order to an exchange. Never try another mutating endpoint when
-            // the server cannot prove that the request was rejected.
-            if status.is_server_error() {
-                return Ok(OrderSubmissionAttempt::AmbiguousAccepted);
             }
 
             return Ok(OrderSubmissionAttempt::Rejected);
@@ -2747,8 +2748,9 @@ enum OrderSubmissionAttempt {
     /// The endpoint clearly rejected the order, usually via non-2xx HTTP.
     Rejected,
 
-    /// The endpoint rejected a sell request with a portfolio precision/
-    /// availability error. This is safe to retry once with a smaller amount.
+    /// The endpoint rejected a sell request (HTTP 4xx) with a portfolio
+    /// precision/availability error. This is safe to retry with a smaller
+    /// amount.
     RejectedPortfolioNegative { retry_amount_usd: Option<f64> },
 
     /// The endpoint rejected the order because quantity adaptation collapsed

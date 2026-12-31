@@ -68,8 +68,12 @@ which fallback paths are used, and how to validate behavior in production.
   order size from the venues' public APIs and `venue_min_order_cost_usd`
   (`src/trading/venue_order_rules.rs`). An order below it is not sent; it is
   treated like the 422 refusal above, with `checked_by: "gail"`.
-  - 5xx, or a 2xx without an id that has no observable side effect:
-    uncertain. Gail keeps the intent lease and tries no other endpoint.
+  - 5xx, whatever its text says, or a 2xx without an id that has no
+    observable side effect: uncertain. Gail keeps the intent lease, tries no
+    other endpoint and does not send a smaller order.
+  - 4xx to a sale with OctoBot's portfolio-negative error: the sale is sent
+    again with a smaller amount.
+  - 4xx because the adapted quantity is not positive: Gail stops.
   - Other 4xx: the next placement mode is tried.
 - Order cancellation:
   - `POST /api/orders?action=cancel_order`

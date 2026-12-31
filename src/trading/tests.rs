@@ -5615,7 +5615,7 @@ pub(super) mod tests {
             .and(path("/api/orders"))
             .and(query_param("action", "create_order"))
             .and(body_string_contains("\"amount\":4.0"))
-            .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
                 "message": "PortfolioNegativeValueError: Trying to update BNB with -0.032 but quantity was -0.032"
             })))
             .expect(1)
@@ -5708,7 +5708,7 @@ pub(super) mod tests {
             .and(path("/api/orders"))
             .and(query_param("action", "create_order"))
             .and(body_string_contains("\"amount\":21.25"))
-            .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
                 "message": "PortfolioNegativeValueError: Trying to update ETH with -0.0115 but quantity was 0.0095918"
             })))
             .expect(1)
@@ -5778,7 +5778,7 @@ pub(super) mod tests {
             .and(path("/api/orders"))
             .and(query_param("action", "create_order"))
             .and(body_string_contains("\"amount\":0.16"))
-            .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
                 "message": "Unable to create order for ETH/USDT after trying 1 exchange(s): binance: ValueError: Order quantity became non-positive after market adaptation for ETH/USDT: 0.0000"
             })))
             .expect(1)
@@ -5957,6 +5957,40 @@ pub(super) mod tests {
             "{err:?}"
         );
         server.verify().await;
+    }
+
+    /// These texts may come up after the exchange has filled the order, so with
+    /// a server error the order is not sent again, not even a smaller one.
+    #[tokio::test]
+    async fn octobot_client_never_sends_a_sale_again_after_a_server_error() {
+        for text in [
+            "PortfolioNegativeValueError: the balance is not enough",
+            "Trying to update ETH with -0.0115 but quantity was 0.0095918",
+            "Order quantity became non-positive after market adaptation for ETH/USDT: 0.0000",
+        ] {
+            for status in [500, 503] {
+                let server = MockServer::start().await;
+                mount_order_baseline(&server, 1).await;
+                Mock::given(method("POST"))
+                    .respond_with(
+                        ResponseTemplate::new(status).set_body_json(json!({ "message": text })),
+                    )
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+
+                let client = OctobotClient::new(&server.uri(), None, 10.0);
+                let err = client
+                    .place_order("binance", "ETH/USDT", "sell", 21.25)
+                    .await
+                    .expect_err("a server error is not an acknowledgement");
+                assert!(
+                    matches!(&err, OrderPlacementError::Failed(message) if message.contains("uncertain server error")),
+                    "HTTP {status} {text}: {err:?}"
+                );
+                server.verify().await;
+            }
+        }
     }
 
     #[tokio::test]
