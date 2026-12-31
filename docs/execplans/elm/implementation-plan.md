@@ -86,7 +86,7 @@ benchmark and an aarch64 cross-compile passed. The required all-target Clippy
 command ran but failed on repository-wide lint findings; no diagnostic points
 into the new numerical or ELM configuration modules. The host cannot provide a
 native model-inference parity run. The arm64 Gail and ELM worker services did
-start Ready on qc01. Runbooks, configuration, rollback, CI coverage,
+start Ready in the cluster. Runbooks, configuration, rollback, CI coverage,
 benchmarks and evaluation records are checked in.
 
 **Exit evidence:** See `docs/verification/elm/verification-results.md` and the

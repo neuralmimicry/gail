@@ -1,7 +1,7 @@
 # Native ELM baseline audit
 
 Audit date: 1 October 2026\
-Repository: `/home/pbisaacs/Developer/neuralmimicry/gail`\
+Repository: `gail`\
 Specification: `docs/specifications/rust-native-elm-v1.0.md` (provided in the working tree; third-party product wording was generalised to honour the explicit no-reference requirement)
 
 ## Checkout and build baseline

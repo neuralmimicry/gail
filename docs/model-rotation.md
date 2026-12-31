@@ -91,7 +91,7 @@ item.
   unit's cgroup limit caps it too (page cache is charged to the cgroup).
 - **VRAM budget.** Measured free VRAM, plus what the incumbent holds, minus
   `vram_reserve_gib` (0.5 by default; set more where the display or other jobs
-  use the GPU, e.g. sm00 ≥ 4, sm01 ≥ 6). Capped by `vram_budget_gib`.
+  use the GPU, for example 4 to 6). Capped by `vram_budget_gib`.
 - **Disk.** Measured free space. Bytes of the candidate already on the host
   (complete or `.part`, at the same repo and revision) count as allotted to
   it, so a deferred swap does not turn the plan into a permanent Keep.
@@ -105,18 +105,18 @@ item.
   the fallback (`storage`, `pcie_gbps`, `llama_cpp_build`, bandwidth and FLOP
   overrides on the endpoint).
 
-The planner applies these rules wherever they apply. For example, qc04 is
-configured with 31 GiB but has 128 GB; its first report replaces the stale
-figure.
+The planner applies these rules wherever they apply. For example, if a host is
+configured with 32 GiB but reports 128 GB, its first report replaces the
+configured figure.
 
 ## MoE-aware fit
 
 A mixture-of-experts model reads only a few experts per token.
 Qwen4-35B-A3B has 256 experts, 8 of them used, so about 3 GiB of its weights
 are active per token. That cuts compute and memory bandwidth per token. It
-does not cut the footprint: every expert must be reachable. On n1sdp the
-Q4_K_M uses 18.0 GiB of RAM (14.6 of it file pages) plus 14.2 GiB of VRAM,
-against 5.9 GiB in total for the 9B.
+does not cut the footprint: every expert must be reachable. On one measured
+host the Q4_K_M uses 18.0 GiB of RAM (14.6 of it file pages) plus 14.2 GiB of
+VRAM, against 5.9 GiB in total for the 9B.
 
 The GGUF header of Qwen4-35B-A3B Q4_K_M (`qwen4exp`, 30.6 GiB) splits into:
 
@@ -158,19 +158,19 @@ Speed estimates use the same placement:
   that holds them, plus paging and lazy-row reads.
 - **Prompt:** compute per token. When experts sit on the CPU with op offload,
   it adds streaming those experts over PCIe once per micro-batch. This is
-  why sm00, an RTX 3060 on a PCIe Gen3 x1 riser (about 1 GB/s), manages
-  about 41 tok/s on prompts. The planner compares op offload at micro-batch
-  512, 1024 and 2048 (if VRAM allows) with `--no-op-offload`, and emits the
-  faster option.
+  why a GPU on a PCIe Gen3 x1 link (about 1 GB/s) can be slow on prompts,
+  however fast the GPU itself is. The planner compares op offload at
+  micro-batch 512, 1024 and 2048 (if VRAM allows) with `--no-op-offload`, and
+  emits the faster option.
 
 The incumbent's measured speed calibrates the CPU-side estimates only when
-it is a dense model running from RAM (the qc hosts today). Two kinds of
-incumbent would inflate the calibration, so they leave the estimate
-uncalibrated until a canary measures the new model:
+it is a dense model running from RAM. Two kinds of incumbent would inflate the
+calibration, so they leave the estimate uncalibrated until a canary measures
+the new model:
 
 - A GPU-offloaded incumbent keeps host buffers resident that it never reads
-  per token. sm01's 9B holds 8.3 GiB of host memory and 5.3 GiB of VRAM at
-  46 tok/s.
+  per token. A 9B model can hold more host memory than VRAM and still generate
+  at GPU speed.
 - A MoE incumbent reads only its active share per token.
 
 Estimates steer routing and arguments only; they never block an upgrade.
@@ -214,9 +214,8 @@ The `qwen-latest` and `qwen` aliases work as follows:
 4. Share requests between equals in proportion to their weight hints
    (weighted round robin).
 
-Profiles with weight 0 (held out of the pool, e.g. qc01) and trained profiles
-that share a host group are skipped. Explicit model names keep their
-existing routes.
+Profiles with weight 0 (held out of the pool) and trained profiles that share a
+host group are skipped. Explicit model names keep their existing routes.
 
 The advisor pool weights and the trading quorum are not changed by these
 hints. Whether they should feed the advisor pool is an open question for the
@@ -375,9 +374,9 @@ A public score alone never switches vendors.
 ## llama.cpp builds
 
 New architectures need new llama.cpp builds. Qwen4 (`qwen4exp`) needs b13141
-or later; the estate's qc hosts run b11670/b11370. `llama_cpp.min_builds`
-maps architectures to minimum builds (`qwen4exp` and `qwen4_moe` are
-13141); `fit_min_build` is the first build with `--fit`.
+or later. `llama_cpp.min_builds` maps architectures to minimum builds
+(`qwen4exp` and `qwen4_moe` are 13141); `fit_min_build` is the first build with
+`--fit`.
 
 - **The plan.** A host whose reported build is too old for the desired model
   stays `rotate`, because the newer model is still the target. It also gets:
@@ -387,7 +386,7 @@ maps architectures to minimum builds (`qwen4exp` and `qwen4_moe` are
     with a `build` request for the build scheduler (below).
 
   A reported build number decides, because an architecture name can predate
-  the implementation a release needs. The estate's b11670 `libllama.so`
+  the implementation a release needs. For example, the b11670 `libllama.so`
   already contains an early `qwen4exp`. Only without a build number does the
   architecture check decide. An unknown build gives a `llama_cpp_unknown`
   item.
@@ -406,15 +405,15 @@ request, and the plan's `builds` merges them into one per target:
 
 | Field | Meaning |
 |---|---|
-| `target` | `centriq2400` (qc hosts), `neoverse-n1-cuda` (n1sdp), `broadwell-cuda` (sm00, sm01); from the host's CPU and GPU |
+| `target` | `centriq2400`, `neoverse-n1-cuda` or `broadwell-cuda`; from the host's CPU and GPU |
 | `arch`, `cuda` | `aarch64` or `x86_64`; whether the build needs CUDA |
 | `min_build`, `architecture` | the oldest build that serves the model (`13141`), and the GGUF architecture that needs it |
 | `est_cores`, `est_peak_ram_gib` | the estimate the scheduler places by: 4 jobs, about 5 GiB CPU-only, 14 GiB with CUDA |
 | `min_ram_gib`, `ram_per_job_gib` | peak RAM at one job, and per extra job, so a scheduler can cut `-j` to fit |
 | `hosts` | hosts waiting for the artefact |
 | `cross_compile` | for aarch64 targets: an x86_64 builder with the `aarch64-linux-gnu` toolchain and `-mcpu` tuning, plus the CUDA cross toolkit (sbsa) for `-cuda` |
-| `native_builders` | estate hosts of the same architecture with their spare RAM, cores, the jobs that fit and `fits_now` |
-| `never_on` | `llama_cpp.never_build_on` (`qc*`) |
+| `native_builders` | configured hosts of the same architecture with their spare RAM, cores, the jobs that fit and `fits_now` |
+| `never_on` | `llama_cpp.never_build_on` (host-name patterns) |
 
 CUDA builds cost several times more than CPU-only builds, because nvcc
 compiles the ggml-cuda kernel instances. The estimates come from
@@ -437,33 +436,32 @@ lends at most `llama_cpp.advisor_build_core_fraction` (0.5) of its cores,
 however idle the 5-minute load looks: the advisor needs them the moment a
 request arrives.
 
-**The scheduling rule** (owner, 23 December 2026). ARM64 builds can run on
-n1sdp, but n1sdp has only 32 GB and 4 cores and serves Qwen4.
+**The scheduling rule.** A host that serves a model can also build, but the
+running server comes first.
 
-- Build on n1sdp only if the build fits beside its running server
+- Build on such a host only if the build fits beside its running server
   (`native_builders[].fits_now`, with that many `jobs`).
 - Otherwise, schedule the build elsewhere by spare capacity, for example as
   an x86_64-to-aarch64 cross-compile (`cross_compile`).
-- Never build on the Centriq qc hosts (`never_on`). Heavy aarch64 builds
-  crashed qc01 and qc00.
+- Never build on a host that matches `never_on`. List hosts there that are not
+  stable under a long, heavy compile.
 - Never pin a target to one builder. `native_builders` lists candidates, not
   a choice.
-- GitHub-hosted runners are not allowed.
 
-### Proposed delivery (for swarmhpc)
+### Delivering a build
 
 1. **Schedule** each request in the plan's `builds` by the rule above,
    pinned to a llama.cpp tag at or above `min_build`. Typical outcomes:
 
-   | Artefact | Hosts | Likely builder |
-   |---|---|---|
-   | `centriq2400` | qc00–qc05 | n1sdp when it fits (CPU-only, about 5 GiB), else an x86_64 cross-compile (`-mcpu=falkor`) |
-   | `neoverse-n1-cuda` | n1sdp | An x86_64 cross-compile with the sbsa CUDA toolkit (about 14 GiB does not fit beside n1sdp's Qwen4) |
-   | `broadwell-cuda` | sm00, sm01 | Any x86_64 host with spare capacity, under a capped slice, with `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` |
+   | Artefact | Likely builder |
+   |---|---|
+   | `centriq2400` | An aarch64 host when it fits (CPU-only, about 5 GiB), else an x86_64 cross-compile (`-mcpu=falkor`) |
+   | `neoverse-n1-cuda` | An aarch64 host with about 14 GiB to spare, else an x86_64 cross-compile with the sbsa CUDA toolkit |
+   | `broadwell-cuda` | Any x86_64 host with spare capacity, under a capped slice, with `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` |
 
-2. **Publish** each artefact (tarball plus `sha256`) to the qc01 NFS mirror
-   at `/srv/gail-training/llama.cpp/<tag>/<target>/`.
-3. **Install** with the swarmhpc `llama_cpp` role:
+2. **Publish** each artefact (tarball plus `sha256`) to a mirror that the hosts
+   can read, for example `<mirror>/llama.cpp/<tag>/<target>/`.
+3. **Install** it with your configuration management:
    - verify the sha256;
    - unpack to `/opt/llama.cpp/<tag>-<target>`;
    - switch the `/opt/llama.cpp/current` symlink;
@@ -485,19 +483,19 @@ either side can hold rotation back.
 |---|---|
 | `plan_only` (default) | Measures and reports the host (facts), and reports `planned`. No downloads, no processes, no restarts, no requests to the production unit. |
 | `canary` | 0. Removes stranded downloads (see [Stranded downloads](#stranded-downloads)).<br>1. Refreshes the incumbent's eval baseline if it is missing or stale (7 requests to the production unit), only under the lease and while the endpoint is idle.<br>2. Refuses a llama.cpp build that does not know the GGUF architecture, before downloading.<br>3. Checks disk space, including `disk_margin_gib`.<br>4. Downloads from a LAN mirror (`mirror_dirs/<repo>/<file>`) or the Hub. Downloads resume, are pinned to the revision and are sha256-verified.<br>5. Checks the downloaded file's architecture against the build again.<br>6. Takes the rotation lease, then starts a canary `llama-server` on `canary_port` with the plan's placement arguments, only when `MemAvailable` minus production's file-backed resident set (its mmap'd weights) covers the estimate plus headroom. mmap is on where storage pages well; `--no-mmap` is used elsewhere. If production holds the VRAM the canary needs, it runs on the CPU as a functional check only: `-ngl 0`, `--device none` (builds that know it) and no visible CUDA/HIP devices, so it never creates a GPU context.<br>7. Puts the canary through the eval set. A functional failure fails it; speed does not. Requests that time out or fail in transport are unanswered, not wrong: a verdict that depends on them is `canary_inconclusive` (retried, never a failure record).<br>8. Records RSS (anonymous and file), VRAM, speeds, the eval and the routing usability. The production unit is never touched. |
-| `rotate` | Everything in `canary`, then:<br>1. Takes the shared service-hook lock (`/run/lock/swarmhpc-service-hook.lock`, non-blocking).<br>2. Requires Gail's gate to be open and the rotation lease.<br>2a. Re-measures memory and VRAM right before the restart; if the model no longer fits (with what the incumbent gives back), the swap is deferred (`swap_deferred_memory`).<br>3. Writes the drop-in `/etc/systemd/system/<unit>.service.d/60-gail-model-rotation.conf`, which replaces `ExecStart` with the model, alias, `serve_args` and the plan's arguments.<br>4. Runs `daemon-reload` and `try-restart`.<br>5. Waits for `/health` and requires `/v1/models` to list the new alias. A unit that fails or stops while loading is rolled back at once, not after the start timeout.<br>6. Repeats the JSON check, or runs the full eval when there was no GPU-placed side-by-side canary.<br>7. On a functional failure, restores the previous drop-in, restarts and re-checks health (`rolled_back`). A slow but working model stays, with `usable: false`. An in-place check where fewer than `in_place_min_answered_fraction` (0.5) of the tasks were answered is no verdict, but the unit is not serving either (the advisor pool calls the host directly), so it is rolled back without a failure record (`rolled_back_unanswered`, exit 14) and backs off like an inconclusive canary. If at least that share was answered and every answer passed, the swap stands (noted). |
+| `rotate` | Everything in `canary`, then:<br>1. Takes the shared service-hook lock (`executor.lock_path`, non-blocking).<br>2. Requires Gail's gate to be open and the rotation lease.<br>2a. Re-measures memory and VRAM right before the restart; if the model no longer fits (with what the incumbent gives back), the swap is deferred (`swap_deferred_memory`).<br>3. Writes the drop-in `/etc/systemd/system/<unit>.service.d/60-gail-model-rotation.conf`, which replaces `ExecStart` with the model, alias, `serve_args` and the plan's arguments.<br>4. Runs `daemon-reload` and `try-restart`.<br>5. Waits for `/health` and requires `/v1/models` to list the new alias. A unit that fails or stops while loading is rolled back at once, not after the start timeout.<br>6. Repeats the JSON check, or runs the full eval when there was no GPU-placed side-by-side canary.<br>7. On a functional failure, restores the previous drop-in, restarts and re-checks health (`rolled_back`). A slow but working model stays, with `usable: false`. An in-place check where fewer than `in_place_min_answered_fraction` (0.5) of the tasks were answered is no verdict, but the unit is not serving either (the advisor pool calls the host directly), so it is rolled back without a failure record (`rolled_back_unanswered`, exit 14) and backs off like an inconclusive canary. If at least that share was answered and every answer passed, the swap stands (noted). |
 
 If the host does not have enough free memory for a side-by-side canary:
 
 - **`canary` mode** reports `canary_deferred_memory` and swaps nothing.
 - **`rotate` mode, ordinary endpoint:** the swap itself is the canary, under
   the gate, with the full eval in place and with rollback.
-- **`rotate` mode, unique-tier endpoint** (`unique_tier: true`, n1sdp): never
+- **`rotate` mode, unique-tier endpoint** (`unique_tier: true`): never
   swapped in place. It needs a side-by-side canary that passed, plus
   `allow_unique_tier_swap: true`.
 
-Deleting the drop-in and restarting the unit returns the host to the model
-Ansible rendered.
+Deleting the drop-in and restarting the unit returns the host to the model in
+its own unit file.
 
 Every status the executor writes or posts carries the previous run's
 `failed_candidates` and `incumbent_eval` forward, including the early
@@ -571,10 +569,9 @@ treated as empty.
 
 **Leases need one Gail replica, or a shared filesystem with working
 `flock`.** A hostPath is per node: replicas on two nodes would each lock and
-read their own file and could grant conflicting leases. The live deployment
-runs one replica with the Recreate strategy and keeps `/app/data` on a
-hostPath on qc01, so this holds. Before scaling Gail out, move `lease_path`
-to shared storage that supports `flock` (not every NFS setup does). `lease_path` and
+read their own file and could grant conflicting leases. One replica with the
+Recreate strategy meets this requirement, also with `status_dir` on a
+hostPath. Before scaling Gail out, move `lease_path` to shared storage that supports `flock` (not every NFS setup does). `lease_path` and
 `vendor_discovery.cache_path` default to `leases.json` and `vendors.json`
 next to `status_dir`, the persistent volume, unless set. A host without the
 lease reports `busy_lease` (exit 10) and retries.
@@ -618,7 +615,7 @@ These are the same codes the quiet-restart hooks use.
 
 Promote one host at a time, ordinary hosts before unique-tier ones.
 
-1. **Install the executor** (swarmhpc): the `gail --role model-rotator` timer
+1. **Install the executor**: the `gail --role model-rotator` timer
    with `executor.mode: plan_only`, `collect_facts: true` and
    `report_to_gail: true`. Give it a token with scopes
    `[status, model_rotation]` listed explicitly (an unscoped or `*` token is
@@ -652,7 +649,7 @@ Promote one host at a time, ordinary hosts before unique-tier ones.
    with a healthy peer). Watch `state: rotated` and the routing hint. A slow
    host stays on the new model with a low weight or `usable: false`. That is
    the policy, not a fault.
-5. **Unique tier** (n1sdp): set `allow_unique_tier_swap: true` only after a
+5. **Unique tier**: set `allow_unique_tier_swap: true` only after a
    side-by-side canary there has passed.
 6. **Roll back by hand** (if ever needed): delete the drop-in, restart the
    unit, and set that executor's `mode: plan_only`.
@@ -665,9 +662,9 @@ model_rotation:
   mode: plan_only               # plan_only | canary | rotate (written into plans)
   poll_interval_seconds: 21600  # Hub poll (>= 900)
   probe_interval_seconds: 60    # GET <profile base_url>/models per endpoint
-  plan_path: /srv/gail-training/model-rotation/plan.json
-  status_dir: /srv/gail-training/model-rotation/status
-  catalog_cache_path: /srv/gail-training/model-rotation/catalog.json
+  plan_path: /app/data/model-rotation/plan.json
+  status_dir: /app/data/model-rotation/status
+  catalog_cache_path: /app/data/model-rotation/catalog.json
   # lease_path: default leases.json next to status_dir (one Gail replica, or shared storage with flock)
   memory_headroom_gib: 4
   kv_cache_gib: 2               # KV allowance only when the GGUF header is unknown
@@ -729,14 +726,14 @@ model_rotation:
     fit_min_build: 13141
     build_cpu: {jobs: 4, base_ram_gib: 1, ram_per_job_gib: 1}    # ~5 GiB at 4 jobs
     build_cuda: {jobs: 4, base_ram_gib: 2, ram_per_job_gib: 3}   # ~14 GiB at 4 jobs
-    never_build_on: ["qc*"]
+    never_build_on: ["edge-*"]         # host-name patterns; set your own
     advisor_build_core_fraction: 0.5   # most an advisor host lends to a build
   endpoints:
-    - host: qc00                # matches executor.host_id
+    - host: host-a              # matches executor.host_id
       tier: cpu-overflow        # failover peers share a tier
-      ram_available_gib: 31     # fallbacks while no fresh facts exist
+      ram_available_gib: 32     # fallbacks while no fresh facts exist
       current_resident_gib: 6
-      disk_free_gib: 84
+      disk_free_gib: 100
       storage: ssd              # nvme | ssd | hdd | network | ram | unknown
       current_model: "qwen3.5:9b"
       advisor: none             # REQUIRED: none | member (in the advisor pool) | primary (the big advisor); unset refuses every lease
@@ -745,13 +742,13 @@ model_rotation:
       # llama_cpp_build, pcie_gbps, memory_bandwidth_gbps, vram_bandwidth_gbps,
       # cpu_gflops, gpu_tflops, unique_tier, allow_unique_tier_swap
   executor:                     # host side (gail --role model-rotator)
-    host_id: qc00
+    host_id: host-a
     mode: plan_only
     plan_url: http://gail.../v1/model-rotation/plan   # or plan_path
     gail_base_url: http://gail...                       # gate and status reports
     gail_token_env: GAIL_MODEL_ROTATION_TOKEN           # scopes: status, model_rotation
-    models_dir: /srv/llm-models/gail
-    mirror_dirs: [/srv/gail-training/model-rotation/mirror]
+    models_dir: /var/lib/models
+    mirror_dirs: [/mnt/model-mirror]
     llama_server_bin: /opt/llama.cpp/current/bin/llama-server
     llama_service: llama-cpp
     serve_args: [--host, 0.0.0.0, --port, "18080", -c, "16384", --threads, "32", --metrics]
@@ -838,20 +835,17 @@ Prometheus series:
 
 ## Evidence
 
-`docs/model-rotation/evidence/plan-2026-12-10.json` is the 10 December
-plan-only run with the conservative fit. At that time every estate llama.cpp
-build was b11670 or older and predated Qwen4.
+The header read of 23 December 2026 (ggml-org revision `3491e7cd`) gave the
+tensor classes above. The memory figures of the Q4_K_M are from a running
+server (b13141).
 
-The 23 December header read (ggml-org revision `3491e7cd`) gave the tensor
-classes above. The n1sdp figures are from its live Qwen4 unit (b13141).
-
-The sm00 trial on 23 December ran on 2× E5-2620 v4 shared with other work,
-with an RTX 3060 on a Gen3 x1 riser:
+A trial on the same day used a dual-socket Broadwell server that was shared
+with other work, with a 12 GB GPU on a PCIe Gen3 x1 link:
 
 | Setting | Generation (tok/s) | Prompt (tok/s) |
 |---|---|---|
 | Default | 0.75–1.3 | not recorded |
 | `CPUWeight=1000` | 6.3–8.7 | about 41 |
 
-It was rolled back for speed. Under this policy it would have stayed on Qwen4
-with a low routing weight, and prefill-heavy work would have gone elsewhere.
+Under this policy such a host stays on Qwen4 with a low routing weight, and
+prefill-heavy work goes to other hosts.

@@ -73,9 +73,9 @@ Two identities are used intentionally:
 
 Trading always deduplicates by model-work identity. Among equivalent endpoints,
 it reuses Gail's live routing score, which includes health, NMC pressure,
-resource saturation, recent usage, latency and queue telemetry. This allows a
-faster endpoint such as qc02 to win without issuing the same advisory to qc00,
-qc02 and qc03 simultaneously.
+resource saturation, recent usage, latency and queue telemetry. This allows the
+faster endpoint to win without issuing the same advisory to every equivalent
+endpoint simultaneously.
 
 `selection_mode: fastest` retains replica racing because callers explicitly ask
 for lowest observed response time. `best` and `round_robin` avoid duplicate
@@ -308,7 +308,7 @@ After deployment, verify:
 1. `compacted oversized provider prompt before dispatch` appears instead of
    upstream context-overflow errors for oversized histories.
 2. Trading advisory rounds contain only one endpoint for each provider/model.
-3. qc02/qc03 can show simultaneous inference while each endpoint respects its
+3. Separate endpoints can show simultaneous inference while each respects its
    own concurrency limit.
 4. `duplicate_intents_dropped` remains visible in decision log context and no
    cross-exchange duplicate buys reach OctoBot.

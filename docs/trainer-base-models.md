@@ -135,10 +135,10 @@ The weights the text model has to hold, before activations, are:
 
 | Setup | Weights resident | Fits the estate? |
 |---|---|---|
-| bf16 LoRA | about 103 GiB | No. The largest GPU is the RTX 2000 Ada (16 GB) on n1sdp, and the sm00/sm01 RTX 3060s have 12 GB each. |
+| bf16 LoRA | about 103 GiB | No. The largest GPU is an RTX 2000 Ada (16 GB), and the RTX 3060s have 12 GB each. |
 | 4-bit QLoRA (bitsandbytes, Transformers 5.27) | about 101 GiB, because only about 1.8 B `nn.Linear` parameters are quantised; the experts and the PLE table stay in bf16 | No. QLoRA saves only about 2 GiB on this model. |
 | 4-bit experts with the PLE table kept on the CPU (needs a MoE-aware quantiser that the trainer does not have) | about 20 GiB GPU plus about 40 GiB host RAM | No. That exceeds 16 GB, and each host has a single GPU. |
-| CPU float32 (current Slurm path; qc0x CPUs lack BF16) | about 207 GiB per rank | No. Ranks are capped at 40 GB, and data-parallel ranks each hold a full copy. |
+| CPU float32 (current Slurm path; its CPUs lack BF16) | about 207 GiB per rank | No. Ranks are capped at 40 GB, and data-parallel ranks each hold a full copy. |
 
 For comparison, the 4B base trains in about 24 GiB per float32 CPU rank
 today.

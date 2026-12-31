@@ -129,7 +129,7 @@ cargo clippy --locked --all-targets
 The script runs every test under `trading::`, including colocated economics and outcome tests. GitHub workflows build and test both amd64 and arm64. After those checks pass, deploy the pinned Gail image and authority configuration with:
 
 ```bash
-cd /home/pbisaacs/Developer/swarmhpc/swarmhpc/ansible
+cd <deployment-checkout>/ansible
 ansible-playbook continuum_tenant_octobot_site.yml
 ansible-playbook continuum_tenant_gail_site.yml
 ```

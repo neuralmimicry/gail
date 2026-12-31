@@ -2,7 +2,7 @@
 
 `elm.mode: 'on'` and `GAIL_ELM_MODE=on` are aliases for the existing automatic
 mode. They retain task permissions, qualification, rollout and influence gates.
-The production ELM settings also live in SwarmHPC's Spirit host profile so another
+Keep the production ELM settings in the deployment's host profile too, so another
 Gail deployment entrypoint cannot omit them when regenerating the shared Secret.
 The worker and serving processes must use the same ELM-enabled image and registry.
 
@@ -24,7 +24,7 @@ trading limits, live/paper mode or order submission.
 
 ## Production rollout
 
-Run from `/home/pbisaacs/Developer/swarmhpc/swarmhpc/ansible` after reviewing
+Run from the `ansible` directory of the deployment checkout after reviewing
 the inventory and site variables:
 
     ANSIBLE_CONFIG=./ansible.cfg ansible-playbook -i inventory/hosts.ini continuum_tenant_gail_site.yml --syntax-check
@@ -32,7 +32,7 @@ the inventory and site variables:
     ANSIBLE_CONFIG=./ansible.cfg ansible-playbook -i inventory/hosts.ini continuum_tenant_grafana_site.yml --syntax-check
     ANSIBLE_CONFIG=./ansible.cfg ansible-playbook -i inventory/hosts.ini continuum_tenant_grafana_site.yml
 
-The Gail play refuses to deploy unless `/srv/gail-training` is mounted from
+The Gail play refuses to deploy unless the Gail data directory is mounted from
 the configured persistent storage. Verify the Gail, ELM trainer, mirror and
 existing trainer rollouts are Ready, then check `/metrics` for each task's
 `mode`, `model_stage`, `stage_ceiling`, `qualified_model_available`,
@@ -176,7 +176,7 @@ dashboard ConfigMap update, rerun the Grafana play through the established
 Ansible checkout to force one deployment restart and retry file provisioning:
 
 ```bash
-cd /home/pbisaacs/Developer/swarmhpc/swarmhpc/ansible
+cd <deployment-checkout>/ansible
 ANSIBLE_CONFIG=./ansible.cfg ansible-playbook -i inventory/hosts.ini \
   continuum_tenant_grafana_site.yml \
   --extra-vars continuum_tenant_k8s_app_force_rollout_restart=true
@@ -189,8 +189,8 @@ startup log finishes dashboard provisioning without a save error, and the
 ## Persistent state and data
 
 The Gail deployment and its trainer, mirror and ELM worker pods use the same
-`/app/data` mount. On qc01, the `gail-data` claim is Bound on the
-`continuum-shared` storage class and backs `/srv/gail-training`; Ansible checks
+`/app/data` mount. The `gail-data` claim is Bound on the
+`continuum-shared` storage class and backs that directory; Ansible checks
 that it is an active mount before applying workload manifests. A missing volume
 therefore fails deployment instead of silently placing state on the node root
 filesystem.
@@ -205,7 +205,7 @@ filesystem while database-backed transactional state uses PostgreSQL. Include
 both PostgreSQL and Gail data-volume backups in recovery drills; a bound backup
 claim is not a substitute for an off-node copy and a tested restore.
 
-Keep `/srv/gail-training/elm` and its approved dataset manifest when replacing
+Keep `/app/data/elm` and its approved dataset manifest when replacing
 images or recreating pods. The current production path is
 `/app/data/elm/approved-manifest.json`; it was absent during this rollout, so
 automatic training had no permitted input and qualification remained blocked.

@@ -16,7 +16,7 @@ and rollout behaviour; they do not qualify a production model.
 | Default-feature tests | `cargo test --locked` | Passed: 493 library tests, 1 QLoRA binary test, and 0 doctests; all passed |
 | aarch64 CPU-only compile | `cargo check --target aarch64-unknown-linux-gnu --locked --no-default-features --features elm` | Passed after the final ledger decoder fix. |
 | x86_64 CPU | Local host | Passed for fixture tests and benchmark; Intel Core i9-9880H, Linux, 16 reported CPUs |
-| aarch64 CPU runtime | qc01 production node | The arm64 Gail, ELM trainer, mirror and existing trainer pods started Ready and served runtime work. Numerical inference parity and target-hardware benchmarking were not run because there is no qualified model. |
+| aarch64 CPU runtime | arm64 production node | The arm64 Gail, ELM trainer, mirror and existing trainer pods started Ready and served runtime work. Numerical inference parity and target-hardware benchmarking were not run because there is no qualified model. |
 
 The earlier pre-change `cargo test --locked --no-default-features` attempt ran
 483 library tests successfully, but its doctest compilation overlapped active
@@ -35,7 +35,7 @@ The final Gail Ansible play passed syntax validation and completed with 208
 tasks OK, 15 changed, no unreachable hosts and no failures. Its persistent-mount
 assertion passed. The deployed image is
 `ghcr.io/neuralmimicry/gail:2c049b422928`; Gail, the ELM trainer, the mirror
-worker and the existing trainer worker were all Ready on qc01 with no pod
+worker and the existing trainer worker were all Ready on the arm64 node with no pod
 restarts at verification time. The mirror worker processed PostgreSQL ledger
 batches and recorded comparative-validation results after the `INTEGER` to
 Rust `i32` decoder correction.
@@ -72,7 +72,7 @@ names to Grafana with the same task mode and model-stage context.
 
 Persistence was checked on the deployed host. Gail's `gail-data` claim is
 Bound on the `continuum-shared` storage class (5 GiB, RWX); it is mounted at
-`/app/data`, backed on qc01 by `/srv/gail-training`. The ELM worker logs its
+`/app/data`, backed by a persistent volume. The ELM worker logs its
 durable queue at `/app/data/elm/jobs`, and the ELM registry directory exists
 on the same mount. The PostgreSQL StatefulSet is Ready with its 20 GiB
 `postgres-data-postgres-0` claim Bound on `continuum-shared`; its separate
