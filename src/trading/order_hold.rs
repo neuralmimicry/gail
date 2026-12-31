@@ -42,6 +42,9 @@ struct OrderRequest {
     since: f64,
     /// The coin's holding on the venue just before, if it was known.
     held_before: Option<f64>,
+    /// Orders of the coin that were open on the venue before. None of them can
+    /// be the one requested, whatever its type.
+    open_before: BTreeSet<String>,
     /// New readings of this venue since.
     readings: u32,
     /// Why no reading settles it yet.
@@ -129,13 +132,14 @@ impl OrderHold {
     }
 
     /// An order request is about to be sent. Until it is answered it counts as
-    /// unclear.
+    /// unclear. `open_orders`: as they were last listed.
     pub(super) fn requested(
         &mut self,
         exchange: &str,
         symbol: &str,
         side: &str,
         holdings: Option<&OctobotPortfolio>,
+        open_orders: &[OctobotOrder],
     ) {
         let key = key(exchange, symbol);
         let request = OrderRequest {
@@ -143,6 +147,11 @@ impl OrderHold {
             unclear: true,
             since: now_ts(),
             held_before: holdings.and_then(|holdings| held(holdings, &key)),
+            open_before: open_orders
+                .iter()
+                .filter(|order| self::key(&order.exchange, &order.symbol) == key)
+                .map(|order| order.id.clone())
+                .collect(),
             readings: 0,
             open_point: "the holdings were not read again yet".to_string(),
             settled_by: None,
@@ -277,7 +286,9 @@ impl OrderHold {
                 }
             });
             let open = open_orders.iter().any(|order| {
-                self::key(&order.exchange, &order.symbol) == *key && !rests(&order.order_type)
+                self::key(&order.exchange, &order.symbol) == *key
+                    && !rests(&order.order_type)
+                    && !request.open_before.contains(&order.id)
             });
             if open {
                 request.open_point = "a market order of the coin is still open".to_string();
@@ -429,6 +440,7 @@ mod tests {
             "AAA/USDT",
             side,
             Some(&holdings("venue", "AAA", 10.0)),
+            &[],
         );
         if clear {
             hold.answered("venue", "aaa/USDT");
@@ -491,6 +503,32 @@ mod tests {
         }
     }
 
+    /// A stop order placed by hand can be listed as a market order.
+    #[test]
+    fn an_order_that_was_open_before_is_not_the_one_requested() {
+        let order = |id: &str, symbol: &str| OctobotOrder {
+            id: id.to_string(),
+            ..open_order("venue", symbol, "SELL MARKET")
+        };
+        let before = [order("by hand", "AAA/USDT"), order("other", "BBB/USDT")];
+        let sold = holdings("venue", "AAA", 9.0);
+        for (now, waits) in [
+            (vec![order("by hand", "AAA/USDT")], false),
+            (vec![order("new", "AAA/USDT")], true),
+            (
+                vec![order("by hand", "AAA/USDT"), order("new", "AAA/USDT")],
+                true,
+            ),
+            (vec![order("other", "AAA/USDT")], true),
+        ] {
+            let mut hold = OrderHold::default();
+            hold.requested("venue", "AAA/USDT", "sell", None, &before);
+            hold.read(&sold, &now);
+            hold.read(&sold, &now);
+            assert_eq!(!hold.waiting().is_empty(), waits, "{now:?}");
+        }
+    }
+
     #[test]
     fn an_order_planned_on_older_holdings_waits() {
         for clear in [false, true] {
@@ -521,7 +559,7 @@ mod tests {
                         continue;
                     }
                     sent.push(cycle);
-                    hold.requested("venue", &symbol, "sell", None);
+                    hold.requested("venue", &symbol, "sell", None, &[]);
                     if coin == refused {
                         hold.answered("venue", &symbol);
                     }

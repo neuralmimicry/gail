@@ -1295,6 +1295,27 @@ async fn a_trend_sale_that_waited_is_planned_anew() {
     assert!(world.order_sizes().await[1] <= 30.0, "today's holding");
 }
 
+/// A stop order was placed by hand and is listed as a market order while it
+/// rests. The stages of a trend sale go out all the same.
+#[tokio::test]
+async fn an_order_placed_by_hand_does_not_hold_up_a_trend_sale() {
+    let world = World::with(all(Answer::hold()), trend_overlay).await;
+    world.script().open_orders = vec![json!({
+        "id": "by hand", "exchange": "binance", "symbol": TOP,
+        "type": "SELL MARKET", "amount": "0.1", "price": "80"
+    })];
+    world.script().portfolio = holding("TOP", 0.6, 60.0);
+    world.evaluate().await;
+    world.set_trend("TOP", false).await;
+    world.order_trend(world.plan_trend().await).await;
+    world.script().portfolio = holding("TOP", 0.1, 10.0);
+    world.evaluate().await;
+    world.order_trend(world.plan_trend().await).await;
+    let log = world.log().await;
+    assert_eq!(world.orders().await, ["sell TOP/USDT"; 2], "{log}");
+    assert_eq!(warnings(&world).await, Vec::<String>::new());
+}
+
 /// The case behind the rule. A repurchase is filled but its answer is lost.
 /// The holdings cannot be read when the next one is planned, and can be read
 /// again when it is ordered: the plan would buy the same coins twice.
@@ -1435,7 +1456,7 @@ async fn the_rule_only_holds_orders_back() {
             {
                 let mut current = world.state.0.lock().await;
                 let hold = &mut current.order_hold;
-                hold.requested("binance", "BTC/USDT", "sell", None);
+                hold.requested("binance", "BTC/USDT", "sell", None, &[]);
                 if clear {
                     hold.answered("binance", "BTC/USDT");
                 }

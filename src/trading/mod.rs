@@ -6218,6 +6218,7 @@ async fn execute_with_gate_record(
             &decision.symbol,
             side,
             current.current_portfolio.as_ref(),
+            &current.open_positions,
         );
     }
     let result = octobot
