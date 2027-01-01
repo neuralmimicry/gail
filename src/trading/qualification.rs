@@ -20,6 +20,12 @@
 //! `trading.paper_qualification_require_ungated_intent` to demand at least one
 //! intent that no gate stopped as well. It is off by default; the execution
 //! monitor ([`super::evidence`]) says when the data give a reason to use it.
+//!
+//! A qualification ends after its validity, and a new one cannot be earned
+//! while it lasts: real orders leave no paper intents. So the operator is told
+//! before the end, as early as a new qualification has taken at the longest
+//! ([`PaperQualificationState::requalification_seconds`]), and again when it
+//! has ended.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -43,7 +49,61 @@ pub struct PaperQualificationState {
     pub duplicate_intents_rejected: u64,
     /// `validated_intents` per source (signal, regime overlay, gated shadow).
     pub validated_by_source: BTreeMap<String, u64>,
+    /// The first validated intent of this window, and the one that completed
+    /// the required number.
+    pub first_intent_at: Option<f64>,
+    pub intents_complete_at: Option<f64>,
+    /// The end of the qualification that this window follows, until reported.
+    pub unreported_end_at: Option<f64>,
+    /// The operator has been told that this qualification ends soon.
+    pub end_announced: bool,
     recent_intents: HashMap<String, f64>,
+}
+
+/// When evaluations completed, whichever build ran them. Kept for one validity
+/// period, and never fewer than one count needs.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EvaluationTimes {
+    completed_at: Vec<f64>,
+}
+
+impl EvaluationTimes {
+    pub fn record(&mut self, now: f64, policy: PaperQualificationPolicy) {
+        // Times after `now` come from a clock that has been set back.
+        self.completed_at.retain(|at| *at <= now);
+        self.completed_at.push(now);
+        let needed = usize::try_from(policy.min_evaluations)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
+        let surplus = self.completed_at.len().saturating_sub(needed);
+        let old = self.completed_at[..surplus]
+            .iter()
+            .take_while(|at| now - **at > policy.validity_seconds)
+            .count();
+        self.completed_at.drain(..old);
+    }
+
+    /// The longest time in which this many evaluations followed on another.
+    fn longest(&self, evaluations: u64) -> Option<f64> {
+        let steps = usize::try_from(evaluations).ok()?;
+        self.completed_at
+            .windows(steps.checked_add(1)?)
+            .map(|times| times[steps] - times[0])
+            .max_by(f64::total_cmp)
+    }
+}
+
+/// What the operator is told about a qualification, once each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum QualificationNotice {
+    EndsSoon {
+        ends_at: f64,
+        requalification_seconds: f64,
+    },
+    Ended {
+        ended_at: f64,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -91,6 +151,10 @@ impl PaperQualificationState {
         let is_new = !self.recent_intents.contains_key(intent_key);
         if is_new {
             self.validated_intents = self.validated_intents.saturating_add(1);
+            self.first_intent_at.get_or_insert(now);
+            if self.validated_intents >= policy.min_validated_intents {
+                self.intents_complete_at.get_or_insert(now);
+            }
             *self
                 .validated_by_source
                 .entry(source.to_string())
@@ -116,6 +180,61 @@ impl PaperQualificationState {
                 .is_some_and(|qualified_at| now - qualified_at <= policy.validity_seconds.max(1.0))
     }
 
+    pub fn ends_at(&self, policy: PaperQualificationPolicy) -> Option<f64> {
+        self.qualified_at
+            .map(|qualified_at| qualified_at + policy.validity_seconds.max(1.0))
+    }
+
+    /// How long a new qualification may take once a signal is there, measured
+    /// on the operation itself: the longest time the required evaluations
+    /// took, plus the time this window needed from its first validated intent
+    /// to the last one required. `None` while either has not been seen.
+    pub fn requalification_seconds(
+        &self,
+        evaluations: &EvaluationTimes,
+        policy: PaperQualificationPolicy,
+    ) -> Option<f64> {
+        let intents = self.intents_complete_at? - self.first_intent_at?;
+        Some(evaluations.longest(policy.min_evaluations)? + intents.max(0.0))
+    }
+
+    /// Whether the qualification ends sooner than a new one could be earned.
+    pub fn ends_soon(
+        &self,
+        revision: &str,
+        evaluations: &EvaluationTimes,
+        now: f64,
+        policy: PaperQualificationPolicy,
+    ) -> bool {
+        self.is_qualified(revision, now, policy)
+            && self
+                .ends_at(policy)
+                .zip(self.requalification_seconds(evaluations, policy))
+                .is_some_and(|(ends_at, needed)| ends_at - now <= needed)
+    }
+
+    /// The notice that is due now, if any. Each is returned once.
+    pub fn take_notice(
+        &mut self,
+        revision: &str,
+        evaluations: &EvaluationTimes,
+        now: f64,
+        policy: PaperQualificationPolicy,
+    ) -> Option<QualificationNotice> {
+        if let Some(ended_at) = self.unreported_end_at.take() {
+            return Some(QualificationNotice::Ended { ended_at });
+        }
+        if self.end_announced || !self.ends_soon(revision, evaluations, now, policy) {
+            return None;
+        }
+        let notice = QualificationNotice::EndsSoon {
+            ends_at: self.ends_at(policy)?,
+            requalification_seconds: self.requalification_seconds(evaluations, policy)?,
+        };
+        self.end_announced = true;
+        Some(notice)
+    }
+
     fn meets_counts(&self, policy: PaperQualificationPolicy) -> bool {
         self.observed_evaluations >= policy.min_evaluations
             && self.validated_intents >= policy.min_validated_intents
@@ -139,7 +258,9 @@ impl PaperQualificationState {
             .is_some_and(|qualified_at| now - qualified_at > policy.validity_seconds.max(1.0));
         let opened = self.build_revision != revision || expired;
         if opened {
+            let ended_at = self.ends_at(policy).filter(|_| expired);
             self.start_window(revision, evaluation_count, now);
+            self.unreported_end_at = ended_at;
         }
         self.observed_evaluations = self
             .observed_evaluations
@@ -240,6 +361,104 @@ mod tests {
 
         state.observe_intent(SOURCE_SIGNAL, "rev-a", "sell:z", 203, 113.0, policy());
         assert!(state.is_qualified("rev-a", 113.0, policy()));
+    }
+
+    /// Evaluations at `times`, the second intent right before the last one.
+    fn qualified_after(times: &[f64]) -> (PaperQualificationState, EvaluationTimes, u64) {
+        let mut state = PaperQualificationState::default();
+        let mut evaluations = EvaluationTimes::default();
+        let (last, earlier) = times.split_last().unwrap();
+        let mut count = 0;
+        for at in earlier {
+            count += 1;
+            state.observe_evaluation("rev-a", count, *at, policy());
+            evaluations.record(*at, policy());
+        }
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "buy:x", count, last - 8.0, policy());
+        state.observe_intent(SOURCE_SIGNAL, "rev-a", "sell:y", count + 1, *last, policy());
+        count += 1;
+        state.observe_evaluation("rev-a", count, *last, policy());
+        evaluations.record(*last, policy());
+        (state, evaluations, count)
+    }
+
+    #[test]
+    fn the_operator_hears_of_the_end_as_early_as_a_new_count_may_take() {
+        // Three evaluations took 45 s at the longest, the intents 8 s.
+        let (mut state, mut evaluations, mut count) =
+            qualified_after(&[0.0, 10.0, 20.0, 45.0, 55.0, 60.0]);
+        assert_eq!(state.ends_at(policy()), Some(160.0));
+        assert_eq!(
+            state.requalification_seconds(&evaluations, policy()),
+            Some(53.0)
+        );
+        let mut notices = Vec::new();
+        for now in [70.0, 80.0, 90.0, 100.0, 106.0, 107.0, 120.0, 160.0] {
+            count += 1;
+            state.observe_evaluation("rev-a", count, now, policy());
+            evaluations.record(now, policy());
+            if let Some(notice) = state.take_notice("rev-a", &evaluations, now, policy()) {
+                notices.push((now, notice));
+            }
+        }
+        let soon = QualificationNotice::EndsSoon {
+            ends_at: 160.0,
+            requalification_seconds: 53.0,
+        };
+        assert_eq!(notices, [(107.0, soon)], "once, and not a second earlier");
+
+        // The end is reported once too, whoever opens the next window.
+        let ended = Some(QualificationNotice::Ended { ended_at: 160.0 });
+        let mut by_intent = state.clone();
+        assert!(state.observe_evaluation("rev-a", count + 1, 170.0, policy()));
+        by_intent.observe_intent(SOURCE_SIGNAL, "rev-a", "z", count + 1, 169.0, policy());
+        assert!(!by_intent.observe_evaluation("rev-a", count + 1, 170.0, policy()));
+        for mut state in [state, by_intent] {
+            let mut next = || state.take_notice("rev-a", &evaluations, 170.0, policy());
+            assert_eq!((next(), next()), (ended, None));
+        }
+    }
+
+    #[test]
+    fn nothing_is_announced_without_a_qualification_or_a_measurement() {
+        let times = [0.0, 10.0, 20.0, 45.0, 55.0, 60.0];
+        let (qualified, evaluations, count) = qualified_after(&times);
+        let at_the_end = 159.0;
+        assert!(qualified.ends_soon("rev-a", &evaluations, at_the_end, policy()));
+        assert!(!qualified.ends_soon("rev-b", &evaluations, at_the_end, policy()));
+        assert!(!qualified.ends_soon("rev-a", &EvaluationTimes::default(), at_the_end, policy()));
+        assert!(!qualified.ends_soon("rev-a", &evaluations, 161.0, policy()));
+
+        // A new build ends the qualification of the old one. Whoever deploys
+        // it knows, so there is no notice.
+        let mut replaced = qualified;
+        assert!(replaced.observe_evaluation("rev-b", count + 1, 70.0, policy()));
+        assert_eq!(
+            replaced.take_notice("rev-b", &evaluations, 70.0, policy()),
+            None
+        );
+        assert!(!replaced.end_announced);
+    }
+
+    #[test]
+    fn the_evaluation_times_cover_one_validity_and_at_least_one_count() {
+        let mut times = EvaluationTimes::default();
+        assert_eq!(times.longest(3), None);
+        for at in [0.0, 50.0, 60.0, 70.0] {
+            times.record(at, policy());
+        }
+        assert_eq!(times.longest(3), Some(70.0));
+        // The long gap leaves with the validity of 100 s ...
+        times.record(100.0, policy());
+        assert_eq!(times.longest(3), Some(70.0));
+        times.record(101.0, policy());
+        assert_eq!(times.longest(3), Some(50.0));
+        // ... but one full count stays, however old it is.
+        times.record(1_000.0, policy());
+        assert_eq!(times.completed_at, [70.0, 100.0, 101.0, 1_000.0]);
+        // A clock that is set back leaves no time in the future.
+        times.record(500.0, policy());
+        assert_eq!(times.completed_at, [70.0, 100.0, 101.0, 500.0]);
     }
 
     #[test]

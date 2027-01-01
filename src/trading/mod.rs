@@ -93,7 +93,7 @@ use octobot::{
     VenueMinimumRejection,
 };
 use outcomes::{ExecutionPath, TradeMarkout};
-use qualification::PaperQualificationPolicy;
+use qualification::{PaperQualificationPolicy, QualificationNotice};
 use quant::{QuantMode, evaluate_symbol as evaluate_quant_symbol, evaluate_universe};
 use quantitative::backtest::NativeBacktestReport;
 use quantitative::regime::OverlayActionKind;
@@ -2075,6 +2075,54 @@ async fn record_completed_evaluation(
                 "min_validated_intents": policy.min_validated_intents,
             }),
         );
+    }
+    let current = &mut *current;
+    current.evaluation_times.record(completed_at, policy);
+    // Without real orders nothing is lost when the qualification ends.
+    if !config.live_execution_enabled && !config.live_execution_auto_gate_enabled {
+        return;
+    }
+    let notice = current.paper_qualification.take_notice(
+        &build_revision,
+        &current.evaluation_times,
+        completed_at,
+        policy,
+    );
+    if let Some(notice) = notice {
+        let (line, context) = qualification_notice_text(notice, completed_at, policy);
+        warn!("trading: {line}");
+        current.log("warn", "paper", line, context);
+    }
+}
+
+fn qualification_notice_text(
+    notice: QualificationNotice,
+    now: f64,
+    policy: PaperQualificationPolicy,
+) -> (String, serde_json::Value) {
+    let needs = format!(
+        "a new one needs {} evaluations and {} paper intents, and paper intents come only with a signal",
+        policy.min_evaluations, policy.min_validated_intents
+    );
+    match notice {
+        QualificationNotice::EndsSoon {
+            ends_at,
+            requalification_seconds,
+        } => (
+            format!(
+                "The paper qualification ends in {:.1} h and real orders stop, sales included; {needs}. Once a signal is there it takes up to {:.1} h",
+                (ends_at - now) / 3_600.0,
+                requalification_seconds / 3_600.0
+            ),
+            json!({
+                "ends_at": ends_at,
+                "requalification_seconds": requalification_seconds,
+            }),
+        ),
+        QualificationNotice::Ended { ended_at } => (
+            format!("The paper qualification has ended. No real orders, sales included: {needs}"),
+            json!({ "ended_at": ended_at }),
+        ),
     }
 }
 
@@ -4966,10 +5014,16 @@ pub(crate) fn live_execution_status(
         "auto_gate_enabled": config.live_execution_auto_gate_enabled,
         "paper_qualified": paper_qualified,
         "paper_revision_matches": state.paper_qualification.build_revision == revision,
-        "paper_qualification_expires_at": state
+        "paper_qualification_expires_at": state.paper_qualification.ends_at(policy),
+        "paper_qualification_ends_soon": state.paper_qualification.ends_soon(
+            &revision,
+            &state.evaluation_times,
+            now,
+            policy,
+        ),
+        "paper_requalification_seconds": state
             .paper_qualification
-            .qualified_at
-            .map(|qualified_at| qualified_at + policy.validity_seconds.max(1.0)),
+            .requalification_seconds(&state.evaluation_times, policy),
         // A runtime change does not restart the window, so it is shown here.
         "runtime_setting_changes": state.setting_changes.report(
             state.config_overrides.as_ref(),

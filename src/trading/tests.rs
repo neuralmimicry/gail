@@ -1538,6 +1538,72 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn the_log_says_when_the_paper_qualification_ends() {
+        let mut config = default_config();
+        config.paper_qualification_min_evaluations = 2;
+        config.paper_qualification_min_validated_intents = 2;
+        config.paper_qualification_validity_seconds = 1_000;
+        for (operator, auto_gate) in [(false, true), (true, false), (false, false)] {
+            config.live_execution_enabled = operator;
+            config.live_execution_auto_gate_enabled = auto_gate;
+            let revision = super::super::paper_decision_fingerprint(
+                crate::build_info::revision(),
+                None,
+                &config,
+            );
+            let policy = super::super::paper_qualification_policy(&config);
+            let state = SharedTradingState::new(100, 50);
+            let evaluate = async |at| {
+                super::super::record_completed_evaluation(&state, &config, None, at, at).await
+            };
+            for at in [0.0, 100.0, 200.0] {
+                evaluate(at).await;
+            }
+            for (key, at) in [("x", 210.0), ("y", 240.0)] {
+                let mut current = state.0.lock().await;
+                let count = current.evaluation_count;
+                let paper = &mut current.paper_qualification;
+                paper.observe_intent(SOURCE_SIGNAL, &revision, key, count, at, policy);
+                assert_eq!(paper.is_qualified(&revision, at, policy), key == "y");
+            }
+            let mut said = Vec::new();
+            for at in (300..=1_500).step_by(100) {
+                let at = f64::from(at);
+                evaluate(at).await;
+                let current = state.0.lock().await;
+                let status = super::super::live_execution_status(&current, &config, None, at);
+                assert_eq!(
+                    status["paper_qualification_ends_soon"],
+                    (1_010.0..=1_240.0).contains(&at),
+                    "{at}"
+                );
+                if at < 1_240.0 {
+                    assert_eq!(status["paper_requalification_seconds"], 230.0);
+                }
+                let warnings = current
+                    .activity_log
+                    .iter()
+                    .filter(|entry| entry.level == "warn")
+                    .collect::<Vec<_>>();
+                if warnings.len() > said.len() {
+                    said.push((at, warnings[warnings.len() - 1].message.clone()));
+                }
+            }
+            if !operator && !auto_gate {
+                assert!(said.is_empty(), "no real order is lost: {said:?}");
+                continue;
+            }
+            let [(soon_at, soon), (ended_at, ended)] = said.as_slice() else {
+                panic!("one line before and one after the end: {said:?}");
+            };
+            assert_eq!((*soon_at, *ended_at), (1_100.0, 1_300.0));
+            assert!(soon.contains("ends in 0.0 h"), "{soon}");
+            assert!(soon.contains("2 evaluations and 2 paper intents"), "{soon}");
+            assert!(ended.contains("has ended"), "{ended}");
+        }
+    }
+
+    #[tokio::test]
     async fn restarts_neither_reset_nor_shorten_the_paper_window() {
         let storage = tempfile::tempdir().unwrap();
         let mut config = default_config();
@@ -1831,7 +1897,10 @@ pub(super) mod tests {
                 "paper_qualification": { "build_revision": "revision-a", "started_at": 10.0, "last_observation_at": 11.0,
                                          "qualified_at": 12.0, "evaluation_count_at_start": 5, "observed_evaluations": 8,
                                          "validated_intents": 2, "duplicate_intents_rejected": 1,
-                                         "validated_by_source": { "signal": 2 }, "recent_intents": { "buy:x": 20.0 } },
+                                         "validated_by_source": { "signal": 2 }, "first_intent_at": 10.5,
+                                         "intents_complete_at": 11.5, "unreported_end_at": 9.5, "end_announced": true,
+                                         "recent_intents": { "buy:x": 20.0 } },
+                "evaluation_times": { "completed_at": [10.0, 11.0] },
                 "alpha_sleeves": { "evaluations": 4, "last_evaluated_at": 5.0, "last_recorded_by_sleeve": { "pairs": 1.0 } },
                 "llm_risk_overlay": { "updated_at": 1.0, "expires_at": 2.0, "risk_score": 0.25, "veto": true, "responders": 3 },
                 "regime_overlay": { "assets": { "AAA": { "symbol": "AAA/USDT", "last_switch_at": 4.0 } },
@@ -1935,6 +2004,7 @@ pub(super) mod tests {
         for field in [
             "state_writer",
             "setting_changes",
+            "evaluation_times",
             "risk_gate",
             "evidence",
             "reversal",
@@ -1942,7 +2012,15 @@ pub(super) mod tests {
             state.remove(field);
         }
         if let Some(paper) = state["paper_qualification"].as_object_mut() {
-            paper.remove("validated_by_source");
+            for field in [
+                "validated_by_source",
+                "first_intent_at",
+                "intents_complete_at",
+                "unreported_end_at",
+                "end_announced",
+            ] {
+                paper.remove(field);
+            }
         }
     }
 
@@ -1959,7 +2037,13 @@ pub(super) mod tests {
         state.persist_checked(&path).await.unwrap();
         let saved = saved_state(&path).await;
         let fresh = serde_json::to_value(crate::trading::state::TradingState::new(70, 50)).unwrap();
-        for field in ["risk_gate", "evidence", "reversal", "paper_qualification"] {
+        for field in [
+            "risk_gate",
+            "evidence",
+            "reversal",
+            "paper_qualification",
+            "evaluation_times",
+        ] {
             assert_eq!(saved.get(field), fresh.get(field), "{field}");
         }
         for field in ["paused", "trade_history", "bgb_float", "outcome_ledger"] {

@@ -316,6 +316,19 @@ intent is observed and both counts are met, and it lasts
 `paper_qualification_validity_seconds` (7 days). The first evaluation completed
 after it expires opens an empty window that needs both counts again in full.
 
+While a build is qualified, its real orders leave no paper intents, so the next
+window cannot be filled ahead of time. Gail logs one warning before the end and
+one when the qualification has ended, if real orders are switched on. The first
+comes as early as a new qualification may take once a signal is there:
+
+- the longest time the required evaluations took, among the evaluations of the
+  last validity period, whichever build ran them; plus
+- the time the current window needed from its first validated paper intent to
+  the last one required.
+
+The live execution status shows that time as `paper_requalification_seconds`
+and sets `paper_qualification_ends_soon`.
+
 With `paper_intents_qualify: true` (the default), an overlay order recorded as
 a paper intent counts towards that window:
 

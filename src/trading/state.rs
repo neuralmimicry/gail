@@ -16,7 +16,7 @@ use super::backtest::BacktestSummary;
 use super::config::TradingConfigOverride;
 use super::octobot::{ExchangeCircuitState, OctobotExchange, OctobotOrder, OctobotPortfolio};
 use super::outcomes::OutcomeLedger;
-use super::qualification::PaperQualificationState;
+use super::qualification::{EvaluationTimes, PaperQualificationState};
 use super::quant::QuantMigrationState;
 use super::quantitative::backtest::NativeBacktestReport;
 use super::quantitative::calibration::MultiHorizonCalibrationState;
@@ -429,6 +429,9 @@ pub struct TradingState {
     /// external order mutation is permitted.
     #[serde(default)]
     pub paper_qualification: PaperQualificationState,
+    /// Says how long the evaluations of a new qualification take.
+    #[serde(default)]
+    pub evaluation_times: EvaluationTimes,
     /// Revision of the build that wrote this state. Builds without this field
     /// drop it when they save.
     #[serde(default)]
@@ -538,6 +541,7 @@ impl TradingState {
             quant_edge_calibration: MultiHorizonCalibrationState::default(),
             execution_telemetry: ExecutionTelemetryState::default(),
             paper_qualification: PaperQualificationState::default(),
+            evaluation_times: EvaluationTimes::default(),
             state_writer: crate::build_info::revision(),
             alpha_sleeves: AlphaSleevesState::default(),
             llm_risk_overlay: LlmRiskOverlayState::default(),
@@ -1061,6 +1065,7 @@ impl SharedTradingState {
             quant_edge_calibration,
             execution_telemetry,
             paper_qualification,
+            evaluation_times,
             state_writer,
             alpha_sleeves,
             llm_risk_overlay,
@@ -1132,6 +1137,7 @@ impl SharedTradingState {
         if same_writer {
             state.paper_qualification = paper_qualification;
         }
+        state.evaluation_times = evaluation_times;
         state.alpha_sleeves = alpha_sleeves;
         state.llm_risk_overlay = llm_risk_overlay;
         state.regime_overlay = regime_overlay;
