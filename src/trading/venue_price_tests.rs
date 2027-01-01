@@ -7,6 +7,12 @@ use wiremock::matchers::path_regex;
 /// The price at which OctoBot's candle stands still in these tests.
 const STANDING: f64 = 100.0;
 const PAIR: &str = "AAA/USDT";
+/// More markets than a pass reads at the same time, and more than the failures
+/// after which a venue is left alone.
+const MANY: [&str; 9] = [
+    "CCC/USDT", "DDD/USDT", "EEE/USDT", "FFF/USDT", "GGG/USDT", "HHH/USDT", "III/USDT", "JJJ/USDT",
+    "KKK/USDT",
+];
 
 const BINANCE_LIST: &str = "/api/v3/ticker/24hr";
 const BITGET_LIST: &str = "/api/v2/spot/market/tickers";
@@ -63,7 +69,7 @@ impl Venues {
     async fn new(binance: List, bitget: List) -> Self {
         let server = MockServer::start().await;
         let lists = Arc::new(Mutex::new([binance, bitget]));
-        let pairs = json!([PAIR, "BBB/USDT"]);
+        let pairs = json!([&[PAIR, "BBB/USDT"][..], &MANY[..]].concat());
         let venue = |name: &str| {
             json!({"name": name, "exchange_id": format!("{name}-id"), "enabled": true,
                 "symbols": pairs.clone()})
@@ -334,6 +340,51 @@ async fn a_missing_price_does_not_shut_a_market_out() {
         (found[0].exchange.as_str(), found[0].price),
         ("binance", 101.0)
     );
+}
+
+/// Every market in `MANY` has only an old price, and `PAIR` a current one. Both
+/// venues state the same.
+async fn many_without_a_price() -> Venues {
+    let mut rows = MANY.map(|pair| (pair, (5.0, Some(700.0)))).to_vec();
+    rows.push((PAIR, (101.0, Some(0.0))));
+    Venues::new(List::of(&rows), List::of(&rows)).await
+}
+
+/// A market that comes after many without a price is found in the same pass.
+#[tokio::test]
+async fn markets_without_a_price_do_not_cost_the_others_theirs() {
+    for venue in ["binance", "bitget"] {
+        let venues = many_without_a_price().await;
+        let targets = MANY
+            .into_iter()
+            .chain([PAIR])
+            .map(|pair| (venue.to_string(), pair.to_string()))
+            .collect::<Vec<_>>();
+        let pass = venues.octobot.get_market_snapshots_for_targets(&targets);
+        let found = pass.await;
+        assert_eq!(found.len(), 1, "{venue}");
+        assert_eq!((found[0].symbol.as_str(), found[0].price), (PAIR, 101.0));
+        assert_eq!(venues.octobot.price_gaps().await.len(), MANY.len());
+    }
+}
+
+/// It is no failure of OctoBot either, which would close the venue for a while.
+#[tokio::test]
+async fn a_missing_price_is_no_failure_of_octobot() {
+    for venue in ["binance", "bitget"] {
+        let venues = many_without_a_price().await;
+        // Nothing succeeds here that could hide a failure.
+        let targets = MANY.map(|pair| (venue.to_string(), pair.to_string()));
+        let pass = venues.octobot.get_market_snapshots_for_targets(&targets);
+        assert!(pass.await.is_empty(), "{venue}");
+        assert_eq!(venues.octobot.price_gaps().await.len(), MANY.len());
+        let circuits = venues.octobot.exchange_circuit_snapshot().await;
+        assert!(circuits.contains_key(venue), "{circuits:?}");
+        for (name, circuit) in circuits {
+            let state = (circuit.consecutive_failures, circuit.opened_until);
+            assert_eq!(state, (0, None), "{venue}: {name}");
+        }
+    }
 }
 
 // -- orders -----------------------------------------------------------------
