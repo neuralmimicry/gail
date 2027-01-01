@@ -1198,6 +1198,126 @@ pub(super) mod tests {
         assert_eq!(state.trade_count, 1);
     }
 
+    /// A fill as OctoBot lists it: venue, pair, time, amount and id.
+    fn listed(
+        (exchange, symbol): (&str, &str),
+        ts: f64,
+        amount_usd: f64,
+        id: &str,
+    ) -> ExecutedTrade {
+        ExecutedTrade {
+            ts,
+            exchange: exchange.to_string(),
+            symbol: symbol.to_string(),
+            action: TradeAction::Buy,
+            amount_usd,
+            price: Some(0.1 + 0.2),
+            order_id: Some(id.to_string()),
+            confidence: 0.0,
+            rationale: "imported".to_string(),
+            ai_votes: serde_json::Value::Null,
+            fuzzy_confidence: 0.0,
+            ai_confidence: 0.0,
+            source: TradeRecordSource::OctobotImported,
+            regime_overlay: None,
+            strategy: None,
+        }
+    }
+
+    const PAIR: (&str, &str) = ("venue-a", "AAA/USDT");
+
+    #[test]
+    fn a_fill_that_octobot_lists_again_under_another_id_adds_no_row() {
+        use crate::trading::state::TradingState;
+        let mut state = TradingState::new(100, 100);
+        let own = ExecutedTrade {
+            source: TradeRecordSource::Gail,
+            ..listed(PAIR, 1_000.0, 20.0, "own")
+        };
+        state.record_trade(own);
+        // The same fill in OctoBot's list is a row beside Gail's own, as ever.
+        let mut selling = listed(PAIR, 1_000.0, 20.0, "sale");
+        selling.action = TradeAction::Sell;
+        let fills = [
+            listed(PAIR, 1_000.0, 20.0, "a"),
+            selling,
+            listed(PAIR, 1_000.001, 20.0, "a millisecond later"),
+            listed(PAIR, 1_130.0, 20.0, "the next order"),
+            listed(("venue-b", "AAA/USDT"), 1_000.0, 20.0, "another venue"),
+            listed(("venue-a", "BBB/USDT"), 1_000.0, 20.0, "another pair"),
+            ExecutedTrade {
+                price: Some(0.4),
+                ..listed(PAIR, 1_000.0, 20.0, "another price")
+            },
+        ];
+        assert_eq!(state.import_trade_history(fills.clone()), fills.len());
+        let rows = serde_json::to_value(&state.trade_history).unwrap();
+
+        for start in 0..207 {
+            // OctoBot and Gail start again: new ids, and a state from disk.
+            let saved = serde_json::to_string(&state).unwrap();
+            state = serde_json::from_str(&saved).unwrap();
+            let again = fills.iter().enumerate().map(|(number, fill)| {
+                let mut fill = fill.clone();
+                fill.order_id = Some(format!("{start}-{number}"));
+                fill.exchange = fill.exchange.to_uppercase();
+                fill
+            });
+            assert_eq!(state.import_trade_history(again), 0);
+        }
+        assert_eq!(serde_json::to_value(&state.trade_history).unwrap(), rows);
+
+        // Without a price there is only the id to go by.
+        let unpriced = |id: &str| ExecutedTrade {
+            price: None,
+            ..listed(PAIR, 2_000.0, 20.0, id)
+        };
+        assert_eq!(
+            state.import_trade_history([unpriced("x"), unpriced("y")]),
+            2
+        );
+        assert_eq!(state.import_trade_history([unpriced("x")]), 0);
+    }
+
+    #[test]
+    fn a_fill_that_has_grown_keeps_its_row_and_gets_the_larger_amount() {
+        use crate::trading::state::TradingState;
+        let mut state = TradingState::new(100, 100);
+        let first_part = listed(PAIR, 1_000.0, 9.0, "a");
+        assert_eq!(state.import_trade_history([first_part]), 1);
+        // Two rows that an earlier version added for one fill stay.
+        state.trade_history.extend([
+            listed(PAIR, 2_000.0, 5.0, "b"),
+            listed(PAIR, 2_000.0, 7.0, "c"),
+        ]);
+        let listing = [
+            listed(PAIR, 1_000.0, 100.0, "d"),
+            listed(PAIR, 1_000.0, 40.0, "e"),
+            listed(PAIR, 2_000.0, 6.0, "f"),
+            listed(PAIR, 2_000.0, 8.0, "g"),
+        ];
+        assert_eq!(state.import_trade_history(listing), 0);
+        let rows = |trades: &std::collections::VecDeque<ExecutedTrade>| {
+            trades
+                .iter()
+                .map(|trade| (trade.order_id.clone().unwrap(), trade.amount_usd))
+                .collect::<Vec<_>>()
+        };
+        let expected = [("a", 100.0), ("b", 5.0), ("c", 8.0)];
+        let expected = expected.map(|(id, amount)| (id.to_string(), amount));
+        assert_eq!(rows(&state.trade_history), expected);
+        assert_eq!(rows(&state.recent_trades), expected, "both lists agree");
+
+        // A new fill that one list has twice is one row, too.
+        let twice = [
+            listed(PAIR, 3_000.0, 3.0, "h"),
+            listed(PAIR, 3_000.0, 4.0, "i"),
+        ];
+        assert_eq!(state.import_trade_history(twice), 1);
+        assert_eq!(rows(&state.trade_history)[3..], [("h".to_string(), 4.0)]);
+        assert_eq!(state.trade_count, 0);
+    }
+
     #[test]
     fn state_record_trade_updates_last_trade_at() {
         use crate::trading::state::TradingState;

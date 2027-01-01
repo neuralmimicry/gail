@@ -159,6 +159,26 @@ fn trade_identity(trade: &ExecutedTrade) -> String {
     )
 }
 
+/// What tells one fill in OctoBot's list from another: venue, pair, side, time
+/// and price. Neither OctoBot's id nor the amount belongs to it. At each start
+/// OctoBot stores old fills again under new ids, and a fill that was stored
+/// before it was complete has a larger amount the next time.
+///
+/// Two fills that agree in all five cannot be told from a repeat and count as
+/// one. `None` for Gail's own trades and for rows without a price.
+fn listed_fill(trade: &ExecutedTrade) -> Option<String> {
+    let price = trade.price.filter(|price| *price > 0.0)?;
+    (trade.source == TradeRecordSource::OctobotImported).then(|| {
+        format!(
+            "{}|{}|{}|{:.3}|{price:.9e}",
+            trade.exchange.to_ascii_lowercase(),
+            trade.symbol.to_ascii_uppercase(),
+            trade.action,
+            trade.ts,
+        )
+    })
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TradeRecordSource {
@@ -598,29 +618,49 @@ impl TradingState {
         self.append_recent_trade(trade);
     }
 
-    /// Merge OctoBot's complete execution history into Gail's durable ledger.
-    /// Stable OctoBot order IDs make repeated startup/periodic imports
-    /// idempotent, while the fallback fingerprint handles older rows without
-    /// an ID.  Imported rows do not increment Gail's own execution counter.
+    /// Merge OctoBot's complete execution history into Gail's durable ledger
+    /// and return the number of new rows. A fill that is known
+    /// ([`listed_fill`]) adds none, whatever id it has now; if it is listed
+    /// with a larger amount, its row gets that amount. Rows that an earlier
+    /// version added for repeats stay. Imported rows do not increment Gail's
+    /// own execution counter.
     pub fn import_trade_history<I>(&mut self, trades: I) -> usize
     where
         I: IntoIterator<Item = ExecutedTrade>,
     {
-        let mut seen = self
-            .trade_history
-            .iter()
-            .map(trade_identity)
-            .collect::<HashSet<_>>();
-        let mut imported = 0;
+        let mut seen = HashSet::new();
+        // Of several rows for one fill, the one with the largest amount.
+        let mut fills: HashMap<String, usize> = HashMap::new();
+        for (row, trade) in self.trade_history.iter().enumerate() {
+            seen.insert(trade_identity(trade));
+            if let Some(fill) = listed_fill(trade) {
+                let largest = fills.entry(fill).or_insert(row);
+                if trade.amount_usd > self.trade_history[*largest].amount_usd {
+                    *largest = row;
+                }
+            }
+        }
+        let (mut imported, mut grown) = (0, false);
         for trade in trades {
-            let identity = trade_identity(&trade);
-            if !seen.insert(identity) {
+            let fill = listed_fill(&trade);
+            if let Some(row) = fill.as_ref().and_then(|fill| fills.get(fill)) {
+                let known = &mut self.trade_history[*row];
+                if trade.amount_usd > known.amount_usd {
+                    known.amount_usd = trade.amount_usd;
+                    grown = true;
+                }
                 continue;
+            }
+            if !seen.insert(trade_identity(&trade)) {
+                continue;
+            }
+            if let Some(fill) = fill {
+                fills.insert(fill, self.trade_history.len());
             }
             self.trade_history.push_back(trade);
             imported += 1;
         }
-        if imported > 0 {
+        if imported > 0 || grown {
             let mut ordered = self.trade_history.drain(..).collect::<Vec<_>>();
             ordered.sort_by(|left, right| left.ts.total_cmp(&right.ts));
             self.trade_history = ordered.into_iter().collect();

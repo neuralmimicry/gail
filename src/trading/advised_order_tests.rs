@@ -2415,8 +2415,9 @@ async fn a_day_of_orders(listed_again: bool) -> [u64; 5] {
 }
 
 /// As OctoBot does it: each fill under the exchange's time, with the first
-/// part of its amount, and under OctoBot's own time some seconds later; and
-/// all of them again with new ids after every start of OctoBot.
+/// part of its amount, and under OctoBot's own time some seconds later. The
+/// times differ a little between all rows, so none counts as known: as many
+/// rows as there can be.
 async fn list_every_fill_again(world: &World) {
     let orders = world.orders().await.into_iter();
     let orders: Vec<_> = orders.zip(world.order_sizes().await).collect();
@@ -2435,7 +2436,7 @@ async fn list_every_fill_again(world: &World) {
                 price: *amount_usd,
                 cost: part * amount_usd,
                 fee: None,
-                timestamp: Some(now_ts() + seconds),
+                timestamp: Some(now_ts() + seconds + 0.002 * (start + rows.len()) as f64),
             }));
         }
     }
@@ -2445,7 +2446,7 @@ async fn list_every_fill_again(world: &World) {
 
 /// The pause between equal orders goes by the time of the fill. A start of
 /// OctoBot lists old fills again under new ids: they stay as old as they are,
-/// and however many there are, they do not hide a fill of just now.
+/// add no row, and do not hide a fill of just now.
 #[tokio::test]
 async fn a_fill_that_is_listed_again_keeps_its_time() {
     let octobot = MockServer::start().await;
@@ -2466,9 +2467,10 @@ async fn a_fill_that_is_listed_again_keeps_its_time() {
         min_trade_interval_seconds: 120,
         ..TradingConfig::default()
     };
+    let began = now_ts();
     // One start of OctoBot: a fill that long ago, by the exchange's time and
     // by OctoBot's own, under ids that were never there before.
-    let start = async |seconds_ago: f64| {
+    let start = async |seconds_ago: f64, new_rows: usize, rows: usize| {
         let total = {
             let mut listed = listed.lock().unwrap();
             for later in [0.0, 9.0] {
@@ -2476,13 +2478,13 @@ async fn a_fill_that_is_listed_again_keeps_its_time() {
                 listed.push(json!({
                     "id": id, "exchange": "binance", "symbol": TOP, "side": "buy",
                     "type": "market", "amount": 1.0, "price": 100.0, "cost": 100.0,
-                    "time": now_ts() - seconds_ago + later
+                    "time": began - seconds_ago + later
                 }));
             }
             listed.len()
         };
         let synced = sync_octobot_trade_history(&state, &client, &data_path).await;
-        assert_eq!(synced.unwrap(), (total, 2, total));
+        assert_eq!(synced.unwrap(), (total, new_rows, rows));
     };
     let claim = async || {
         let key = execution_intent_key("buy", "binance", TOP).unwrap();
@@ -2491,22 +2493,22 @@ async fn a_fill_that_is_listed_again_keeps_its_time() {
         claimed
     };
 
-    for _ in 0..3 {
-        start(1_000.0).await;
+    for new_rows in [2, 0, 0] {
+        start(1_000.0, new_rows, 2).await;
         claim()
             .await
             .expect("the fill is old, though it was imported just now");
     }
-    start(60.0).await;
+    start(60.0, 2, 4).await;
     let refused = claim().await.unwrap_err();
     assert!(refused.contains("equivalent order filled"), "{refused}");
     for _ in 0..120 {
-        start(1_000.0).await;
+        start(1_000.0, 0, 4).await;
     }
     let refused = claim().await.unwrap_err();
     assert!(refused.contains("equivalent order filled"), "{refused}");
     let current = state.0.lock().await;
-    assert_eq!(current.recent_trades.len(), 100);
+    assert_eq!(current.recent_trades.len(), 4);
     assert_eq!((current.trade_count, current.last_trade_at), (0, None));
 }
 
