@@ -1135,17 +1135,6 @@ mod tests {
             let mut open = sample(241, 0, 2.0, 0.1, 0.0);
             open.exit_price = None;
             assert!(gate.record(open, &config));
-            for (minute, price) in (0..80).map(|minute| (minute, 1.0 + f64::from(minute % 7))) {
-                let at = 1_000.0 + f64::from(minute) * 60.0;
-                let snapshot = MarketSnapshot {
-                    exchange: "binance".into(),
-                    symbol: "C0/USDT".into(),
-                    price,
-                    fetched_at: at,
-                    ..MarketSnapshot::default()
-                };
-                current.observations.observe_payload(&snapshot, at);
-            }
             current.reversal.expired = 4;
             current.reversal.open.push(Default::default());
         }
@@ -1166,9 +1155,6 @@ mod tests {
                 before.risk_gate.verdict(GateSide::Buy, &probe, &config)
             );
         }
-        let limit = after.observations.limit_for("binance", "C0/USDT");
-        assert_eq!(limit, before.observations.limit_for("binance", "C0/USDT"));
-        assert_eq!(limit.source, crate::trading::observation::LimitSource::Pair);
         assert_eq!(after.reversal.expired, 4);
         assert_eq!(after.reversal.open, before.reversal.open);
     }

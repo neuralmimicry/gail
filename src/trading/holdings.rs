@@ -173,7 +173,7 @@ impl HoldingsGaps {
     }
 }
 
-fn utc(at: f64) -> String {
+pub(super) fn utc(at: f64) -> String {
     crate::model_rotation::format_unix_rfc3339(at.max(0.0) as u64)
 }
 

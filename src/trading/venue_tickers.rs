@@ -9,18 +9,23 @@
 //!
 //! One unauthenticated request per venue returns the rolling 24h statistics of
 //! every pair. This module only reads public market data: it holds no
-//! credentials and has no order path. It never supplies a price, spread or depth
-//! to execution; OctoBot's mark price stays the reference price, and a ticker
-//! whose last price disagrees with it is rejected as a different market.
+//! credentials and has no order path.
+//!
+//! The list is also where every price comes from that Gail decides on, sizes an
+//! order with or records on paper ([`VenueTickerClient::current`]). OctoBot's
+//! own figures are no source for that: its current candle can stand still while
+//! the market moves, and its answers carry the time of the answer, so they do
+//! not show it. The venue states a time for every pair. Each market is priced
+//! by the venue its order would go to, and by no other.
 
 use std::{
     cmp::Ordering,
     collections::HashMap,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use reqwest::Client;
+use reqwest::{Client, StatusCode, header::RETRY_AFTER};
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
@@ -32,6 +37,12 @@ use super::octobot::MarketSnapshot;
 /// venue that stopped updating a delisted pair is excluded.
 pub const VENUE_TICKER_MAX_AGE_SECONDS: f64 = 600.0;
 
+/// A ticker may carry a time this far ahead of our clock, because two clocks
+/// never agree exactly; it then counts as made just now. Further ahead its
+/// time proves nothing, so the ticker is not used. The value is an operating
+/// choice, not a measured one.
+pub const VENUE_CLOCK_AHEAD_SECONDS: f64 = 60.0;
+
 /// Largest accepted relative gap between the venue's last price and OctoBot's
 /// mark price for the same pair. Spot venues and OctoBot normally agree to a
 /// few basis points. A larger gap means the ticker belongs to a different
@@ -39,7 +50,8 @@ pub const VENUE_TICKER_MAX_AGE_SECONDS: f64 = 600.0;
 /// statistics must not be attributed to this pair.
 pub const VENUE_TICKER_MAX_PRICE_DIVERGENCE: f64 = 0.05;
 
-/// After a failed refresh, wait this long before asking the venue again.
+/// After a failed refresh, wait this long before asking the venue again, or
+/// longer if the venue says so.
 const VENUE_TICKER_RETRY_SECONDS: f64 = 60.0;
 
 /// Default largest plausible 24h quote volume of one pair, as a multiple of
@@ -67,8 +79,91 @@ pub struct VenueTicker {
     pub quote_volume_24h: Option<f64>,
     pub high_24h: Option<f64>,
     pub low_24h: Option<f64>,
-    /// Unix seconds of the venue's statistics window end.
+    /// Unix seconds, from the venue: the time for which it states this row.
+    ///
+    /// Binance's `closeTime` is the last time the pair's own figures changed.
+    /// It stands still while nobody trades the pair, so an old one means a
+    /// quiet pair or a list that is no longer kept up to date, and the two
+    /// cannot be told apart. Bitget's `ts` is the time of the answer, for
+    /// quiet pairs too.
     pub observed_at: f64,
+}
+
+impl VenueTicker {
+    /// How old the row is at `now`, or `None` if its time lies too far ahead.
+    fn age(&self, now: f64) -> Option<f64> {
+        let age = now - self.observed_at;
+        (age >= -VENUE_CLOCK_AHEAD_SECONDS).then_some(age.max(0.0))
+    }
+}
+
+/// What a venue states about one pair now.
+#[derive(Clone, Debug)]
+pub struct VenueQuote {
+    pub ticker: VenueTicker,
+    /// Unix seconds of the venue's answer, by our clock.
+    pub read_at: f64,
+    /// See [`VenueTickerBook::quote_volume_cap`].
+    quote_volume_cap: Option<f64>,
+}
+
+/// Why a venue states no current price of a market. The two times show which of
+/// them was the reason.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct NoPrice {
+    pub reason: String,
+    /// Unix seconds of the venue's answer, by our clock; `None` without one.
+    pub fetched_at: Option<f64>,
+    /// See [`VenueTicker::observed_at`]; `None` if the venue states none.
+    pub venue_observed_at: Option<f64>,
+}
+
+impl std::fmt::Display for NoPrice {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let time = |at: Option<f64>| at.map_or("none".to_string(), super::holdings::utc);
+        write!(
+            formatter,
+            "{} [answer of the venue: {}, time of its price: {}]",
+            self.reason,
+            time(self.fetched_at),
+            time(self.venue_observed_at)
+        )
+    }
+}
+
+impl NoPrice {
+    pub(super) fn without_an_answer(reason: String) -> Self {
+        Self {
+            reason,
+            fetched_at: None,
+            venue_observed_at: None,
+        }
+    }
+}
+
+impl VenueQuote {
+    /// `snapshot` at the venue's price. The 24h figures change with it: a row
+    /// whose price and change come from two sources contradicts itself.
+    pub fn apply(&self, snapshot: MarketSnapshot) -> MarketSnapshot {
+        let mut priced = MarketSnapshot {
+            price: self.ticker.last_price,
+            price_change_pct_24h: None,
+            volume_24h: None,
+            high_24h: None,
+            low_24h: None,
+            fetched_at: self.read_at,
+            ..snapshot
+        };
+        priced.microstructure.quote_volume_24h = None;
+        priced.microstructure.venue_observed_at = Some(self.ticker.observed_at);
+        enrich_snapshot_with_ticker(
+            &mut priced,
+            &self.ticker,
+            self.read_at,
+            self.quote_volume_cap,
+        );
+        priced
+    }
 }
 
 /// Every pair's ticker from one venue response.
@@ -286,6 +381,18 @@ impl VenueApi {
     }
 }
 
+/// The seconds a venue asks us to stay away. 429 means too many requests, and
+/// Binance answers 418 to an address it has shut out for going on after that.
+fn asked_to_wait(status: StatusCode, header: Option<&reqwest::header::HeaderValue>) -> Option<f64> {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::IM_A_TEAPOT | StatusCode::SERVICE_UNAVAILABLE
+    )
+    .then(|| header?.to_str().ok()?.trim().parse::<u32>().ok())
+    .flatten()
+    .map(f64::from)
+}
+
 /// Default public endpoints. Overridable per exchange in configuration.
 pub fn default_venue_ticker_endpoints() -> HashMap<String, String> {
     HashMap::from([
@@ -330,8 +437,10 @@ pub fn enrich_snapshot_with_ticker(
     now: f64,
     quote_volume_cap: Option<f64>,
 ) -> VenueEnrichment {
-    let age = now - ticker.observed_at;
-    if !(-60.0..=VENUE_TICKER_MAX_AGE_SECONDS).contains(&age) {
+    if !ticker
+        .age(now)
+        .is_some_and(|age| age <= VENUE_TICKER_MAX_AGE_SECONDS)
+    {
         return VenueEnrichment::Stale;
     }
     if !(snapshot.price.is_finite() && snapshot.price > 0.0) {
@@ -383,7 +492,27 @@ pub struct VenueEnrichmentSummary {
 #[derive(Default)]
 struct VenueCacheEntry {
     book: Option<Arc<VenueTickerBook>>,
+    /// When the request for `book` was sent.
+    requested_at: Option<Instant>,
     retry_after: f64,
+    /// Why the last request failed.
+    failure: String,
+}
+
+/// Why a venue's list could not be read.
+struct FetchError {
+    reason: String,
+    /// The pause the venue asks for, in seconds.
+    pause: Option<f64>,
+}
+
+impl From<String> for FetchError {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            pause: None,
+        }
+    }
 }
 
 /// Cached, per-venue bulk ticker reader.
@@ -468,24 +597,118 @@ impl VenueTickerClient {
                 .clone()
                 .filter(|book| now - book.fetched_at <= VENUE_TICKER_MAX_AGE_SECONDS);
         }
-        match self.fetch(api, &base_url).await {
-            Ok(book) => {
-                debug!(exchange = %key, tickers = book.len(), "trading: venue tickers refreshed");
-                entry.book = Some(Arc::new(book));
-                entry.retry_after = 0.0;
-            }
-            Err(error) => {
-                warn!(exchange = %key, %error, "trading: venue ticker refresh failed");
-                entry.retry_after = now + VENUE_TICKER_RETRY_SECONDS;
-            }
-        }
+        let _ = self.refresh(&key, api, &base_url, &mut entry).await;
         entry
             .book
             .clone()
             .filter(|book| now - book.fetched_at <= VENUE_TICKER_MAX_AGE_SECONDS)
     }
 
-    async fn fetch(&self, api: VenueApi, base_url: &str) -> Result<VenueTickerBook, String> {
+    /// The venue's own price of `symbol`, from a request sent at `asked_at` or
+    /// later. An older list is never an answer, however young it is: whoever
+    /// asks again wants to know whether the price has moved. Callers that
+    /// share one `asked_at` share one request. An `Err` is the reason why there
+    /// is no current price, and nothing else may take its place.
+    pub async fn current(
+        &self,
+        exchange: &str,
+        symbol: &str,
+        asked_at: Instant,
+    ) -> Result<VenueQuote, NoPrice> {
+        let key = exchange.trim().to_ascii_lowercase();
+        let (Some((api, base_url)), Some(entry)) = (self.endpoints.get(&key), self.cache.get(&key))
+        else {
+            return Err(NoPrice::without_an_answer(format!(
+                "no public price list is set up for {key}"
+            )));
+        };
+        let book = {
+            let mut entry = entry.lock().await;
+            let kept = entry
+                .book
+                .clone()
+                .filter(|_| entry.requested_at.is_some_and(|sent| sent >= asked_at));
+            match kept {
+                Some(book) => book,
+                None if now_ts() < entry.retry_after => {
+                    return Err(NoPrice::without_an_answer(format!(
+                        "{key}'s price list failed a moment ago and is not asked again yet: {}",
+                        entry.failure
+                    )));
+                }
+                None => self
+                    .refresh(&key, *api, base_url, &mut entry)
+                    .await
+                    .map_err(|error| {
+                        NoPrice::without_an_answer(format!(
+                            "{key}'s price list cannot be read: {error}"
+                        ))
+                    })?,
+            }
+        };
+        let refused = |reason: String, ticker: Option<&VenueTicker>| NoPrice {
+            reason,
+            fetched_at: Some(book.fetched_at),
+            venue_observed_at: ticker.map(|ticker| ticker.observed_at),
+        };
+        let Some(ticker) = book.get(symbol) else {
+            let reason = format!("{key}'s price list has no price with a time for it");
+            return Err(refused(reason, None));
+        };
+        match ticker.age(now_ts()) {
+            None => {
+                let reason = format!(
+                    "the time of {key}'s price lies more than {VENUE_CLOCK_AHEAD_SECONDS:.0}s in the future"
+                );
+                Err(refused(reason, Some(ticker)))
+            }
+            Some(age) if age > VENUE_TICKER_MAX_AGE_SECONDS => {
+                let reason = format!(
+                    "{key}'s price is {age:.0}s old, more than {VENUE_TICKER_MAX_AGE_SECONDS:.0}s"
+                );
+                Err(refused(reason, Some(ticker)))
+            }
+            Some(_) => Ok(VenueQuote {
+                ticker: ticker.clone(),
+                read_at: book.fetched_at,
+                quote_volume_cap: book.quote_volume_cap(self.max_quote_volume_btc_multiple),
+            }),
+        }
+    }
+
+    /// Ask the venue and keep its answer, or note when it may be asked again.
+    async fn refresh(
+        &self,
+        exchange: &str,
+        api: VenueApi,
+        base_url: &str,
+        entry: &mut VenueCacheEntry,
+    ) -> Result<Arc<VenueTickerBook>, String> {
+        let sent = Instant::now();
+        match self.fetch(api, base_url).await {
+            Ok(book) => {
+                debug!(
+                    exchange,
+                    tickers = book.len(),
+                    "trading: venue tickers refreshed"
+                );
+                let book = Arc::new(book);
+                entry.book = Some(book.clone());
+                entry.requested_at = Some(sent);
+                entry.retry_after = 0.0;
+                Ok(book)
+            }
+            Err(FetchError { reason, pause }) => {
+                let pause = pause.unwrap_or(0.0).max(VENUE_TICKER_RETRY_SECONDS);
+                warn!(exchange, %reason, pause, "trading: venue ticker refresh failed");
+                entry.retry_after = now_ts() + pause;
+                entry.failure.clone_from(&reason);
+                Err(reason)
+            }
+        }
+    }
+
+    async fn fetch(&self, api: VenueApi, base_url: &str) -> Result<VenueTickerBook, FetchError> {
         let url = format!("{base_url}{}", api.path());
         let response = self
             .client
@@ -495,7 +718,10 @@ impl VenueTickerClient {
             .map_err(|error| format!("request failed: {error}"))?;
         let status = response.status();
         if !status.is_success() {
-            return Err(format!("HTTP {status}"));
+            return Err(FetchError {
+                reason: format!("HTTP {status}"),
+                pause: asked_to_wait(status, response.headers().get(RETRY_AFTER)),
+            });
         }
         let body = response
             .json::<Value>()
@@ -503,7 +729,7 @@ impl VenueTickerClient {
             .map_err(|error| format!("invalid JSON: {error}"))?;
         let book = api.parse(&body, now_ts())?;
         if book.is_empty() {
-            return Err("response contained no usable tickers".to_string());
+            return Err("response contained no usable tickers".to_string().into());
         }
         Ok(book)
     }
@@ -829,5 +1055,68 @@ mod tests {
         assert!((rows[0].price_change_pct_24h.unwrap() - 5.0).abs() < 1e-9);
         // A second pass inside the TTL reuses the cached book (expect(1) above).
         assert!(client.book("binance").await.is_some());
+    }
+
+    /// A venue's clock may run a little ahead. Its price is then as old as if
+    /// it were made now, and grows old like any other.
+    #[test]
+    fn a_price_from_ahead_of_our_clock_grows_old_like_any_other() {
+        let now = 10_000.0;
+        let ahead = ticker(1.0, now + 50.0);
+        assert_eq!(ahead.age(now), Some(0.0));
+        assert_eq!(ahead.age(now + 50.0), Some(0.0));
+        assert_eq!(ahead.age(now + 650.0), Some(600.0));
+        assert_eq!(ahead.age(now + 651.0), Some(601.0));
+        for far in [61.0, 86_400.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(ticker(1.0, now + far).age(now), None, "{far} s ahead");
+        }
+    }
+
+    /// A pause is at least our own, and longer if the venue asks for more.
+    #[tokio::test]
+    async fn a_failed_request_starts_a_pause_as_long_as_the_venue_asks() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for (status, header, pause) in [
+            (429, Some("180"), 180.0),
+            (418, Some("3600"), 3_600.0),
+            (503, Some("90"), 90.0),
+            (429, Some("5"), 60.0),
+            (429, Some("Fri, 01 Jan 2027 00:00:00 GMT"), 60.0),
+            (429, None, 60.0),
+            (500, Some("180"), 60.0),
+        ] {
+            let server = MockServer::start().await;
+            let answer = ResponseTemplate::new(status);
+            Mock::given(method("GET"))
+                .respond_with(match header {
+                    Some(value) => answer.insert_header("retry-after", value),
+                    None => answer,
+                })
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = VenueTickerClient::new(
+                true,
+                &HashMap::from([("binance".to_string(), server.uri())]),
+                120.0,
+                5.0,
+                DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE,
+            );
+            let before = now_ts();
+            let first = client.current("binance", "BTC/USDT", Instant::now()).await;
+            assert!(first.is_err());
+            let entry = client.cache["binance"].lock().await.retry_after;
+            let (shortest, longest) = (before + pause, now_ts() + pause);
+            assert!(
+                (shortest..=longest).contains(&entry),
+                "HTTP {status} with {header:?}: a pause of {:.0} s",
+                entry - before
+            );
+            let second = client.current("binance", "BTC/USDT", Instant::now()).await;
+            assert!(second.is_err());
+            assert!(client.book("binance").await.is_none());
+        }
     }
 }

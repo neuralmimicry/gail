@@ -35,27 +35,47 @@ reach back a full day reports no 24h statistics rather than a partial window.
 Schema 3 rows are retained for audit and excluded in the same way as legacy
 rows, and the change requests a fresh history bootstrap.
 
+## Prices
+
+OctoBot places the orders, but it is no source of prices. Its current candle can
+stand still while the market moves, and its answers carry the time of the
+answer, so the age of its price is unknown. Every price that Gail decides on,
+sizes an order with or records on paper comes from the public price list of the
+venue the order would go to: Binance `/api/v3/ticker/24hr?type=MINI`, about 1 MB,
+and Bitget `/api/v2/spot/market/tickers`, about 1.2 MB; unauthenticated,
+read-only.
+
+- **Age.** The venue states a time for each price, and a price older than 600 s
+  is not used. On Binance (`closeTime`) it is the last change of the pair's own
+  figures, so a pair nobody trades for that long can be without one too. On Bitget
+  (`ts`) it is the time of the answer. A time up to 60 s ahead of Gail's clock
+  counts as now; one further ahead is refused.
+- **Each question is asked anew.** A pass over many markets reads each venue's
+  list once, from a request sent after the pass began. The order step sends its
+  own request, so the two prices it compares never come from one stored list.
+- **No price, no order.** A market without a current price gets no advice, no
+  purchase, no sale, no operator override and no paper fill. Nothing else takes
+  the place of the price, neither OctoBot's nor another venue's.
+  `/v1/trading/status` lists these markets under `markets_without_price`, with
+  the reason, the time of the venue's answer and the time the venue gives its
+  price. Each pass logs how many it left out.
+- **Pauses.** After a failed request the venue is left alone for 60 s, or for as
+  long as its `Retry-After` says with HTTP 429, 418 or 503.
+
+`trading.venue_tickers_enabled: false` turns the source off, and trading with it.
+
 ## Market coverage and comparable statistics
 
 These rules keep market inputs comparable. None of them changes a threshold,
 gate, horizon, cost assumption, risk limit or the live/paper setting.
 
-**Venue 24h statistics.** OctoBot's `/api/market/ticker` returns a mark price
-only, and its dashboard graph has 24h statistics only for the pairs it watches.
-Every other scored market would have a null 24h change and volume, and so an
-opportunity score near zero. Gail therefore reads each venue's public bulk ticker
-once per `trading.venue_ticker_refresh_seconds`, default 300 (Binance
-`/api/v3/ticker/24hr?type=MINI`, about 1 MB, and Bitget
-`/api/v2/spot/market/tickers`, about 1.2 MB; unauthenticated, read-only). The tickers fill only the 24h change, base and quote volume, high
-and low that a snapshot is missing, in the evaluation cycle, discovery and
-pruning. OctoBot's values are kept where present. A ticker older than 600 s, or
-whose last price is more than 5 % from OctoBot's mark price (another market or
-an old price), is rejected. Missing venue fields stay `null`. Bid, ask and
-depth are never copied, because they drive the execution cost model.
-`trading.venue_tickers_enabled: false` turns the source off; statistics then
-stay missing as before. The decision, discovery and pruning logs carry a
-`venue_statistics` summary (`filled`, `not_listed`, `stale`, `price_mismatch`,
-`venue_unavailable`, `unsupported_venue`).
+**Venue 24h statistics.** The 24h change, base and quote volume, high and low of
+a market come from the same row of its venue's list as its price (see
+[Prices](#prices)). Missing venue fields stay `null`. Bid, ask and depth are
+never copied, because they drive the execution cost model. The decision,
+discovery and pruning logs carry a `venue_statistics` summary (`filled`,
+`not_listed`, `stale`, `price_mismatch`, `venue_unavailable`,
+`unsupported_venue`).
 
 **Quote-currency volume.** `volume_24h` is base-asset volume, so its size
 depends on the coin's unit price and cannot be compared between coins. Every

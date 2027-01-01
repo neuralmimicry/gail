@@ -37,7 +37,6 @@ use super::{
     datalake::{MarketDataLake, market_feature_key},
     enrich_with_venue_statistics, filter_fresh_market_snapshots, now_ts, observe_risk_samples,
     octobot::{MarketSnapshot, OctobotClient},
-    screen_market_observations,
     state::SharedTradingState,
     venue_tickers::VenueTickerClient,
 };
@@ -131,8 +130,6 @@ pub struct SamplerTickSummary {
     pub targets: usize,
     pub fetched: usize,
     pub fresh: usize,
-    /// Fresh by fetch time but stale by observation (kept in the lake, flagged).
-    pub stale: usize,
     pub persisted: usize,
     pub file_error: Option<String>,
     pub postgres_error: Option<String>,
@@ -163,19 +160,12 @@ pub(super) async fn sample_once(
     }
     let fetched = octobot.get_market_snapshots_for_targets(&targets).await;
     summary.fetched = fetched.len();
-    let snapshots = filter_fresh_market_snapshots(fetched, config.market_snapshot_ttl_seconds);
+    let mut snapshots = filter_fresh_market_snapshots(fetched, config.market_snapshot_ttl_seconds);
     if snapshots.is_empty() {
         return summary;
     }
-    // The sampler is the densest reader, so it does most of the observation
-    // bookkeeping. The lake keeps stale rows too, flagged, as evidence.
-    let (fresh, stale, screen) = screen_market_observations(state, venue_tickers, snapshots).await;
-    summary.fresh = fresh.len();
-    summary.stale = stale.len();
-    debug_assert_eq!(screen.screened, fresh.len() + stale.len());
-    observe_risk_samples(state, &fresh, config).await;
-    let mut snapshots = fresh;
-    snapshots.extend(stale);
+    summary.fresh = snapshots.len();
+    observe_risk_samples(state, &snapshots, config).await;
     enrich_with_venue_statistics(venue_tickers, &mut snapshots).await;
     let ingest = lake.ingest_snapshots(&snapshots).await;
     summary.persisted = ingest.persisted;

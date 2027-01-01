@@ -1726,8 +1726,6 @@ pub(super) mod tests {
                 "venues_read": ["venue-a"],
                 "setting_changes": { "changes": [{ "at": 3.0, "setting": "max_open_positions", "value": 3,
                                                    "source": "operator" }] },
-                "observations": { "pairs": { "venue-a|AAA/USDT": { "signature": 7, "price": 2.0, "first_seen_at": 1.0,
-                                                                   "last_seen_at": 2.0, "intervals": [30.0, 60.0] } } },
                 "risk_gate": { "pending": [sample], "resolved": [sample], "expired": 2, "buy": side(0.25), "sell": side(0.75) },
                 "evidence": { "regime_tags": regime, "shadow_outcomes": { "observations": [markout] },
                               "live_attempts": [{ "at": 1.0, "source": "signal", "result": "placed" }],
@@ -1817,7 +1815,6 @@ pub(super) mod tests {
         for field in [
             "state_writer",
             "setting_changes",
-            "observations",
             "risk_gate",
             "evidence",
             "reversal",
@@ -1842,13 +1839,7 @@ pub(super) mod tests {
         state.persist_checked(&path).await.unwrap();
         let saved = saved_state(&path).await;
         let fresh = serde_json::to_value(crate::trading::state::TradingState::new(70, 50)).unwrap();
-        for field in [
-            "observations",
-            "risk_gate",
-            "evidence",
-            "reversal",
-            "paper_qualification",
-        ] {
+        for field in ["risk_gate", "evidence", "reversal", "paper_qualification"] {
             assert_eq!(saved.get(field), fresh.get(field), "{field}");
         }
         for field in ["paused", "trade_history", "bgb_float", "outcome_ledger"] {
@@ -1856,9 +1847,38 @@ pub(super) mod tests {
         }
     }
 
+    /// Older builds saved how long OctoBot repeats each price. Nothing is
+    /// learned from OctoBot's prices any more: that part is not read, whatever
+    /// it holds, and not saved again. Everything else stays.
+    #[tokio::test]
+    async fn what_an_older_build_learned_from_repeated_prices_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let learned = json!({ "pairs": { "venue-a|AAA/USDT": { "signature": 7, "price": 2.0,
+            "first_seen_at": 1.0, "last_seen_at": 2.0, "intervals": [30.0, 60.0] } } });
+        let mut saved = Vec::new();
+        for old in [None, Some(learned), Some(json!([1, "damaged"]))] {
+            let path = dir.path().join("state.json");
+            let mut state = every_field_set();
+            state["state_restore_failure"] = json!(null);
+            if let Some(old) = old {
+                state["observations"] = old;
+            }
+            std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+            let state = SharedTradingState::new(70, 50);
+            assert_eq!(state.restore(&path).await, StateRestoreOutcome::Restored);
+            state.persist_checked(&path).await.unwrap();
+            let mut after = saved_state(&path).await;
+            assert!(!after.contains_key("observations"));
+            after.remove("activity_log");
+            saved.push(after);
+        }
+        assert_eq!(saved[0], saved[1]);
+        assert_eq!(saved[0], saved[2]);
+    }
+
     #[tokio::test]
     async fn one_damaged_part_does_not_silently_reset_the_rest() {
-        for field in ["risk_gate", "observations", "evidence", "reversal"] {
+        for field in ["risk_gate", "evidence", "reversal"] {
             let mut state = every_field_set();
             state["paused"] = json!(false);
             state["state_restore_failure"] = json!(null);
