@@ -33,6 +33,10 @@ use super::*;
 /// Two, because a review of the trend rule may run only every second cycle.
 const TURNS: u32 = 2;
 
+/// Refusals in a row after which one line says so. SPECULATIVE: an operating
+/// choice, not a measured value. It only decides when the line appears.
+const REFUSALS: u32 = 3;
+
 /// The last order request for one coin on one venue.
 #[derive(Debug)]
 struct OrderRequest {
@@ -69,6 +73,9 @@ pub struct OrderHold {
     trend_sales: BTreeSet<(String, String)>,
     /// Why the last attempt to read the holdings failed.
     failure: Option<String>,
+    /// Orders that were refused, in a row, by venue, coin and side: how many
+    /// and since when. An accepted order of the same kind ends the row.
+    refusals: BTreeMap<(String, String, String), (u32, f64)>,
 }
 
 /// Orders that wait, for the trading status and the log.
@@ -163,11 +170,33 @@ impl OrderHold {
         self.requests.insert(key, request);
     }
 
-    /// The request was accepted with an order id, or proven not created.
-    pub(super) fn answered(&mut self, exchange: &str, symbol: &str) {
-        if let Some(request) = self.requests.get_mut(&key(exchange, symbol)) {
-            request.unclear = false;
-        }
+    /// The request was accepted with an order id, or it was refused and no
+    /// order exists. Returns a line for the log when the same order has been
+    /// refused [`REFUSALS`] times in a row.
+    pub(super) fn answered(
+        &mut self,
+        exchange: &str,
+        symbol: &str,
+        refused: Option<&str>,
+    ) -> Option<String> {
+        let key = key(exchange, symbol);
+        let request = self.requests.get_mut(&key)?;
+        request.unclear = false;
+        let side = request.side.clone();
+        let (venue, coin) = key;
+        let row = (venue.clone(), coin.clone(), side.clone());
+        let Some(reason) = refused else {
+            self.refusals.remove(&row);
+            return None;
+        };
+        let (count, since) = self.refusals.entry(row).or_insert((0, request.since));
+        *count += 1;
+        (*count == REFUSALS).then(|| {
+            let since = crate::model_rotation::format_unix_rfc3339(since.max(0.0) as u64);
+            format!(
+                "Every {side} order of {coin} on {venue} has been refused since {since}, {count} in a row. The last reason: {reason}"
+            )
+        })
     }
 
     /// Why an order planned on reading `planned_on` must wait. `trend_sale`:
@@ -451,7 +480,7 @@ mod tests {
             &[],
         );
         if clear {
-            hold.answered("venue", "aaa/USDT");
+            hold.answered("venue", "aaa/USDT", None);
         }
         for _ in 0..readings {
             hold.read(now, open);
@@ -569,7 +598,7 @@ mod tests {
                     sent.push(cycle);
                     hold.requested("venue", &symbol, "sell", None, &[]);
                     if coin == refused {
-                        hold.answered("venue", &symbol);
+                        hold.answered("venue", &symbol, Some("refused"));
                     }
                 }
             }

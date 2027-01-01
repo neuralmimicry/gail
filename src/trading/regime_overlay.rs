@@ -794,6 +794,7 @@ fn overlay_decision(
         created_at: now_ts(),
         market_fetched_at: Some(snapshot.fetched_at),
         reference_price: Some(snapshot.price),
+        sized_at: (action.kind == OverlayActionKind::Exit).then_some(action.price),
         market_regime: "regime_overlay".to_string(),
         regime_overlay: Some(intent),
         ..TradeDecision::hold("")

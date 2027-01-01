@@ -72,8 +72,8 @@ struct Script {
     when_asked: Option<Hook>,
     /// OctoBot requests that end in a server error, as "METHOD path".
     failing: HashSet<&'static str>,
-    /// The venue refuses every order of this market.
-    refused: Option<&'static str>,
+    /// Every order of this market fails, with this status.
+    refused: Option<(&'static str, u16)>,
     /// OctoBot lists a new order but does not answer with its id.
     unnamed: bool,
     /// How OctoBot accepts an order: 200, or 202 while it has not seen it
@@ -85,6 +85,9 @@ struct Script {
     /// OctoBot's page with the pairs it trades: its status and the markets.
     trading_page: (u16, Vec<&'static str>),
 }
+
+/// OctoBot's text when it refuses an order.
+const REFUSED: &str = "No order today. Nothing was sent to the exchange";
 
 /// What a server error says. It must not reach the trading status.
 const DETAILS: &str = "account 4711, signature=abc";
@@ -225,8 +228,8 @@ async fn mount_octobot(server: &MockServer, script: &Arc<Mutex<Script>>) {
         .respond_with(move |request: &Request| {
             let mut script = order.lock().unwrap();
             let sent = String::from_utf8_lossy(&request.body).into_owned();
-            if script.refused.is_some_and(|symbol| sent.contains(symbol)) {
-                return ResponseTemplate::new(400);
+            if let Some((_, status)) = script.refused.filter(|(symbol, _)| sent.contains(symbol)) {
+                return ResponseTemplate::new(status).set_body_json(json!({"error": REFUSED}));
             }
             if script.unnamed {
                 script.open_orders = vec![json!({
@@ -482,6 +485,16 @@ impl World {
                 format!("{side} {symbol}")
             })
             .collect()
+    }
+
+    /// The last order OctoBot received.
+    async fn last_order(&self) -> Value {
+        let requests = self.venue.received_requests().await.unwrap_or_default();
+        let mut orders = requests.iter().rev();
+        let order = orders.find(|request| {
+            request.method.as_str() == "POST" && request.url.path() == "/api/orders"
+        });
+        order.map_or(Value::Null, |request| request.body_json().unwrap())
     }
 
     /// The size of each order OctoBot received, in USD.
@@ -1196,12 +1209,12 @@ async fn after_an_unclear_order_the_venue_waits_and_every_cycle_says_so() {
     );
 }
 
-/// The advisors want QUIET in every cycle and the venue refuses it every time.
+/// The advisors want QUIET in every cycle and it never gets a clear answer.
 /// Advised orders come before the review of the trend rule, so QUIET is always
 /// tried first. The sale of TOP goes out in the third cycle at the latest, or
 /// in the fourth if the review runs only every second cycle.
 #[tokio::test]
-async fn a_coin_refused_every_time_does_not_keep_a_sale_waiting() {
+async fn a_coin_without_a_clear_answer_does_not_keep_a_sale_waiting() {
     let cases: [(&[usize], usize, &[usize]); 3] = [
         (&[1, 2, 3, 4, 5, 6], 3, &[1, 4, 6]),
         (&[1, 3, 5], 3, &[1, 4, 6]),
@@ -1214,7 +1227,7 @@ async fn a_coin_refused_every_time_does_not_keep_a_sale_waiting() {
         )
         .await;
         world.script().portfolio = holding("TOP", 0.4, 40.0);
-        world.script().refused = Some(QUIET);
+        world.script().refused = Some((QUIET, 500));
         let count = async |order: &str| {
             let orders = world.orders().await;
             orders.iter().filter(|sent| *sent == order).count()
@@ -1243,10 +1256,167 @@ async fn a_coin_refused_every_time_does_not_keep_a_sale_waiting() {
     }
 }
 
-/// An order without an id that is then found in the list may be another one:
-/// the whole venue waits.
+/// The advisors want QUIET in every cycle and OctoBot refuses it every time.
+/// That is no order without an answer: only QUIET waits, nothing is booked and
+/// no lease stays. The third refusal in a row gets one line of its own.
 #[tokio::test]
-async fn an_order_that_was_only_found_in_the_list_is_unclear() {
+async fn a_refused_order_holds_up_nothing_else_and_does_not_go_unnoticed() {
+    for (status, cycles) in [(400, 12), (422, 8)] {
+        let world = World::with(
+            all(Answer::new("strong_buy", QUIET, 0.9, 0.2)),
+            trend_overlay,
+        )
+        .await;
+        world.script().portfolio = holding("TOP", 0.4, 40.0);
+        world.script().refused = Some((QUIET, status));
+        world.evaluate().await;
+        world.set_trend("TOP", false).await;
+        world.order_trend(world.plan_trend().await).await;
+        let log = world.log().await;
+        let sent = ["buy QUIET/USDT", "sell TOP/USDT"];
+        assert_eq!(world.orders().await, sent, "HTTP {status}: {log}");
+        world.script().portfolio = cash_only();
+
+        for cycle in 2..=cycles {
+            world.evaluate().await;
+            let orders = world.orders().await;
+            let refused = orders
+                .iter()
+                .filter(|sent| *sent == "buy QUIET/USDT")
+                .count();
+            let log = world.log().await;
+            let each = log.matches("buy order refused, no order exists: binance/QUIET/USDT");
+            assert_eq!(each.count(), refused, "HTTP {status}, cycle {cycle}: {log}");
+            let rows: Vec<_> = log
+                .lines()
+                .filter(|line| line.contains("in a row"))
+                .collect();
+            assert_eq!(
+                rows.len(),
+                usize::from(refused >= 3),
+                "cycle {cycle}: {log}"
+            );
+            for row in rows {
+                assert!(
+                    row.starts_with(
+                        "execute: Every buy order of QUIET on binance has been refused since 20"
+                    ) && row.contains(", 3 in a row. ")
+                        && row.contains(REFUSED),
+                    "{row}"
+                );
+            }
+            assert!(!log.contains("acknowledgement was uncertain"), "{log}");
+            let current = world.state.0.lock().await;
+            assert!(current.in_flight_order_intents.is_empty(), "{log}");
+            // The stand-in gives every order the same id, and the history
+            // lists an id once; the recent trades count each.
+            assert_eq!(current.recent_trades.len(), 1, "only the sale: {log}");
+        }
+        let orders = world.orders().await;
+        assert!(orders.len() >= 1 + 3, "HTTP {status}: {orders:?}");
+        assert!(waiting_orders(&world).await.iter().all(|w| !w.every_coin));
+
+        // The first accepted order ends the row.
+        world.script().refused = None;
+        for _ in 0..2 {
+            world.evaluate().await;
+        }
+        let log = world.log().await;
+        assert_eq!(world.state.0.lock().await.recent_trades.len(), 2, "{log}");
+        // So the next line comes after three more refusals, not before.
+        world.script().refused = Some((QUIET, status));
+        let before = world.orders().await.len();
+        for cycle in 1..=8 {
+            world.evaluate().await;
+            let refused = world.orders().await.len() - before;
+            let log = world.log().await;
+            assert_eq!(
+                log.matches(", 3 in a row. ").count(),
+                1 + usize::from(refused >= 3),
+                "HTTP {status}, cycle {cycle}, {refused} refused: {log}"
+            );
+        }
+        let orders = world.orders().await;
+        assert!(orders.len() >= before + 3, "HTTP {status}: {orders:?}");
+    }
+}
+
+/// A sale names the quantity, worked out from the holding that was read right
+/// before it. A purchase names only the amount.
+#[tokio::test]
+async fn a_sale_names_its_quantity_and_a_purchase_its_amount() {
+    // (held, its value, what is sold of it at most 50 USD a time)
+    for (held, value, quantity) in [
+        // All of it.
+        (0.4, 40.0, 0.4),
+        // The first stage of a larger holding.
+        (0.8, 80.0, 0.5),
+        // OctoBot values it lower than the market does.
+        (0.4, 38.0, 0.4),
+    ] {
+        let case = format!("{held} for {value}");
+        let world = World::with(all(Answer::hold()), trend_overlay).await;
+        world.set_portfolio(holding("TOP", held, value));
+        world.evaluate().await;
+        world.set_trend("TOP", false).await;
+        world.order_trend(world.plan_trend().await).await;
+        let order = world.last_order().await;
+        let log = world.log().await;
+        assert_eq!(order["side"], "sell", "{case}: {log}");
+        let named = order["quantity"].as_f64().unwrap();
+        assert_eq!(named, quantity, "{case}: {order}");
+        let amount_usd = order["amount_usd"].as_f64().unwrap();
+        assert!((named * value / held - amount_usd).abs() < 0.0101, "{case}");
+    }
+    let world = World::new(wants(QUIET)).await;
+    world.evaluate().await;
+    let order = world.last_order().await;
+    assert_eq!(order["side"], "buy", "{}", world.log().await);
+    assert!(order["quantity"].is_null(), "{order}");
+}
+
+/// The price moves between the plan and the order. A sale that was sized on the
+/// holding keeps its quantity.
+#[tokio::test]
+async fn a_sale_keeps_its_quantity_when_the_price_moves() {
+    // The trend rule plans at 100 USD: all of a holding, and the first stage.
+    for (held, quantity) in [(0.4, 0.4), (0.8, 0.5)] {
+        for price in [90.0, 110.0] {
+            let world = World::with(all(Answer::hold()), trend_overlay).await;
+            world.set_portfolio(holding("TOP", held, held * 100.0));
+            world.evaluate().await;
+            world.set_trend("TOP", false).await;
+            let planned = world.plan_trend().await;
+            world.set_portfolio(holding("TOP", held, held * price));
+            world.order_trend(planned).await;
+            let order = world.last_order().await;
+            let case = format!("{held} at {price}: {order}, {}", world.log().await);
+            assert_eq!(order["side"], "sell", "{case}");
+            assert_eq!(order["quantity"].as_f64(), Some(quantity), "{case}");
+        }
+    }
+    // The review of the holdings sells all of it. The price rises while it asks.
+    let world = World::with(all(Answer::new("strong_sell", QUIET, 0.9, 0.2)), |config| {
+        config.portfolio_pruning_min_composite_score = 0.3
+    })
+    .await;
+    world.set_portfolio(holding("QUIET", 2.0, 20.0));
+    world.when_asked(|script| script.portfolio = holding("QUIET", 2.0, 22.0));
+    let kind = MaintenanceKind::Pruning {
+        signal_review: true,
+    };
+    let choice = review_choice(TradeAction::Sell, QUIET, 10.0, 961.0);
+    world.finish_review(kind, vec![choice]).await;
+    let order = world.last_order().await;
+    let case = format!("{order}, {}", world.log().await);
+    assert_eq!(order["side"], "sell", "{case}");
+    assert_eq!(order["quantity"].as_f64(), Some(2.0), "{case}");
+}
+
+/// OctoBot accepts an order without its id. One that is then in the list may be
+/// another one: the order is not booked, and the whole venue waits.
+#[tokio::test]
+async fn an_order_without_an_id_is_unclear() {
     let world = World::with(
         all(Answer::new("strong_buy", QUIET, 0.9, 0.2)),
         trend_overlay,
@@ -1256,7 +1426,8 @@ async fn an_order_that_was_only_found_in_the_list_is_unclear() {
     world.script().unnamed = true;
     world.evaluate().await;
     let log = world.log().await;
-    assert!(log.contains("id=listed"), "{log}");
+    assert!(log.contains("acknowledgement was uncertain"), "{log}");
+    assert!(world.state.0.lock().await.trade_history.is_empty());
     world.set_trend("TOP", false).await;
     world.order_trend(world.plan_trend().await).await;
     let log = world.log().await;
@@ -1449,6 +1620,72 @@ async fn after_a_restart_the_first_order_waits_for_a_new_reading() {
     );
 }
 
+/// Gail is replaced by another version while a sale is under way. The new one
+/// reads the same state file. It sends nothing for that coin while the order is
+/// open, nothing if it was filled, and one sale if it never was.
+#[tokio::test]
+async fn an_order_under_way_at_a_restart_is_not_repeated() {
+    for (status, filled) in [(200, true), (202, true), (500, true), (500, false)] {
+        let case = format!("HTTP {status}, filled in the end: {filled}");
+        let mut world = World::with(all(Answer::hold()), trend_overlay).await;
+        let data_path = PathBuf::from(&world.config.data_path);
+        world.set_portfolio(holding("TOP", 0.4, 40.0));
+        world.evaluate().await;
+        world.set_trend("TOP", false).await;
+        if status == 500 {
+            world.script().refused = Some((TOP, 500));
+        } else {
+            world.script().accepted = status;
+        }
+        world.order_trend(world.plan_trend().await).await;
+        assert_eq!(world.orders().await, ["sell TOP/USDT"], "{case}");
+
+        // The order is at the venue, which holds the coins back for it.
+        let mut held_back = holding("TOP", 0.4, 40.0);
+        for balance in ["/TOP".to_string(), "/TOP/exchanges/binance".to_string()] {
+            let balance = held_back.pointer_mut(&balance).unwrap();
+            balance["free"] = json!(0.0);
+            balance["locked"] = json!(0.4);
+        }
+        world.set_portfolio(held_back);
+        world.script().refused = None;
+        world.script().open_orders = vec![json!({
+            "id": "under-way", "exchange": "binance", "symbol": TOP, "side": "sell",
+            "type": "SELL MARKET", "amount": 0.4, "status": "open", "timestamp": now_ts()
+        })];
+        world.state.persist(&data_path).await;
+        world.state = SharedTradingState::new(1_000, 100);
+        world.state.restore(&data_path).await;
+        let sell = async || {
+            let mut current = world.state.0.lock().await;
+            current.regime_overlay.record_attempt("TOP", true, 0.0);
+            drop(current);
+            world.set_trend("TOP", false).await;
+            world.order_trend(world.plan_trend().await).await;
+        };
+        // Before the first reading, and after it.
+        sell().await;
+        for _ in 0..2 {
+            world.evaluate().await;
+            sell().await;
+            let log = world.log().await;
+            assert_eq!(world.orders().await.len(), 1, "{case}, open: {log}");
+        }
+
+        world.script().open_orders = Vec::new();
+        world.set_portfolio(if filled {
+            cash_only()
+        } else {
+            holding("TOP", 0.4, 40.0)
+        });
+        world.evaluate().await;
+        sell().await;
+        let log = world.log().await;
+        let orders = world.orders().await.len();
+        assert_eq!(orders, 1 + usize::from(!filled), "{case}: {log}");
+    }
+}
+
 /// Mixed rounds of advice, alone and after an earlier request on the venue:
 /// the rule may delay the same order, never add or enlarge one.
 #[tokio::test]
@@ -1486,7 +1723,7 @@ async fn the_rule_only_holds_orders_back() {
                 let hold = &mut current.order_hold;
                 hold.requested("binance", "BTC/USDT", "sell", None, &[]);
                 if clear {
-                    hold.answered("binance", "BTC/USDT");
+                    hold.answered("binance", "BTC/USDT", None);
                 }
             }
             world.evaluate().await;
@@ -2019,16 +2256,32 @@ async fn a_repurchase_takes_off_what_is_there_by_now() {
 }
 
 /// Cycles with good readings: the orders and sizes are those of the version
-/// before the checks.
+/// before the checks, but for the last stage of a sale, which sells all that is
+/// left instead of 99 % of it.
 #[tokio::test]
 async fn good_readings_change_no_order() {
+    let counted = a_day_of_orders(false).await;
+    // OctoBot's list of trades is no input of any decision: every fill twice
+    // in it, and again under new ids in every cycle, changes nothing.
+    assert_eq!(a_day_of_orders(true).await, counted);
+}
+
+/// Places the orders of some cycles, checks them, and returns what Gail
+/// counted: trades, results, order attempts and the paper count.
+async fn a_day_of_orders(listed_again: bool) -> [u64; 5] {
     let world = World::with(all(Answer::hold()), trend_overlay).await;
+    let evaluate = async || {
+        if listed_again {
+            list_every_fill_again(&world).await;
+        }
+        world.evaluate().await;
+    };
     let start = [("TOP", 0.6, 60.0), ("BTC", 0.001, 50.0)];
     world.set_page(on_a_page(&holdings(&start), &["TOP", "BTC", "USDT"]));
-    world.evaluate().await;
+    evaluate().await;
     // Advised, chosen by a review, and staged sales and repurchases.
     world.script().answers = wants(QUIET);
-    world.evaluate().await;
+    evaluate().await;
     let mut book = vec![("TOP", 0.6, 60.0), ("BTC", 0.001, 50.0)];
     let show = |coins: &[(&str, f64, f64)]| {
         let all = holdings(coins);
@@ -2037,28 +2290,28 @@ async fn good_readings_change_no_order() {
     book.push(("QUIET", 2.0, 20.0));
     show(&book);
     world.script().answers = all(Answer::hold());
-    world.evaluate().await;
+    evaluate().await;
     for left in [(0.1, 10.0), (0.0, 0.0)] {
         world.set_trend("TOP", false).await;
         world.order_trend(world.plan_trend().await).await;
         book[0] = ("TOP", left.0, left.1);
         show(&book);
-        world.evaluate().await;
+        evaluate().await;
     }
     for back in [(0.25, 25.0), (0.5, 50.0), (0.6, 60.0)] {
         world.set_trend("TOP", true).await;
         world.order_trend(world.plan_trend().await).await;
         book[0] = ("TOP", back.0, back.1);
         show(&book);
-        world.evaluate().await;
+        evaluate().await;
     }
     book.pop();
     show(&book);
-    world.evaluate().await;
+    evaluate().await;
     world.script().answers = wants(QUIET);
     world.review_buys(QUIET, 10.0).await;
     world.state.0.lock().await.pending_override = Some(operator_buys_top());
-    world.evaluate().await;
+    evaluate().await;
     let orders: Vec<_> = world
         .orders()
         .await
@@ -2068,7 +2321,7 @@ async fn good_readings_change_no_order() {
     let expected = [
         ("buy QUIET/USDT", 14.57),
         ("sell TOP/USDT", 50.0),
-        ("sell TOP/USDT", 9.9),
+        ("sell TOP/USDT", 10.0),
         ("buy TOP/USDT", 25.0),
         ("buy TOP/USDT", 25.0),
         ("buy TOP/USDT", 10.0),
@@ -2082,6 +2335,116 @@ async fn good_readings_change_no_order() {
         "{log}"
     );
     assert!(!log.contains("Buy dropped"), "{log}");
+    let current = world.state.0.lock().await;
+    let imported = current
+        .trade_history
+        .iter()
+        .filter(|trade| trade.source == TradeRecordSource::OctobotImported)
+        .count();
+    assert_eq!(imported > 50, listed_again, "{imported}");
+    [
+        current.trade_count,
+        current.outcome_ledger.observations.len() as u64,
+        current.evidence.live_attempts.len() as u64,
+        current.paper_qualification.observed_evaluations,
+        current.paper_qualification.validated_intents,
+    ]
+}
+
+/// As OctoBot does it: each fill under the exchange's time, with the first
+/// part of its amount, and under OctoBot's own time some seconds later; and
+/// all of them again with new ids after every start of OctoBot.
+async fn list_every_fill_again(world: &World) {
+    let orders = world.orders().await.into_iter();
+    let orders: Vec<_> = orders.zip(world.order_sizes().await).collect();
+    let mut current = world.state.0.lock().await;
+    let start = current.trade_history.len();
+    let mut rows = Vec::new();
+    for (number, (order, amount_usd)) in orders.iter().enumerate() {
+        let (side, symbol) = order.split_once(' ').unwrap();
+        for (copy, seconds, part) in [("exchange", -1.0, 0.09), ("octobot", 9.0, 1.0)] {
+            rows.extend(imported_trade_from_octobot(OctobotTrade {
+                id: Some(format!("{start}-{number}-{copy}")),
+                exchange: "binance".to_string(),
+                symbol: symbol.to_string(),
+                side: side.to_string(),
+                amount: part,
+                price: *amount_usd,
+                cost: part * amount_usd,
+                fee: None,
+                timestamp: Some(now_ts() + seconds),
+            }));
+        }
+    }
+    let listed = rows.len();
+    assert_eq!(current.import_trade_history(rows), listed);
+}
+
+/// The pause between equal orders goes by the time of the fill. A start of
+/// OctoBot lists old fills again under new ids: they stay as old as they are,
+/// and however many there are, they do not hide a fill of just now.
+#[tokio::test]
+async fn a_fill_that_is_listed_again_keeps_its_time() {
+    let octobot = MockServer::start().await;
+    let listed = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let answer = listed.clone();
+    Mock::given(method("GET"))
+        .and(path("/api/trades"))
+        .respond_with(move |_: &Request| {
+            ResponseTemplate::new(200).set_body_json(json!(*answer.lock().unwrap()))
+        })
+        .mount(&octobot)
+        .await;
+    let client = OctobotClient::new(&octobot.uri(), None, 30.0);
+    let storage = tempfile::tempdir().unwrap();
+    let data_path = storage.path().join("state.json");
+    let state = SharedTradingState::new(200, 100);
+    let config = TradingConfig {
+        min_trade_interval_seconds: 120,
+        ..TradingConfig::default()
+    };
+    // One start of OctoBot: a fill that long ago, by the exchange's time and
+    // by OctoBot's own, under ids that were never there before.
+    let start = async |seconds_ago: f64| {
+        let total = {
+            let mut listed = listed.lock().unwrap();
+            for later in [0.0, 9.0] {
+                let id = format!("id-{}", listed.len());
+                listed.push(json!({
+                    "id": id, "exchange": "binance", "symbol": TOP, "side": "buy",
+                    "type": "market", "amount": 1.0, "price": 100.0, "cost": 100.0,
+                    "time": now_ts() - seconds_ago + later
+                }));
+            }
+            listed.len()
+        };
+        let synced = sync_octobot_trade_history(&state, &client, &data_path).await;
+        assert_eq!(synced.unwrap(), (total, 2, total));
+    };
+    let claim = async || {
+        let key = execution_intent_key("buy", "binance", TOP).unwrap();
+        let claimed = claim_execution_intent(&state, &key, &config, false).await;
+        release_execution_intent(&state, &key).await;
+        claimed
+    };
+
+    for _ in 0..3 {
+        start(1_000.0).await;
+        claim()
+            .await
+            .expect("the fill is old, though it was imported just now");
+    }
+    start(60.0).await;
+    let refused = claim().await.unwrap_err();
+    assert!(refused.contains("equivalent order filled"), "{refused}");
+    for _ in 0..120 {
+        start(1_000.0).await;
+    }
+    let refused = claim().await.unwrap_err();
+    assert!(refused.contains("equivalent order filled"), "{refused}");
+    let current = state.0.lock().await;
+    assert_eq!(current.recent_trades.len(), 100);
+    assert_eq!((current.trade_count, current.last_trade_at), (0, None));
 }
 
 // -- a venue that is gone although the refresh ended well -------------------

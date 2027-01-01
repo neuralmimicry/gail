@@ -162,10 +162,8 @@ pub(super) async fn confirm(
         return Err(format!("its fresh score {score:.3} is below {minimum:.3}"));
     }
     decision.reviewed = true;
-    if side == "sell" {
-        decision.amount_usd = held_value_usd(&portfolio, &snapshots, &decision)
-            .ok_or("the value of the holding is unknown")?
-            .max(0.01);
+    if side == "sell" && !sell_all_of_it(&mut decision, &portfolio, &snapshots) {
+        return Err("the value of the holding is unknown".to_string());
     }
     state
         .log(

@@ -48,33 +48,36 @@ which fallback paths are used, and how to validate behavior in production.
 
 - Open orders: `GET /api/orders`
 - Trade history: `GET /api/trades`
-- Order placement modes (discovered automatically, cached when successful):
-  - `POST /api/orders?action=create_order`
-  - `POST /api/orders?action=create_orders`
-  - `POST /api/orders` with action body
-  - `POST /api/orders` with canonical order body
-  - `POST /api/user_command` variants (`trading`, `gail_trading`, `trading_bridge`)
-- Order replies (NeuralMimicry OctoBot overlay):
-  - 2xx with an order id: acknowledged. Gail books the order once and never
-    sends it again. HTTP 202 with `status: "accepted_unconfirmed"` and
+- Order placement: `POST /api/orders?action=create_order`. One order is one
+  request, whatever the answer. A sale names the `quantity`, worked out from
+  the holding that was read right before it; OctoBot rounds it down to the
+  venue's step. A purchase names the amount in USD.
+- Order replies (NeuralMimicry OctoBot overlay). OctoBot must answer 4xx only
+  while nothing was sent to the venue, or when the venue itself says that it
+  did not take the order. Keep live execution off with an OctoBot version that
+  does not.
+  - 2xx with an order id: acknowledged. Gail books the order once. HTTP 202 with `status: "accepted_unconfirmed"` and
     `price: null` means the exchange accepted the order (the id is its
     exchange order id) but OctoBot could not fetch or register it (patch
     0052); the holding is reconciled from the portfolio.
   - 4xx with `reason: "below_exchange_minimum"` (HTTP 422, patch 0050): the
     order is below the venue's minimal order size and was not created. Gail
-    releases the intent lease and tries no other endpoint. The minimum it
-    records is the larger of OctoBot's and Gail's venue order rules.
+    releases the intent lease. The minimum it records is the larger of
+    OctoBot's and Gail's venue order rules.
+  - Other 4xx with a text, or no connection to OctoBot at all: refused, no
+    order exists. Gail releases the lease, and only this coin waits for new
+    holdings. The next evaluation plans the order anew. When the same order is
+    refused three times in a row, one line in the log says so.
+  - Everything else is unclear: 5xx, whatever its text says, a 2xx without an
+    id, 3xx (Gail follows no redirect of an order or of a cancellation), a
+    timeout, a lost or cut answer, and a 4xx without a text or with
+    OctoBot's portfolio-negative error. Gail keeps the intent lease, sends
+    nothing again, and every order on the venue waits until the holdings show
+    what happened.
 - Before any order is sent, Gail checks it against the venue's minimum
   order size from the venues' public APIs and `venue_min_order_cost_usd`
   (`src/trading/venue_order_rules.rs`). An order below it is not sent; it is
   treated like the 422 refusal above, with `checked_by: "gail"`.
-  - 5xx, whatever its text says, or a 2xx without an id that has no
-    observable side effect: uncertain. Gail keeps the intent lease, tries no
-    other endpoint and does not send a smaller order.
-  - 4xx to a sale with OctoBot's portfolio-negative error: the sale is sent
-    again with a smaller amount.
-  - 4xx because the adapted quantity is not positive: Gail stops.
-  - Other 4xx: the next placement mode is tried.
 - Order cancellation:
   - `POST /api/orders?action=cancel_order`
 
@@ -109,10 +112,18 @@ This prevents stale portfolio state from causing avoidable skipped sells.
 
 ### Order submission safety
 
-Order creation endpoints are attempted in a known order. On HTTP success
-without order acknowledgement, Gail verifies side effects (`/api/orders`,
-`/api/trades`) before accepting the submission. If acknowledgement remains
-ambiguous, Gail aborts further mutating attempts to avoid duplicate orders.
+One order is one request. A second one, on another route or with a smaller
+amount, could place a second order, because a venue may have taken an order
+whose request ended in an error. An answer that does not say for certain
+whether the order exists keeps every further order on the venue back until
+the holdings have been read again. An order that looks like it in the list of
+open orders is no proof.
+
+An unclear sale costs time, so its size avoids the common cause, a sale larger
+than the holding. The order names a quantity, which does not grow when the price
+falls before it arrives. A sale of a whole holding is the free holding itself.
+Only where the venue may take its fee from the same coin (BNB at Binance, BGB at
+Bitget) the fee of the cost model is left (`src/trading/sale_size.rs`).
 
 ## Testing Coverage
 
@@ -126,6 +137,8 @@ Implemented in `src/trading/tests.rs`:
 - refresh endpoint behavior:
   - success path
   - non-2xx error propagation
+- orders (`one_order_tests.rs`, `advised_order_tests.rs`): every answer is one
+  request and has one meaning; lost answers; the size of a sale
 - sell precheck refresh flow:
   - missing cached balance
   - refresh + refetch updates state and restores sellability

@@ -83,7 +83,7 @@ pub enum AttemptResult {
     Placed,
     BelowVenueMinimum,
     PairInactive,
-    /// Failed, or its acknowledgement was lost.
+    /// Failed or refused, or its acknowledgement was lost.
     Uncertain,
 }
 
