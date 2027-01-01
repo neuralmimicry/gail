@@ -69,7 +69,8 @@ which fallback paths are used, and how to validate behavior in production.
     holdings. The next evaluation plans the order anew. When the same order is
     refused three times in a row, one line in the log says so.
   - Everything else is unclear: 5xx, whatever its text says, a 2xx without an
-    id, 3xx, a timeout, a lost or cut answer, and a 4xx without a text or with
+    id, 3xx (Gail follows no redirect of an order or of a cancellation), a
+    timeout, a lost or cut answer, and a 4xx without a text or with
     OctoBot's portfolio-negative error. Gail keeps the intent lease, sends
     nothing again, and every order on the venue waits until the holdings show
     what happened.

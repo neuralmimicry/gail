@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
-use super::octobot::OctobotOrderResult;
+use super::octobot::{LimitOrderRequest, OctobotOrderResult};
 use super::*;
 
 type Outcome = Result<OctobotOrderResult, OrderPlacementError>;
@@ -193,6 +193,7 @@ async fn serve(answers: Vec<(&'static str, bool)>) -> (String, Arc<AtomicUsize>)
     (address, count)
 }
 
+const ELSEWHERE: &str = "HTTP/1.1 302 Found\r\nlocation: /elsewhere\r\ncontent-length: 0\r\n\r\n";
 const ACCEPTED: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 12\r\n\r\n{\"id\":\"one\"}";
 
 #[tokio::test]
@@ -231,12 +232,103 @@ async fn an_order_whose_answer_is_lost_is_unclear_and_not_sent_again() {
     }
 }
 
+/// An address that refuses every connection.
+async fn nobody() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+/// An answer that sends the order elsewhere: back to the same route, to another
+/// page, or to where nobody is. Whoever follows it gets an order id.
+#[tokio::test]
+async fn an_order_follows_no_redirect() {
+    let server = MockServer::start().await;
+    let redirect = Arc::new(Mutex::new((307_u16, String::new())));
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (next, seen) = (redirect.clone(), requests.clone());
+    Mock::given(any())
+        .respond_with(move |request: &Request| {
+            let mut seen = seen.lock().unwrap();
+            seen.push(request.method.to_string());
+            if seen.len() > 1 {
+                return ResponseTemplate::new(200).set_body_json(json!({"id": "two"}));
+            }
+            let (status, location) = next.lock().unwrap().clone();
+            ResponseTemplate::new(status).insert_header("location", location.as_str())
+        })
+        .mount(&server)
+        .await;
+    let client = client(&server.uri(), 30.0);
+    let route = "/api/orders?action=create_order";
+    let locations = [
+        route.to_string(),
+        format!("{}{route}", server.uri()),
+        "/login".to_string(),
+        format!("{}{route}", nobody().await),
+    ];
+
+    let mut wrong = Vec::new();
+    let mut check = |case: String, unclear: bool, answer: String| {
+        let sent = std::mem::take(&mut *requests.lock().unwrap());
+        if !unclear || sent != ["POST"] {
+            wrong.push(format!("{case}: sent {sent:?}, {answer}"));
+        }
+    };
+    for status in [301, 302, 303, 307, 308] {
+        for location in &locations {
+            *redirect.lock().unwrap() = (status, location.clone());
+            let case = format!("HTTP {status} to {location}");
+            for side in ["buy", "sell"] {
+                let order = client.place_order("near", "AAA/USDT", side, 5.0).await;
+                let unclear = meaning(&order) == Meaning::Unclear;
+                check(format!("{side}, {case}"), unclear, format!("{order:?}"));
+                let limit = LimitOrderRequest {
+                    exchange: "near".to_string(),
+                    symbol: "AAA/USDT".to_string(),
+                    side: side.to_string(),
+                    quantity: 2.0,
+                    price: 2.5,
+                    post_only: true,
+                };
+                let order = client.place_limit_order(&limit).await;
+                let unclear = matches!(order, Err(octobot::LimitOrderError::Uncertain(_)));
+                check(
+                    format!("limit {side}, {case}"),
+                    unclear,
+                    format!("{order:?}"),
+                );
+            }
+            let answer = client.cancel_order("one").await;
+            check(
+                format!("cancel, {case}"),
+                answer.is_err(),
+                format!("{answer:?}"),
+            );
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Requests that change no order follow a redirect as before.
+#[tokio::test]
+async fn other_requests_follow_a_redirect() {
+    let (address, requests) = serve(vec![
+        (ELSEWHERE, true),
+        (ACCEPTED, true),
+        (ELSEWHERE, true),
+        (ACCEPTED, true),
+    ])
+    .await;
+    let client = client(&address, 30.0);
+    assert_eq!(client.refresh_portfolio().await, Ok(()));
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    let _ = client.get_order_status("one").await;
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+}
+
 #[tokio::test]
 async fn an_order_that_never_left_is_a_refusal() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    let order = client(&address, 30.0)
+    let order = client(&nobody().await, 30.0)
         .place_order("near", "AAA/USDT", "sell", 5.0)
         .await;
     assert_eq!(meaning(&order), Meaning::Refused, "{order:?}");

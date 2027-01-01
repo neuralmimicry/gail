@@ -17,7 +17,7 @@ use std::{
 
 use once_cell::sync::Lazy;
 use regex::Regex;
-use reqwest::{Client, ClientBuilder, StatusCode, header::CONTENT_TYPE};
+use reqwest::{Client, ClientBuilder, StatusCode, header::CONTENT_TYPE, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -590,6 +590,7 @@ impl OctobotClient {
         let client = ClientBuilder::new()
             .use_rustls_tls()
             .cookie_store(true)
+            .redirect(redirects())
             .timeout(Duration::from_secs_f64(timeout_seconds))
             .build()
             .unwrap_or_default();
@@ -2028,6 +2029,25 @@ impl OctobotClient {
 /// OctoBot's route for one order. Everything it can answer is read by
 /// [`order_answer`].
 const CREATE_ORDER: &str = "/api/orders?action=create_order";
+
+/// Creating or cancelling an order is one request, so it follows no redirect:
+/// with 307 and 308 that would be the same order a second time, and with the
+/// others the page it leads to would be taken for the answer. Every other
+/// request follows redirects.
+fn redirects() -> Policy {
+    Policy::custom(|attempt| {
+        let changes_an_order = attempt.previous().iter().any(|url| {
+            url.query_pairs().any(|(key, action)| {
+                key == "action" && matches!(&*action, "create_order" | "cancel_order")
+            })
+        });
+        if changes_an_order {
+            attempt.stop()
+        } else {
+            Policy::default().redirect(attempt)
+        }
+    })
+}
 
 /// What OctoBot's answer to one order proves.
 ///
