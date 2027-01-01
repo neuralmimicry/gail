@@ -5585,8 +5585,7 @@ async fn execute_with_gate_record(
                     )
                     .await
                     .or(decision.reference_price);
-                    let most =
-                        sale_size::most(config, &execution_exchange, &decision.symbol, free);
+                    let most = sale_size::most(config, &execution_exchange, &decision.symbol, free);
                     if let Some(sale) =
                         sale_size::size(execution_amount_usd, decision.sized_at, most, price)
                     {

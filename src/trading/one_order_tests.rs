@@ -193,8 +193,7 @@ async fn serve(answers: Vec<(&'static str, bool)>) -> (String, Arc<AtomicUsize>)
     (address, count)
 }
 
-const ACCEPTED: &str =
-    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 12\r\n\r\n{\"id\":\"one\"}";
+const ACCEPTED: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 12\r\n\r\n{\"id\":\"one\"}";
 
 #[tokio::test]
 async fn an_order_whose_answer_is_lost_is_unclear_and_not_sent_again() {
@@ -247,8 +246,15 @@ async fn an_order_that_never_left_is_a_refusal() {
     // Nothing Gail itself refuses reaches OctoBot.
     let (address, requests) = serve(vec![(ACCEPTED, true)]).await;
     let client = client(&address, 30.0);
-    for (side, amount_usd) in [("hold", 5.0), ("sell", 0.0), ("sell", -1.0), ("buy", f64::NAN)] {
-        let order = client.place_order("near", "AAA/USDT", side, amount_usd).await;
+    for (side, amount_usd) in [
+        ("hold", 5.0),
+        ("sell", 0.0),
+        ("sell", -1.0),
+        ("buy", f64::NAN),
+    ] {
+        let order = client
+            .place_order("near", "AAA/USDT", side, amount_usd)
+            .await;
         assert_eq!(meaning(&order), Meaning::Refused, "{order:?}");
     }
     assert_eq!(requests.load(Ordering::SeqCst), 0);
