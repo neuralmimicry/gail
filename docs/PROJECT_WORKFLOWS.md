@@ -83,7 +83,7 @@ Per evaluation cycle:
 4. Produce fuzzy signal/confidence from Type-2 fuzzy system (`src/trading/fuzzy.rs`).
 5. Blend fuzzy + AI outputs and run decision risk gates (`src/trading/decision.rs`).
 6. Resolve one validated target per market-level consensus and deduplicate the final economic order intent before and after balance-aware exchange routing.
-7. Execute order when warranted (buy/sell), with OctoBot mode fallbacks and safety checks.
+7. Execute order when warranted (buy/sell), with one request to OctoBot for each order, and safety checks.
 8. Atomically persist every fill plus evaluation/log state (`src/trading/state.rs`).
 9. Optional periodic backtest viability checks (`src/trading/backtest.rs`) (default-enabled when trading is enabled).
 

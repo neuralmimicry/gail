@@ -432,8 +432,15 @@ impl GridOrderPort for OctobotClient {
         amount_usd: f64,
         reference_price: f64,
     ) -> Result<OctobotOrderResult, OrderPlacementError> {
-        self.place_order_at(exchange, symbol, "sell", amount_usd, Some(reference_price))
-            .await
+        self.place_order_at(
+            exchange,
+            symbol,
+            "sell",
+            amount_usd,
+            Some(reference_price),
+            None,
+        )
+        .await
     }
 }
 
@@ -955,7 +962,7 @@ async fn liquidate_lots<P: GridOrderPort>(
                     lot.dust = true;
                 }
             }
-            Err(OrderPlacementError::Failed(error)) => {
+            Err(OrderPlacementError::Refused(error) | OrderPlacementError::Failed(error)) => {
                 report.errors.push(format!("{asset} market sell: {error}"));
             }
         }
@@ -1540,7 +1547,6 @@ mod tests {
                 amount: amount_usd,
                 price: Some(90.0),
                 status: "filled".into(),
-                acknowledged: true,
             })
         }
     }

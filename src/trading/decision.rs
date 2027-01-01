@@ -93,6 +93,10 @@ pub struct TradeDecision {
     /// size depends on that.
     #[serde(skip)]
     pub sized_on_holding: Option<f64>,
+    /// For a sale that was sized on the holding: the price it was sized at. Its
+    /// quantity then stays as planned when the price moves.
+    #[serde(skip)]
+    pub sized_at: Option<f64>,
     /// The prices by coin that the trend rule sized it on.
     #[serde(skip)]
     pub trend_prices: std::collections::BTreeMap<String, f64>,
@@ -153,6 +157,7 @@ impl TradeDecision {
             holdings: None,
             reviewed: false,
             sized_on_holding: None,
+            sized_at: None,
             trend_prices: Default::default(),
         }
     }
@@ -523,6 +528,7 @@ impl DecisionEngine {
             holdings: None,
             reviewed: false,
             sized_on_holding,
+            sized_at: None,
             trend_prices: Default::default(),
         }
     }
@@ -575,6 +581,7 @@ impl DecisionEngine {
             holdings: None,
             reviewed: false,
             sized_on_holding: None,
+            sized_at: None,
             trend_prices: Default::default(),
         }
     }

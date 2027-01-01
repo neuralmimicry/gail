@@ -7,13 +7,12 @@
 ///
 /// Endpoint coverage:
 ///   Portfolio, open orders, trade history, exchange/symbol listings,
-///   order cancellation, market snapshots, and general status. Live order
-///   placement is attempted through known `/api/orders` and `/api/user_command`
-///   variants to support native OctoBot and custom bridge extensions.
+///   order cancellation, market snapshots, and general status. A market order
+///   is one `POST /api/orders?action=create_order`.
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use once_cell::sync::Lazy;
@@ -40,7 +39,6 @@ const OCTOBOT_API: &str = "octobot";
 const OCTOBOT_REJECTION_BELOW_EXCHANGE_MINIMUM: &str = "below_exchange_minimum";
 const MAX_PARALLEL_MARKET_SNAPSHOT_REQUESTS: usize = 8;
 const MARKET_SNAPSHOT_RETRY_ATTEMPTS: usize = 3;
-const MAX_ORDER_POLL_ATTEMPTS: usize = 4;
 const EXCHANGE_BREAKER_FAILURE_THRESHOLD: u32 = 3;
 const EXCHANGE_BREAKER_BASE_COOLDOWN_SECONDS: f64 = 30.0;
 const EXCHANGE_BREAKER_MAX_COOLDOWN_SECONDS: f64 = 900.0;
@@ -166,10 +164,6 @@ pub struct OctobotOrderResult {
     pub amount: f64,
     pub price: Option<f64>,
     pub status: String,
-    /// OctoBot answered with the order's id. Otherwise an order that looks like
-    /// it was found among the orders or trades, which is no proof.
-    #[serde(default)]
-    pub acknowledged: bool,
 }
 
 /// OctoBot's refusal of an order below the venue's minimal order size: an
@@ -196,6 +190,9 @@ pub enum OrderPlacementError {
     /// OctoBot proved that the venue did not create the order and would
     /// refuse it again: it is below the venue's minimal order size.
     BelowVenueMinimum(VenueMinimumRejection),
+    /// Refused for another reason, by Gail before it was sent or by OctoBot
+    /// (HTTP 4xx). No order exists.
+    Refused(String),
     /// Anything else. The order may or may not exist on the venue.
     Failed(String),
 }
@@ -204,7 +201,7 @@ impl std::fmt::Display for OrderPlacementError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BelowVenueMinimum(rejection) => formatter.write_str(&rejection.message),
-            Self::Failed(message) => formatter.write_str(message),
+            Self::Refused(message) | Self::Failed(message) => formatter.write_str(message),
         }
     }
 }
@@ -508,16 +505,6 @@ pub struct OctobotClient {
     password: Option<String>,
     api_schema: Arc<Mutex<AdaptiveApiSchema>>,
 
-    /// Cached successful order-submission mode.
-    ///
-    /// Gail discovers this automatically by trying candidate modes in a safe
-    /// order. Once one mode is positively acknowledged, future orders try it
-    /// first, but can still fall back if that mode later fails.
-    preferred_order_submission_mode: Arc<Mutex<Option<OctobotOrderSubmissionMode>>>,
-    /// A mode proven to return an explicit order id in its response. Only
-    /// this mode may skip pre-submit history reads on later orders.
-    direct_acknowledged_order_mode: Arc<Mutex<Option<OctobotOrderSubmissionMode>>>,
-
     /// Exchange name → OctoBot exchange_id mapping discovered from API/HTML surfaces.
     exchange_id_by_name: Arc<Mutex<HashMap<String, String>>>,
 
@@ -612,8 +599,6 @@ impl OctobotClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             password: password.map(str::to_string),
             api_schema: Arc::new(Mutex::new(api_schema)),
-            preferred_order_submission_mode: Arc::new(Mutex::new(None)),
-            direct_acknowledged_order_mode: Arc::new(Mutex::new(None)),
             exchange_id_by_name: Arc::new(Mutex::new(HashMap::new())),
             symbol_scan_offsets: Arc::new(Mutex::new(HashMap::new())),
             market_snapshot_unavailable_until: Arc::new(Mutex::new(HashMap::new())),
@@ -1182,15 +1167,9 @@ impl OctobotClient {
         parse_orders_array(&body)
     }
 
-    pub async fn get_trade_history(&self, limit: usize) -> Result<Vec<OctobotTrade>, String> {
-        let mut trades = self.get_all_trade_history().await?;
-        trades.truncate(limit);
-        Ok(trades)
-    }
-
     /// Fetch the complete OctoBot execution ledger.  The `/api/trades`
     /// endpoint already returns the full persisted list; Gail applies limits
-    /// only to bounded UI/order-detection callers.
+    /// only to bounded UI callers.
     pub async fn get_all_trade_history(&self) -> Result<Vec<OctobotTrade>, String> {
         let body = self.get_json("/api/trades", "trade history").await?;
         parse_trades_array(&body)
@@ -1230,12 +1209,14 @@ impl OctobotClient {
         side: &str,
         amount_usd: f64,
     ) -> Result<OctobotOrderResult, OrderPlacementError> {
-        self.place_order_at(exchange, symbol, side, amount_usd, None)
+        self.place_order_at(exchange, symbol, side, amount_usd, None, None)
             .await
     }
 
     /// [`Self::place_order`] at `reference_price`, so the venue order rules
     /// can check the quantity the order rounds down to as well as its cost.
+    /// `quantity`: how much of the coin to order, whatever its price is by
+    /// then. Without it OctoBot divides `amount_usd` by its own price.
     pub async fn place_order_at(
         &self,
         exchange: &str,
@@ -1243,6 +1224,7 @@ impl OctobotClient {
         side: &str,
         amount_usd: f64,
         reference_price: Option<f64>,
+        quantity: Option<f64>,
     ) -> Result<OctobotOrderResult, OrderPlacementError> {
         let mut minimum = None;
         if let Some(rules) = &self.venue_order_rules
@@ -1261,7 +1243,7 @@ impl OctobotClient {
             minimum = Some(check.minimum);
         }
         match self
-            .send_market_order(exchange, symbol, side, amount_usd)
+            .send_market_order(exchange, symbol, side, amount_usd, quantity)
             .await
         {
             Err(OrderPlacementError::BelowVenueMinimum(mut rejection)) => {
@@ -1274,232 +1256,59 @@ impl OctobotClient {
         }
     }
 
-    /// The market order itself, after any venue order rules check.
+    /// The market order itself, after any venue order rules check: one request,
+    /// whatever the answer. A second one could place a second order, because a
+    /// venue may take an order whose request ends in an error. OctoBot's other
+    /// order routes end in the same function, so they would answer the same.
     async fn send_market_order(
         &self,
         exchange: &str,
         symbol: &str,
         side: &str,
         amount_usd: f64,
+        quantity: Option<f64>,
     ) -> Result<OctobotOrderResult, OrderPlacementError> {
-        let order_path_started = Instant::now();
-        let normalized_side = normalize_order_side(side)
-            .ok_or_else(|| format!("Unsupported trade side `{side}`: expected buy or sell"))?;
-
+        let side = normalize_order_side(side).ok_or_else(|| {
+            OrderPlacementError::Refused(format!(
+                "Unsupported trade side `{side}`: expected buy or sell"
+            ))
+        })?;
         if !amount_usd.is_finite() || amount_usd <= 0.0 {
-            return Err(format!(
+            return Err(OrderPlacementError::Refused(format!(
                 "Invalid trade amount `{amount_usd}`: expected a positive finite USD value"
-            )
-            .into());
+            )));
         }
-
-        let rounded_amount = ((amount_usd * 100.0).round() / 100.0).max(0.01);
-
-        let preferred_mode = { *self.preferred_order_submission_mode.lock().await };
-        let direct_mode = { *self.direct_acknowledged_order_mode.lock().await };
-        let mut baseline = if preferred_mode.is_some() && preferred_mode == direct_mode {
-            None
-        } else {
-            Some(self.capture_order_baseline().await)
-        };
-        let request_started_at = current_unix_timestamp_f64();
-
-        let modes = ordered_submission_modes(preferred_mode);
-        let mut attempts = Vec::new();
-        let mut submission_amount = rounded_amount;
-        let mut sell_retry_attempts_remaining: usize =
-            if normalized_side == "sell" { 2 } else { 0 };
-
-        loop {
-            let canonical_order = json!({
-                "exchange": exchange,
-                "symbol": symbol,
-                "side": normalized_side,
-                "type": "market",
-                "order_type": "market",
-                "amount": submission_amount,
-                "amount_usd": submission_amount,
-                "price": serde_json::Value::Null,
-            });
-
-            let mut saw_portfolio_negative_rejection = false;
-            let mut suggested_retry_amount_usd: Option<f64> = None;
-
-            for mode in modes.iter().copied() {
-                // A proven direct endpoint is one POST on the usual path.
-                // If it rejects the request, capture a baseline before any
-                // other endpoint can be tried.
-                if baseline.is_none() && Some(mode) != direct_mode {
-                    baseline = Some(self.capture_order_baseline().await);
-                }
-                let (path, payload, label) = build_order_submission(
-                    mode,
-                    exchange,
-                    symbol,
-                    normalized_side,
-                    submission_amount,
-                    &canonical_order,
-                );
-
-                match self
-                    .attempt_order_submission(
-                        mode,
-                        path,
-                        &payload,
-                        label,
-                        exchange,
-                        symbol,
-                        normalized_side,
-                        submission_amount,
-                        baseline.as_ref(),
-                        request_started_at,
-                        &mut attempts,
-                    )
-                    .await?
-                {
-                    OrderSubmissionAttempt::Accepted {
-                        result,
-                        direct_acknowledgement,
-                    } => {
-                        {
-                            let mut preferred = self.preferred_order_submission_mode.lock().await;
-                            *preferred = Some(mode);
-                        }
-                        {
-                            let mut direct = self.direct_acknowledged_order_mode.lock().await;
-                            *direct = direct_acknowledgement.then_some(mode);
-                        }
-
-                        debug!(
-                            ?mode,
-                            exchange = %exchange,
-                            symbol = %symbol,
-                            side = %normalized_side,
-                            amount_usd = submission_amount,
-                            direct_acknowledgement,
-                            baseline_captured = baseline.is_some(),
-                            order_path_latency_ms = order_path_started.elapsed().as_millis(),
-                            "trading: selected OctoBot order submission mode"
-                        );
-
-                        return Ok(result);
-                    }
-
-                    OrderSubmissionAttempt::Rejected => {
-                        debug!(
-                            ?mode,
-                            exchange = %exchange,
-                            symbol = %symbol,
-                            side = %normalized_side,
-                            amount_usd = submission_amount,
-                            "trading: OctoBot order submission mode rejected order; trying next candidate"
-                        );
-                    }
-
-                    OrderSubmissionAttempt::RejectedPortfolioNegative { retry_amount_usd } => {
-                        saw_portfolio_negative_rejection = true;
-                        if let Some(candidate) =
-                            retry_amount_usd.filter(|value| value.is_finite() && *value > 0.0)
-                        {
-                            suggested_retry_amount_usd = Some(
-                                suggested_retry_amount_usd
-                                    .map_or(candidate, |current| current.min(candidate)),
-                            );
-                        }
-                        warn!(
-                            ?mode,
-                            exchange = %exchange,
-                            symbol = %symbol,
-                            side = %normalized_side,
-                            amount_usd = submission_amount,
-                            retry_amount_usd = suggested_retry_amount_usd,
-                            "trading: OctoBot rejected sell order due to portfolio precision/availability; retrying with a smaller amount"
-                        );
-                        break;
-                    }
-
-                    OrderSubmissionAttempt::RejectedBelowVenueMinimum(mut rejection) => {
-                        warn!(
-                            ?mode,
-                            exchange = %exchange,
-                            symbol = %symbol,
-                            side = %normalized_side,
-                            amount_usd = submission_amount,
-                            min_cost = ?rejection.min_cost,
-                            min_amount = ?rejection.min_amount,
-                            checked_by = ?rejection.checked_by,
-                            "trading: OctoBot refused order below the venue minimum order size; nothing was created, skipping fallback endpoints"
-                        );
-                        rejection.message = format!(
-                            "OctoBot refused {normalized_side} order for {exchange} {symbol} ${submission_amount:.2}: below the venue minimum order size ({}). Tried: {}",
-                            rejection.message,
-                            attempts.join(" | ")
-                        );
-                        return Err(OrderPlacementError::BelowVenueMinimum(rejection));
-                    }
-
-                    OrderSubmissionAttempt::RejectedNonPositiveQuantity => {
-                        warn!(
-                            ?mode,
-                            exchange = %exchange,
-                            symbol = %symbol,
-                            side = %normalized_side,
-                            amount_usd = submission_amount,
-                            "trading: OctoBot rejected order due to non-positive adapted quantity; skipping fallback endpoints"
-                        );
-                        return Err(format!(
-                            "OctoBot rejected {normalized_side} order for {exchange} {symbol} ${submission_amount:.2}: quantity became non-positive after market adaptation. Tried: {}",
-                            attempts.join(" | ")
-                        )
-                        .into());
-                    }
-
-                    OrderSubmissionAttempt::AmbiguousAccepted => {
-                        warn!(
-                            ?mode,
-                            exchange = %exchange,
-                            symbol = %symbol,
-                            side = %normalized_side,
-                            amount_usd = submission_amount,
-                            "trading: OctoBot order outcome is ambiguous; refusing fallback to avoid duplicate order"
-                        );
-
-                        return Err(format!(
-                            "OctoBot order submission via {mode:?} had no order acknowledgement or returned an uncertain server error. Refusing to try additional mutating endpoints to avoid duplicate orders. Tried: {}",
-                            attempts.join(" | ")
-                        )
-                        .into());
-                    }
-                }
-            }
-
-            if sell_retry_attempts_remaining > 0
-                && saw_portfolio_negative_rejection
-                && let Some(retry_amount) = suggested_retry_amount_usd
-                    .or_else(|| reduced_sell_retry_amount(submission_amount))
-            {
-                attempts.push(format!(
-                    "sell-retry amount_usd={submission_amount:.2}->{retry_amount:.2} after portfolio-negative rejection"
-                ));
-                warn!(
-                    exchange = %exchange,
-                    symbol = %symbol,
-                    side = %normalized_side,
-                    amount_usd = submission_amount,
-                    retry_amount_usd = retry_amount,
-                    "trading: retrying sell order with reduced amount after portfolio-negative rejection"
-                );
-                submission_amount = retry_amount;
-                sell_retry_attempts_remaining = sell_retry_attempts_remaining.saturating_sub(1);
-                continue;
-            }
-
-            return Err(format!(
-                "OctoBot order placement failed for {exchange} {symbol} {normalized_side} ${submission_amount:.2}. Tried: {}",
-                attempts.join(" | ")
-            )
-            .into());
+        let amount = ((amount_usd * 100.0).round() / 100.0).max(0.01);
+        let mut order = json!({
+            "exchange": exchange,
+            "symbol": symbol,
+            "side": side,
+            "type": "market",
+            "order_type": "market",
+            "amount": amount,
+            "amount_usd": amount,
+            "price": serde_json::Value::Null,
+        });
+        if let Some(quantity) = quantity.filter(|quantity| quantity.is_finite() && *quantity > 0.0)
+        {
+            order["quantity"] = json!(quantity);
         }
+        let (status, body) = self
+            .post_json(CREATE_ORDER, &order, "create order")
+            .await
+            .map_err(|error| {
+                // Without a connection the order never left.
+                if error.is_connect() {
+                    OrderPlacementError::Refused(format!(
+                        "OctoBot cannot be reached, so the {side} order for {exchange} {symbol} was not sent: {error}"
+                    ))
+                } else {
+                    OrderPlacementError::Failed(format!(
+                        "OctoBot create order request failed: {error}"
+                    ))
+                }
+            })?;
+        order_answer(status, &body, exchange, symbol, side, amount)
     }
 
     /// Cancel one order. `Ok` when it is cancelled, the cancel is pending, or
@@ -1607,239 +1416,6 @@ impl OctobotClient {
             .await;
         }
         parse_order_status_reply(status, &reply)
-    }
-
-    async fn attempt_order_submission(
-        &self,
-        mode: OctobotOrderSubmissionMode,
-        path: &str,
-        payload: &Value,
-        label: &str,
-        exchange: &str,
-        symbol: &str,
-        side: &str,
-        amount_usd: f64,
-        baseline: Option<&OrderPlacementBaseline>,
-        request_started_at: f64,
-        attempts: &mut Vec<String>,
-    ) -> Result<OrderSubmissionAttempt, String> {
-        let (status, body) = self.post_json_with_status(path, payload, label).await?;
-
-        if !status.is_success() {
-            let summarized = summarize_order_attempt_body(&body);
-            attempts.push(format!(
-                "{mode:?} {path} => HTTP {} {}",
-                status.as_u16(),
-                summarized
-            ));
-
-            // A definite refusal of this order, not a failing endpoint: keep
-            // the endpoint preferred and never try another one.
-            if status.is_client_error()
-                && let Some(rejection) = venue_minimum_rejection_from_body(&body)
-            {
-                return Ok(OrderSubmissionAttempt::RejectedBelowVenueMinimum(rejection));
-            }
-
-            // If the cached preferred mode starts failing, forget it so future
-            // calls can re-discover a working mode.
-            let mut preferred = self.preferred_order_submission_mode.lock().await;
-            if *preferred == Some(mode) {
-                *preferred = None;
-            }
-            let mut direct = self.direct_acknowledged_order_mode.lock().await;
-            if *direct == Some(mode) {
-                *direct = None;
-            }
-
-            // A server error can occur after OctoBot has already handed the
-            // order to an exchange, whatever its text says. Never send the
-            // order again, in full or smaller, here or to another endpoint,
-            // when the server cannot prove that the request was rejected.
-            if status.is_server_error() {
-                return Ok(OrderSubmissionAttempt::AmbiguousAccepted);
-            }
-
-            if normalize_order_side(side) == Some("sell")
-                && body_has_portfolio_negative_rejection(&body)
-            {
-                return Ok(OrderSubmissionAttempt::RejectedPortfolioNegative {
-                    retry_amount_usd: retry_amount_from_portfolio_negative_rejection(
-                        &body, amount_usd,
-                    ),
-                });
-            }
-
-            if body_has_non_positive_quantity_rejection(&body) {
-                return Ok(OrderSubmissionAttempt::RejectedNonPositiveQuantity);
-            }
-
-            return Ok(OrderSubmissionAttempt::Rejected);
-        }
-
-        if let Some(result) =
-            parse_order_result_body(&body, exchange, symbol, side, amount_usd, path)
-        {
-            attempts.push(format!(
-                "{mode:?} {path} => acknowledged ({})",
-                summarize_order_attempt_body(&body)
-            ));
-
-            return Ok(OrderSubmissionAttempt::Accepted {
-                result,
-                direct_acknowledgement: true,
-            });
-        }
-
-        let observed_result = if let Some(baseline) = baseline {
-            self.wait_for_order_side_effects(
-                exchange,
-                symbol,
-                side,
-                amount_usd,
-                baseline,
-                request_started_at,
-            )
-            .await
-        } else {
-            None
-        };
-        if let Some(result) = observed_result {
-            attempts.push(format!(
-                "{mode:?} {path} => accepted (observed order side-effects)"
-            ));
-
-            return Ok(OrderSubmissionAttempt::Accepted {
-                result,
-                direct_acknowledgement: false,
-            });
-        }
-
-        attempts.push(format!(
-            "{mode:?} {path} => HTTP {} without order acknowledgement ({})",
-            status.as_u16(),
-            summarize_order_attempt_body(&body)
-        ));
-
-        Ok(OrderSubmissionAttempt::AmbiguousAccepted)
-    }
-
-    async fn capture_order_baseline(&self) -> OrderPlacementBaseline {
-        let mut baseline = OrderPlacementBaseline {
-            captured_at: current_unix_timestamp_f64(),
-            ..OrderPlacementBaseline::default()
-        };
-
-        // Both reads describe the same pre-submit baseline. Run them together
-        // so the order path waits for the slower read, not the sum of both.
-        let (orders_result, trades_result) =
-            tokio::join!(self.get_open_orders(), self.get_trade_history(50));
-        if let Ok(orders) = orders_result {
-            baseline.open_orders_captured = true;
-            baseline
-                .open_order_ids
-                .extend(orders.into_iter().map(|order| order.id));
-        }
-
-        if let Ok(trades) = trades_result {
-            baseline.trades_captured = true;
-            baseline.latest_trade_ts = trades
-                .iter()
-                .filter_map(|trade| trade.timestamp)
-                .reduce(f64::max);
-            baseline.trade_ids.extend(
-                trades
-                    .into_iter()
-                    .filter_map(|trade| trade.id)
-                    .filter(|id| !id.trim().is_empty()),
-            );
-        }
-
-        baseline
-    }
-
-    async fn wait_for_order_side_effects(
-        &self,
-        exchange: &str,
-        symbol: &str,
-        side: &str,
-        amount_usd: f64,
-        baseline: &OrderPlacementBaseline,
-        request_started_at: f64,
-    ) -> Option<OctobotOrderResult> {
-        const ORDER_POLL_DELAY_MS: u64 = 500;
-
-        for _ in 0..MAX_ORDER_POLL_ATTEMPTS {
-            if let Ok(open_orders) = self.get_open_orders().await
-                && let Some(order) = open_orders.into_iter().find(|order| {
-                    order.symbol.eq_ignore_ascii_case(symbol)
-                        && side_matches(&order.side, side)
-                        && is_new_open_order(order, baseline, request_started_at)
-                })
-            {
-                return Some(OctobotOrderResult {
-                    order_id: order.id,
-                    symbol: if order.symbol.is_empty() {
-                        symbol.to_string()
-                    } else {
-                        order.symbol
-                    },
-                    side: if order.side.is_empty() {
-                        side.to_string()
-                    } else {
-                        order.side
-                    },
-                    amount: if order.amount > 0.0 {
-                        order.amount
-                    } else {
-                        amount_usd
-                    },
-                    price: order.price,
-                    status: if order.status.is_empty() {
-                        "submitted".to_string()
-                    } else {
-                        order.status
-                    },
-                    acknowledged: false,
-                });
-            }
-
-            if let Ok(trades) = self.get_trade_history(30).await
-                && let Some(trade) = trades.into_iter().find(|trade| {
-                    trade.symbol.eq_ignore_ascii_case(symbol)
-                        && side_matches(&trade.side, side)
-                        && is_new_trade(trade, baseline, request_started_at)
-                })
-            {
-                let ts = trade.timestamp.unwrap_or_else(current_unix_timestamp_f64);
-                return Some(OctobotOrderResult {
-                    order_id: trade.id.unwrap_or_else(|| format!("filled-{ts:.3}")),
-                    symbol: if trade.symbol.is_empty() {
-                        symbol.to_string()
-                    } else {
-                        trade.symbol
-                    },
-                    side: if trade.side.is_empty() {
-                        side.to_string()
-                    } else {
-                        trade.side
-                    },
-                    amount: if trade.amount > 0.0 {
-                        trade.amount
-                    } else {
-                        amount_usd
-                    },
-                    price: Some(trade.price),
-                    status: "filled".to_string(),
-                    acknowledged: false,
-                });
-            }
-
-            sleep(Duration::from_millis(ORDER_POLL_DELAY_MS)).await;
-        }
-
-        let _ = exchange;
-        None
     }
 
     // -----------------------------------------------------------------------
@@ -2449,175 +2025,51 @@ impl OctobotClient {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct OrderPlacementBaseline {
-    captured_at: f64,
-    open_order_ids: HashSet<String>,
-    open_orders_captured: bool,
-    trade_ids: HashSet<String>,
-    latest_trade_ts: Option<f64>,
-    trades_captured: bool,
-}
+/// OctoBot's route for one order. Everything it can answer is read by
+/// [`order_answer`].
+const CREATE_ORDER: &str = "/api/orders?action=create_order";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum OctobotOrderSubmissionMode {
-    DirectCreateOrder,
-    DirectCreateOrders,
-    DirectOrdersActionBody,
-    DirectOrdersCanonicalBody,
-    UserCommandTrading,
-    UserCommandGailTrading,
-    UserCommandTradingBridge,
-}
-
-#[derive(Debug)]
-enum OrderSubmissionAttempt {
-    /// The endpoint positively acknowledged the order, either directly in the
-    /// response body or by producing an observable order/trade side-effect.
-    Accepted {
-        result: OctobotOrderResult,
-        direct_acknowledgement: bool,
-    },
-
-    /// The endpoint clearly rejected the order, usually via non-2xx HTTP.
-    Rejected,
-
-    /// The endpoint rejected a sell request (HTTP 4xx) with a portfolio
-    /// precision/availability error. This is safe to retry with a smaller
-    /// amount.
-    RejectedPortfolioNegative { retry_amount_usd: Option<f64> },
-
-    /// The endpoint rejected the order because quantity adaptation collapsed
-    /// to a non-positive value. Retrying equivalent endpoints is unnecessary.
-    RejectedNonPositiveQuantity,
-
-    /// OctoBot refused the order as below the venue's minimal order size
-    /// (HTTP 4xx, `reason: "below_exchange_minimum"`). Nothing was created.
-    RejectedBelowVenueMinimum(VenueMinimumRejection),
-
-    /// The endpoint returned an unacknowledged HTTP success or an uncertain
-    /// server error. No safe acknowledgement was observed.
-    ///
-    /// This is intentionally treated as unsafe to continue, because retrying
-    /// another mutating endpoint could create a duplicate order.
-    AmbiguousAccepted,
-}
-
-fn default_order_submission_mode_candidates() -> Vec<OctobotOrderSubmissionMode> {
-    vec![
-        // Prefer native trading endpoints first: they synchronously return
-        // explicit success/failure payloads for order creation.
-        OctobotOrderSubmissionMode::DirectCreateOrder,
-        OctobotOrderSubmissionMode::DirectCreateOrders,
-        OctobotOrderSubmissionMode::DirectOrdersActionBody,
-        OctobotOrderSubmissionMode::DirectOrdersCanonicalBody,
-        // `/api/user_command` is asynchronous and often returns only an echo
-        // payload with HTTP 200, so treat it as a fallback path.
-        OctobotOrderSubmissionMode::UserCommandTrading,
-        OctobotOrderSubmissionMode::UserCommandGailTrading,
-        OctobotOrderSubmissionMode::UserCommandTradingBridge,
-    ]
-}
-
-fn ordered_submission_modes(
-    preferred: Option<OctobotOrderSubmissionMode>,
-) -> Vec<OctobotOrderSubmissionMode> {
-    let mut modes = Vec::new();
-
-    if let Some(mode) = preferred {
-        modes.push(mode);
-    }
-
-    for mode in default_order_submission_mode_candidates() {
-        if Some(mode) != preferred {
-            modes.push(mode);
-        }
-    }
-
-    modes
-}
-
-fn build_order_submission(
-    mode: OctobotOrderSubmissionMode,
+/// What OctoBot's answer to one order proves.
+///
+/// OctoBot answers with 4xx and a text only while nothing has been sent to the
+/// venue, or when the venue itself says that it did not take the order. Every
+/// other answer without an order id leaves open whether the order exists.
+fn order_answer(
+    status: StatusCode,
+    body: &Value,
     exchange: &str,
     symbol: &str,
     side: &str,
-    rounded_amount_usd: f64,
-    canonical_order: &Value,
-) -> (&'static str, Value, &'static str) {
-    match mode {
-        OctobotOrderSubmissionMode::DirectCreateOrder => (
-            "/api/orders?action=create_order",
-            canonical_order.clone(),
-            "create order",
-        ),
-
-        OctobotOrderSubmissionMode::DirectCreateOrders => (
-            "/api/orders?action=create_orders",
-            json!([canonical_order.clone()]),
-            "create orders",
-        ),
-
-        OctobotOrderSubmissionMode::DirectOrdersActionBody => (
-            "/api/orders",
-            json!({
-                "action": "create_order",
-                "exchange": exchange,
-                "symbol": symbol,
-                "side": side,
-                "type": "market",
-                "amount": rounded_amount_usd,
-                "amount_usd": rounded_amount_usd,
-            }),
-            "create order",
-        ),
-
-        OctobotOrderSubmissionMode::DirectOrdersCanonicalBody => {
-            ("/api/orders", canonical_order.clone(), "create order")
-        }
-
-        OctobotOrderSubmissionMode::UserCommandTrading => (
-            "/api/user_command",
-            json!({
-                "subject": "trading",
-                "action": "create_order",
-                "data": canonical_order,
-            }),
-            "user command order",
-        ),
-
-        OctobotOrderSubmissionMode::UserCommandGailTrading => (
-            "/api/user_command",
-            json!({
-                "subject": "gail_trading",
-                "action": "create_order",
-                "data": {
-                    "exchange": exchange,
-                    "symbol": symbol,
-                    "side": side,
-                    "amount_usd": rounded_amount_usd,
-                    "type": "market",
-                },
-            }),
-            "user command order",
-        ),
-
-        OctobotOrderSubmissionMode::UserCommandTradingBridge => (
-            "/api/user_command",
-            json!({
-                "subject": "trading_bridge",
-                "action": "create_order",
-                "data": {
-                    "exchange": exchange,
-                    "symbol": symbol,
-                    "side": side,
-                    "amount": rounded_amount_usd,
-                    "order_type": "market",
-                },
-            }),
-            "user command order",
-        ),
+    amount_usd: f64,
+) -> Result<OctobotOrderResult, OrderPlacementError> {
+    if status.is_success()
+        && let Some(order) =
+            parse_order_result_body(body, exchange, symbol, side, amount_usd, CREATE_ORDER)
+    {
+        return Ok(order);
     }
+    let answer = format!(
+        "HTTP {} {}",
+        status.as_u16(),
+        summarize_order_attempt_body(body)
+    );
+    // Older OctoBot versions answered 400 with this text although the venue
+    // had taken the order.
+    if !status.is_client_error() || body.is_null() || body_has_portfolio_negative_rejection(body) {
+        return Err(OrderPlacementError::Failed(format!(
+            "OctoBot's answer leaves open whether the order exists; it is not sent again. Tried: {CREATE_ORDER} => {answer}"
+        )));
+    }
+    if let Some(mut rejection) = venue_minimum_rejection_from_body(body) {
+        rejection.message = format!(
+            "OctoBot refused {side} order for {exchange} {symbol} ${amount_usd:.2}: below the venue minimum order size ({}). Tried: {CREATE_ORDER} => {answer}",
+            rejection.message
+        );
+        return Err(OrderPlacementError::BelowVenueMinimum(rejection));
+    }
+    Err(OrderPlacementError::Refused(format!(
+        "OctoBot refused {side} order for {exchange} {symbol} ${amount_usd:.2}. Tried: {CREATE_ORDER} => {answer}"
+    )))
 }
 
 fn normalize_order_side(raw: &str) -> Option<&'static str> {
@@ -2629,48 +2081,6 @@ fn normalize_order_side(raw: &str) -> Option<&'static str> {
     } else {
         None
     }
-}
-
-fn side_matches(candidate: &str, expected: &str) -> bool {
-    normalize_order_side(candidate) == normalize_order_side(expected)
-}
-
-fn is_new_open_order(
-    order: &OctobotOrder,
-    baseline: &OrderPlacementBaseline,
-    request_started_at: f64,
-) -> bool {
-    if baseline.open_orders_captured {
-        return !baseline.open_order_ids.contains(&order.id);
-    }
-    order
-        .timestamp
-        .is_some_and(|ts| ts + 1.0 >= baseline.captured_at || ts + 1.0 >= request_started_at)
-}
-
-fn is_new_trade(
-    trade: &OctobotTrade,
-    baseline: &OrderPlacementBaseline,
-    request_started_at: f64,
-) -> bool {
-    if let Some(id) = trade.id.as_deref().filter(|value| !value.trim().is_empty()) {
-        if baseline.trades_captured {
-            return !baseline.trade_ids.contains(id);
-        }
-        return true;
-    }
-
-    if baseline.trades_captured {
-        return match (trade.timestamp, baseline.latest_trade_ts) {
-            (Some(ts), Some(last_ts)) => ts > last_ts + 0.001,
-            (Some(_), None) => true,
-            _ => false,
-        };
-    }
-
-    trade
-        .timestamp
-        .is_some_and(|ts| ts + 1.0 >= baseline.captured_at || ts + 1.0 >= request_started_at)
 }
 
 fn summarize_order_attempt_body(body: &Value) -> String {
@@ -2914,82 +2324,6 @@ fn venue_minimum_rejection_from_body(body: &Value) -> Option<VenueMinimumRejecti
     })
 }
 
-fn body_has_non_positive_quantity_rejection(body: &Value) -> bool {
-    extract_attempt_message(body).is_some_and(|message| {
-        let lowered = message.to_ascii_lowercase();
-        lowered.contains("order quantity became non-positive after market adaptation")
-            || (lowered.contains("quantity became non-positive")
-                && lowered.contains("market adaptation"))
-    })
-}
-
-fn retry_amount_from_portfolio_negative_rejection(
-    body: &Value,
-    current_amount_usd: f64,
-) -> Option<f64> {
-    extract_attempt_message(body)
-        .and_then(|message| {
-            retry_amount_from_portfolio_negative_message(message.as_str(), current_amount_usd)
-        })
-        .or_else(|| reduced_sell_retry_amount(current_amount_usd))
-}
-
-fn retry_amount_from_portfolio_negative_message(
-    message: &str,
-    current_amount_usd: f64,
-) -> Option<f64> {
-    static PORTFOLIO_NEGATIVE_RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(
-            r"(?i)trying to update\s+\S+\s+with\s+(-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s+but quantity was\s+(-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)",
-        )
-        .expect("valid portfolio negative regex")
-    });
-
-    let captures = PORTFOLIO_NEGATIVE_RE.captures(message)?;
-    let attempted_quantity = captures.get(1)?.as_str().parse::<f64>().ok()?.abs();
-    let available_quantity = captures.get(2)?.as_str().parse::<f64>().ok()?.abs();
-
-    if !attempted_quantity.is_finite()
-        || !available_quantity.is_finite()
-        || attempted_quantity <= 0.0
-        || available_quantity <= 0.0
-    {
-        return None;
-    }
-
-    if available_quantity + f64::EPSILON >= attempted_quantity {
-        return None;
-    }
-
-    let scaled_amount =
-        floor_usd_to_cents(current_amount_usd * (available_quantity / attempted_quantity) * 0.995);
-    if scaled_amount >= 0.01 && scaled_amount + f64::EPSILON < current_amount_usd {
-        Some(scaled_amount)
-    } else {
-        None
-    }
-}
-
-fn floor_usd_to_cents(value: f64) -> f64 {
-    if !value.is_finite() {
-        return 0.0;
-    }
-    ((value.max(0.0)) * 100.0).floor() / 100.0
-}
-
-fn reduced_sell_retry_amount(current_amount_usd: f64) -> Option<f64> {
-    if !current_amount_usd.is_finite() || current_amount_usd <= 0.01 {
-        return None;
-    }
-
-    let reduced = ((current_amount_usd * 0.95) * 100.0).round() / 100.0;
-    if reduced >= 0.01 && reduced + f64::EPSILON < current_amount_usd {
-        Some(reduced)
-    } else {
-        None
-    }
-}
-
 fn parse_order_result_body(
     body: &Value,
     default_exchange: &str,
@@ -3094,7 +2428,6 @@ fn parse_order_result_object(
         amount,
         price,
         status,
-        acknowledged: true,
     })
 }
 
@@ -6632,7 +5965,7 @@ mod limit_order_tests {
         assert_eq!(placed.order_id, "uuid-2");
 
         let Err(OrderPlacementError::BelowVenueMinimum(rejection)) = client
-            .place_order_at("bitget", "ZEC/USDT", "sell", 8.0, Some(845.0))
+            .place_order_at("bitget", "ZEC/USDT", "sell", 8.0, Some(845.0), None)
             .await
         else {
             panic!("an 8 USDT market sell must be held");

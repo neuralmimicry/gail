@@ -40,6 +40,7 @@ pub mod reversal;
 mod review_confirm;
 mod review_worker;
 pub mod risk_gate;
+mod sale_size;
 pub mod setting_overrides;
 pub mod slippage;
 pub mod state;
@@ -51,6 +52,8 @@ pub mod venue_tickers;
 
 #[cfg(test)]
 mod advised_order_tests;
+#[cfg(test)]
+mod one_order_tests;
 #[cfg(test)]
 mod tests;
 
@@ -3296,9 +3299,7 @@ async fn plan_signal_pruning(
         return None;
     }
 
-    if let Some(holding_usd) = held_value_usd(&portfolio, &snapshots, &decision) {
-        decision.amount_usd = holding_usd.max(0.01);
-    }
+    sell_all_of_it(&mut decision, &portfolio, &snapshots);
 
     info!(
         "trading: pruning selected {} (bearish score {:.3}) for automatic selloff",
@@ -3318,7 +3319,23 @@ async fn plan_signal_pruning(
     Some(decision)
 }
 
-/// What the decision's coin is worth in the portfolio: a pruning sell exits it.
+/// Size a pruning sell, which exits the holding. `false` if its value is unknown.
+fn sell_all_of_it(
+    decision: &mut TradeDecision,
+    portfolio: &OctobotPortfolio,
+    snapshots: &[MarketSnapshot],
+) -> bool {
+    let Some(value_usd) = held_value_usd(portfolio, snapshots, decision) else {
+        return false;
+    };
+    let balance =
+        symbol_base_asset(&decision.symbol).and_then(|asset| portfolio.currencies.get(asset));
+    decision.amount_usd = value_usd.max(0.01);
+    decision.sized_at = balance.map(|balance| value_usd / balance.free);
+    true
+}
+
+/// What the decision's coin is worth in the portfolio.
 fn held_value_usd(
     portfolio: &OctobotPortfolio,
     snapshots: &[MarketSnapshot],
@@ -5493,6 +5510,7 @@ async fn execute_with_gate_record(
         }
     }
 
+    let mut sale_quantity = None;
     if side == "sell" {
         let base_asset = decision
             .symbol
@@ -5557,7 +5575,7 @@ async fn execute_with_gate_record(
                     total,
                     value_usd,
                 } => {
-                    if let Some(max_sell_amount_usd) = max_sell_amount_usd_from_balance(
+                    let price = sale_size::price(
                         octobot,
                         &execution_exchange,
                         &decision.symbol,
@@ -5566,30 +5584,34 @@ async fn execute_with_gate_record(
                         value_usd,
                     )
                     .await
+                    .or(decision.reference_price);
+                    let most =
+                        sale_size::most(config, &execution_exchange, &decision.symbol, free);
+                    if let Some(sale) =
+                        sale_size::size(execution_amount_usd, decision.sized_at, most, price)
                     {
-                        if max_sell_amount_usd < 0.01 {
+                        if sale.amount_usd < 0.01 {
                             warn!(
                                 "trading: sell skipped — estimated sellable {} value too small for {} (${:.4})",
-                                base_asset, decision.symbol, max_sell_amount_usd
+                                base_asset, decision.symbol, sale.amount_usd
                             );
                             state
                                 .log_warn(
                                     "execute",
                                     format!(
-                                        "Sell skipped for {}: estimated sellable {base_asset} value too small (${max_sell_amount_usd:.4})",
-                                        decision.symbol
+                                        "Sell skipped for {}: estimated sellable {base_asset} value too small (${:.4})",
+                                        decision.symbol, sale.amount_usd
                                     ),
                                 )
                                 .await;
                             return ExecutionOutcome::NotExecuted;
                         }
-
-                        if execution_amount_usd > max_sell_amount_usd + f64::EPSILON {
+                        if sale.capped {
                             warn!(
                                 "trading: capping sell amount for {} from ${:.2} to ${:.2} based on available {} balance (free={}, total={})",
                                 decision.symbol,
                                 execution_amount_usd,
-                                max_sell_amount_usd,
+                                sale.amount_usd,
                                 base_asset,
                                 free,
                                 total
@@ -5599,12 +5621,15 @@ async fn execute_with_gate_record(
                                     "execute",
                                     format!(
                                         "Capped sell amount for {} from ${:.2} to ${:.2} based on available {base_asset} balance",
-                                        decision.symbol, execution_amount_usd, max_sell_amount_usd
+                                        decision.symbol, execution_amount_usd, sale.amount_usd
                                     ),
                                 )
                                 .await;
-                            execution_amount_usd = max_sell_amount_usd;
                         }
+                        if (sale.amount_usd - execution_amount_usd).abs() >= 0.01 {
+                            execution_amount_usd = sale.amount_usd;
+                        }
+                        sale_quantity = Some(sale.quantity);
                     }
                 }
                 SellBalanceAvailability::NonPositive { free, total } => {
@@ -6237,18 +6262,36 @@ async fn execute_with_gate_record(
             side,
             execution_amount_usd,
             execution_reference_price,
+            sale_quantity,
         )
         .await;
-    let clear = match &result {
-        Ok(order) => order.acknowledged,
-        Err(OrderPlacementError::BelowVenueMinimum(_)) => true,
-        Err(OrderPlacementError::Failed(_)) => false,
+    let refused = match &result {
+        Err(OrderPlacementError::BelowVenueMinimum(rejection)) => Some(rejection.message.as_str()),
+        Err(OrderPlacementError::Refused(reason)) => Some(reason.as_str()),
+        Ok(_) | Err(OrderPlacementError::Failed(_)) => None,
     };
-    if clear {
+    let refused_again = if matches!(&result, Err(OrderPlacementError::Failed(_))) {
+        None
+    } else {
         let mut current = state.0.lock().await;
-        current
-            .order_hold
-            .answered(&execution_exchange, &decision.symbol);
+        let hold = &mut current.order_hold;
+        hold.answered(&execution_exchange, &decision.symbol, refused)
+    };
+    if let Some(line) = refused_again {
+        warn!("trading: {line}");
+        state
+            .log(
+                "warn",
+                "execute",
+                line,
+                json!({
+                    "exchange": execution_exchange,
+                    "symbol": decision.symbol,
+                    "side": side,
+                    "source": source,
+                }),
+            )
+            .await;
     }
 
     match result {
@@ -6372,6 +6415,24 @@ async fn execute_with_gate_record(
                 )
                 .await;
             ExecutionOutcome::RejectedBelowVenueMinimum(rejection)
+        }
+        Err(OrderPlacementError::Refused(reason)) => {
+            // Counted with the attempts that ended without an order; an older
+            // version must be able to read the saved result.
+            record_live_attempt(state, source, AttemptResult::Uncertain).await;
+            // No order exists: release the lease. The next evaluation plans
+            // the order anew, from holdings read by then.
+            release_and_persist_execution_intent(state, &intent_key, config).await;
+            state
+                .log_warn(
+                    "execute",
+                    format!(
+                        "{side} order refused, no order exists: {execution_exchange}/{} ${execution_amount_usd:.2}: {reason}",
+                        decision.symbol
+                    ),
+                )
+                .await;
+            ExecutionOutcome::NotExecuted
         }
         Err(OrderPlacementError::Failed(err)) => {
             record_live_attempt(state, source, AttemptResult::Uncertain).await;
@@ -6986,28 +7047,6 @@ fn portfolio_balance_state_for_exchange(
     }
 }
 
-async fn max_sell_amount_usd_from_balance(
-    octobot: &OctobotClient,
-    exchange: &str,
-    symbol: &str,
-    free: f64,
-    total: f64,
-    value_usd: Option<f64>,
-) -> Option<f64> {
-    let mut sellable_usd = sellable_value_usd(free, total, value_usd, None);
-    if sellable_usd.is_none()
-        && let Ok(snapshot) = octobot.get_market_snapshot(exchange, symbol).await
-    {
-        sellable_usd = sellable_value_usd(free, total, value_usd, Some(snapshot.price));
-    }
-    let sellable_usd = sellable_usd?;
-    if !sellable_usd.is_finite() || sellable_usd <= 0.0 {
-        return None;
-    }
-    let capped = ((sellable_usd * SELL_BALANCE_USD_SAFETY_FACTOR) * 100.0).floor() / 100.0;
-    if capped > 0.0 { Some(capped) } else { None }
-}
-
 fn sellable_value_usd(
     free: f64,
     total: f64,
@@ -7040,7 +7079,6 @@ const TARGET_LOCK_CONSENSUS_CONFIDENCE_MIN: f64 = 0.70;
 const TARGET_LOCK_CONSENSUS_SIGNAL_MIN: f64 = 0.30;
 const TARGET_LOCK_SUPPORT_MIN: f64 = 0.35;
 const BUY_BALANCE_USD_SAFETY_FACTOR: f64 = 0.95;
-const SELL_BALANCE_USD_SAFETY_FACTOR: f64 = 0.99;
 const MARKET_REGIME_CONTAGION_PRICE_WEIGHT: f64 = 0.35;
 const MARKET_REGIME_CONTAGION_LEADER_COUNT_MIN: usize = 2;
 const MARKET_REGIME_CONTAGION_LEADER_COUNT_MAX: usize = 6;
