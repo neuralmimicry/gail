@@ -6821,6 +6821,91 @@ pub(super) mod tests {
             .expect("explicit operator override may repeat a recent fill");
     }
 
+    /// Before an order, Gail looks for an equal one that was filled just now.
+    /// The answer is the same with the rows that an earlier version added for
+    /// repeats and with one row for each fill.
+    #[tokio::test]
+    async fn repeats_of_fills_do_not_change_the_check_before_an_order() {
+        use crate::trading::{claim_execution_intent, execution_intent_key, state::TradingState};
+        let config = TradingConfig {
+            min_trade_interval_seconds: 120,
+            ..TradingConfig::default()
+        };
+        let (logs, trades) = (config.log_ring_size, config.trade_ring_size);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let other = ("venue-a", "BBB/USDT");
+        let bought = |pair, ago: f64| listed(pair, now - ago, 20.0, "purchase");
+        let sold = |pair, ago: f64| ExecutedTrade {
+            action: TradeAction::Sell,
+            ..listed(pair, now - ago, 20.0, "sale")
+        };
+        // The newest fills, and whether a purchase and a sale may follow.
+        let cases = [
+            (vec![], [true, true]),
+            (vec![bought(PAIR, 60.0)], [false, true]),
+            (vec![sold(PAIR, 60.0)], [true, false]),
+            (vec![bought(other, 60.0)], [true, true]),
+            (vec![bought(PAIR, 90.0), sold(other, 30.0)], [false, true]),
+            (vec![bought(PAIR, 200.0)], [true, true]),
+        ];
+        for (newest, expected) in cases {
+            let old = [
+                bought(PAIR, 9_000.0),
+                sold(PAIR, 8_000.0),
+                bought(other, 7_000.0),
+            ];
+            let list = [&old[..], &newest[..]].concat();
+            let mut answers = Vec::new();
+            for repeated in [false, true] {
+                let mut saved = TradingState::new(logs, trades);
+                // One row at each start of OctoBot since the fill.
+                let starts = |fill: &ExecutedTrade| match repeated {
+                    true if fill.ts < now - 1_000.0 => 207,
+                    true => 3,
+                    false => 1,
+                };
+                saved.trade_history = list
+                    .iter()
+                    .flat_map(|fill| {
+                        (0..starts(fill)).map(move |start| ExecutedTrade {
+                            order_id: Some(format!("{start}-{}", fill.ts)),
+                            ..fill.clone()
+                        })
+                    })
+                    .collect();
+                let rows = saved.trade_history.len();
+                assert_eq!(rows > trades, repeated);
+
+                let storage = tempfile::tempdir().unwrap();
+                let path = storage.path().join("state.json");
+                std::fs::write(&path, serde_json::to_string(&saved).unwrap()).unwrap();
+                let state = SharedTradingState::new(logs, trades);
+                state.restore(&path).await;
+                {
+                    let mut current = state.0.lock().await;
+                    assert_eq!(current.import_trade_history(list.clone()), 0);
+                    assert_eq!(current.trade_history.len(), rows);
+                    assert_eq!(current.recent_trades.len(), rows.min(trades));
+                }
+                let mut answer = Vec::new();
+                for side in ["buy", "sell"] {
+                    let key = execution_intent_key(side, PAIR.0, PAIR.1).unwrap();
+                    let claimed = claim_execution_intent(&state, &key, &config, false).await;
+                    if let Err(reason) = &claimed {
+                        assert!(reason.contains("equivalent order filled"), "{reason}");
+                    }
+                    answer.push(claimed.is_ok());
+                }
+                answers.push(answer);
+            }
+            assert_eq!(answers[0], expected, "each fill once: {newest:?}");
+            assert_eq!(answers[1], answers[0], "with repeats: {newest:?}");
+        }
+    }
+
     #[test]
     fn buy_amount_cap_uses_selected_exchange_quote_balance() {
         let portfolio = OctobotPortfolio {
