@@ -338,8 +338,10 @@ async fn a_missing_price_does_not_shut_a_market_out() {
 
 // -- orders -----------------------------------------------------------------
 
+type Breaks = (&'static str, fn(&mut Script));
+
 /// What can be wrong with the venue's list just before an order.
-const BROKEN: [(&str, fn(&mut Script)); 4] = [
+const BROKEN: [Breaks; 4] = [
     ("an error", |script| script.price_list.status = 500),
     ("an old price", |script| {
         script.price_ages = HashMap::from([(QUIET, Some(610.0)), (TOP, Some(610.0))]);
