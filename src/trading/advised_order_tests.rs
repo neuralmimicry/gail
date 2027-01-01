@@ -1323,13 +1323,21 @@ async fn a_refused_order_holds_up_nothing_else_and_does_not_go_unnoticed() {
         }
         let log = world.log().await;
         assert_eq!(world.state.0.lock().await.recent_trades.len(), 2, "{log}");
+        // So the next line comes after three more refusals, not before.
         world.script().refused = Some((QUIET, status));
-        for _ in 0..4 {
+        let before = world.orders().await.len();
+        for cycle in 1..=8 {
             world.evaluate().await;
+            let refused = world.orders().await.len() - before;
+            let log = world.log().await;
+            assert_eq!(
+                log.matches(", 3 in a row. ").count(),
+                1 + usize::from(refused >= 3),
+                "HTTP {status}, cycle {cycle}, {refused} refused: {log}"
+            );
         }
-        let log = world.log().await;
-        assert_eq!(world.orders().await.len(), orders.len() + 3, "{log}");
-        assert_eq!(log.matches("in a row").count(), 1, "{log}");
+        let orders = world.orders().await;
+        assert!(orders.len() >= before + 3, "HTTP {status}: {orders:?}");
     }
 }
 
@@ -1365,6 +1373,44 @@ async fn a_sale_names_its_quantity_and_a_purchase_its_amount() {
     let order = world.last_order().await;
     assert_eq!(order["side"], "buy", "{}", world.log().await);
     assert!(order["quantity"].is_null(), "{order}");
+}
+
+/// The price moves between the plan and the order. A sale that was sized on the
+/// holding keeps its quantity.
+#[tokio::test]
+async fn a_sale_keeps_its_quantity_when_the_price_moves() {
+    // The trend rule plans at 100 USD: all of a holding, and the first stage.
+    for (held, quantity) in [(0.4, 0.4), (0.8, 0.5)] {
+        for price in [90.0, 110.0] {
+            let world = World::with(all(Answer::hold()), trend_overlay).await;
+            world.set_portfolio(holding("TOP", held, held * 100.0));
+            world.evaluate().await;
+            world.set_trend("TOP", false).await;
+            let planned = world.plan_trend().await;
+            world.set_portfolio(holding("TOP", held, held * price));
+            world.order_trend(planned).await;
+            let order = world.last_order().await;
+            let case = format!("{held} at {price}: {order}, {}", world.log().await);
+            assert_eq!(order["side"], "sell", "{case}");
+            assert_eq!(order["quantity"].as_f64(), Some(quantity), "{case}");
+        }
+    }
+    // The review of the holdings sells all of it. The price rises while it asks.
+    let world = World::with(all(Answer::new("strong_sell", QUIET, 0.9, 0.2)), |config| {
+        config.portfolio_pruning_min_composite_score = 0.3
+    })
+    .await;
+    world.set_portfolio(holding("QUIET", 2.0, 20.0));
+    world.when_asked(|script| script.portfolio = holding("QUIET", 2.0, 22.0));
+    let kind = MaintenanceKind::Pruning {
+        signal_review: true,
+    };
+    let choice = review_choice(TradeAction::Sell, QUIET, 10.0, 961.0);
+    world.finish_review(kind, vec![choice]).await;
+    let order = world.last_order().await;
+    let case = format!("{order}, {}", world.log().await);
+    assert_eq!(order["side"], "sell", "{case}");
+    assert_eq!(order["quantity"].as_f64(), Some(2.0), "{case}");
 }
 
 /// OctoBot accepts an order without its id. One that is then in the list may be
