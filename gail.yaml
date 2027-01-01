@@ -334,8 +334,9 @@ trading:
   token_discovery_snapshot_limit: 20
   token_discovery_candidate_pool_size: 20
   token_discovery_min_composite_score: 0.55
-  # Public, unauthenticated venue 24h tickers: fill missing 24h statistics and
-  # rank discovery. Never used for prices, spreads or order routing.
+  # Public, unauthenticated venue price lists: every price and 24h statistic,
+  # and the ranking of discovery. Without them there is no order, not even on
+  # paper. Never used for spreads or order routing.
   venue_tickers_enabled: true
   venue_ticker_endpoints:
     binance: "https://api.binance.com"

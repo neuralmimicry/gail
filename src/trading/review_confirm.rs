@@ -70,16 +70,11 @@ pub(super) async fn confirm(
     let chosen = octobot
         .get_market_snapshots_for_targets(&[(choice.exchange.clone(), choice.symbol.clone())])
         .await;
-    let (mut snapshots, _stale, observation_screen) = screen_market_observations(
-        state,
-        venue_tickers,
-        filter_fresh_market_snapshots(
-            merge_market_snapshots(sampled, chosen),
-            config.market_snapshot_ttl_seconds,
-        ),
-    )
-    .await;
-    log_stale_observations(state, "Review confirmation", &observation_screen).await;
+    let mut snapshots = filter_fresh_market_snapshots(
+        merge_market_snapshots(sampled, chosen),
+        config.market_snapshot_ttl_seconds,
+    );
+    report_price_gaps(state, octobot, "Review confirmation", started_at).await;
     enrich_with_venue_statistics(venue_tickers, &mut snapshots).await;
     let snapshot = price_since(started_at, &snapshots, choice)
         .cloned()

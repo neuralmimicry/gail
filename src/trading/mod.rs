@@ -26,7 +26,6 @@ pub mod fuzzy;
 pub mod holdings;
 pub mod maker_grid;
 pub mod market_sampler;
-pub mod observation;
 pub mod octobot;
 pub mod order_hold;
 pub mod outcomes;
@@ -1144,14 +1143,10 @@ async fn run_single_evaluation(
         config.market_snapshot_ttl_seconds,
     );
     let fresh_count = fresh_market_snapshots.len();
-    // A price OctoBot stopped refreshing still carries a current fetch time;
-    // the observation screen catches it before anything reads it.
-    let (mut market_snapshots, stale_market_snapshots, observation_screen) =
-        screen_market_observations(state, venue_tickers, fresh_market_snapshots).await;
-    log_stale_observations(state, "Evaluation", &observation_screen).await;
-    // OctoBot has 24h statistics only for the pairs it watches; the rest of
-    // this cycle's sample had none, so their scores collapsed toward zero and
-    // the watched pairs always won the advisory and decision ranking.
+    let mut market_snapshots = fresh_market_snapshots;
+    let price_gaps = report_price_gaps(state, octobot, "Evaluation", eval_start).await;
+    // Every price comes with its venue's 24h statistics. This counts them, and
+    // the rows whose venue states some of them only in part.
     let venue_statistics = enrich_with_venue_statistics(venue_tickers, &mut market_snapshots).await;
     if fresh_count != fetched_market_snapshots.len() {
         state
@@ -1175,11 +1170,6 @@ async fn run_single_evaluation(
     }
     resolve_trade_markouts(state, &market_snapshots, config).await;
     let historical_features = if let Some(lake) = market_data_lake {
-        if !stale_market_snapshots.is_empty() {
-            // Kept as evidence, flagged `observation_stale`; history readers
-            // and the dataset builder see the flag.
-            lake.ingest_snapshots(&stale_market_snapshots).await;
-        }
         let ingest_summary = lake.ingest_snapshots(&market_snapshots).await;
         if ingest_summary.file_error.is_some() || ingest_summary.postgres_error.is_some() {
             state
@@ -1959,7 +1949,7 @@ async fn run_single_evaluation(
                 "risk_gate": risk_verdict,
                 "regime_tags": regime_tags,
                 "venue_statistics": venue_statistics,
-                "observation_screen": observation_screen,
+                "markets_without_price": price_gaps,
                 "excluded_markets": excluded_markets,
                 "asset_exclusions": asset_exclusions.summary(),
                 "holdings_missed": portfolio.gaps.mark(),
@@ -2847,6 +2837,7 @@ async fn plan_non_portfolio_discovery_cycle(
         return None;
     }
 
+    let started_at = now_ts();
     let Some(portfolio) = load_current_portfolio_snapshot(config, state, octobot).await else {
         warn!("trading: discovery review skipped because portfolio is unavailable");
         state
@@ -2876,13 +2867,8 @@ async fn plan_non_portfolio_discovery_cycle(
             &target_exchanges,
         ))
         .await;
-    let (mut snapshots, _stale_snapshots, observation_screen) = screen_market_observations(
-        state,
-        venue_tickers,
-        merge_market_snapshots(sampled_snapshots, required_portfolio_snapshots),
-    )
-    .await;
-    log_stale_observations(state, "Discovery", &observation_screen).await;
+    let mut snapshots = merge_market_snapshots(sampled_snapshots, required_portfolio_snapshots);
+    report_price_gaps(state, octobot, "Discovery", started_at).await;
     let venue_statistics = enrich_with_venue_statistics(venue_tickers, &mut snapshots).await;
     resolve_trade_markouts(state, &snapshots, config).await;
     let historical_features =
@@ -3155,6 +3141,7 @@ async fn plan_signal_pruning(
         market_data_lake,
     } = services;
 
+    let started_at = now_ts();
     let Some(portfolio) = load_current_portfolio_snapshot(config, state, octobot).await else {
         warn!("trading: pruning review skipped because portfolio is unavailable");
         state
@@ -3177,13 +3164,8 @@ async fn plan_signal_pruning(
             &target_exchanges,
         ))
         .await;
-    let (mut snapshots, _stale_snapshots, observation_screen) = screen_market_observations(
-        state,
-        venue_tickers,
-        merge_market_snapshots(sampled_snapshots, required_portfolio_snapshots),
-    )
-    .await;
-    log_stale_observations(state, "Portfolio pruning", &observation_screen).await;
+    let mut snapshots = merge_market_snapshots(sampled_snapshots, required_portfolio_snapshots);
+    report_price_gaps(state, octobot, "Portfolio pruning", started_at).await;
     let venue_statistics = enrich_with_venue_statistics(venue_tickers, &mut snapshots).await;
     resolve_trade_markouts(state, &snapshots, config).await;
     let historical_features =
@@ -5132,6 +5114,34 @@ async fn execute_if_warranted(
     .await
 }
 
+/// The market right before an order, read anew. Without a current price from the
+/// venue the order goes to, nothing is bought, sold or recorded on paper.
+async fn price_for_order(
+    octobot: &OctobotClient,
+    state: &SharedTradingState,
+    exchange: &str,
+    decision: &TradeDecision,
+    side: &str,
+) -> Result<MarketSnapshot, ExecutionOutcome> {
+    match octobot
+        .get_market_snapshot(exchange, &decision.symbol)
+        .await
+    {
+        Ok(snapshot) => Ok(snapshot),
+        Err(error) => {
+            state
+                .log_skip(
+                    "warn",
+                    "execute",
+                    format!("Trade skipped: immediate repricing failed: {error}"),
+                    json!({ "exchange": exchange, "symbol": decision.symbol, "side": side }),
+                )
+                .await;
+            Err(ExecutionOutcome::NotExecuted)
+        }
+    }
+}
+
 /// Run every execution check, then record the intent on paper or place the
 /// order. A decision the gate stopped (`gate.blocked`) is only ever recorded.
 async fn execute_with_gate_record(
@@ -5154,7 +5164,6 @@ async fn execute_with_gate_record(
     let mut adverse_drift_bps = 0.0;
     let mut execution_amount_usd = decision.amount_usd;
     let mut execution_exchange = decision.exchange.clone();
-    let mut execution_reference_price = decision.reference_price;
     let mut execution_round_trip_cost_bps = decision.economics.estimated_round_trip_cost_bps;
     let min_execution_usd = effective_micro_trade_floor_usd(state, config).await;
 
@@ -5263,34 +5272,6 @@ async fn execute_with_gate_record(
                         config.market_snapshot_ttl_seconds
                     ),
                     target,
-                )
-                .await;
-            return ExecutionOutcome::NotExecuted;
-        }
-        // The fetch time above is Gail's own clock. Whether the price itself
-        // is still current is the observation book's verdict.
-        let price_observation =
-            state
-                .0
-                .lock()
-                .await
-                .observations
-                .verdict(&decision.exchange, &decision.symbol, now);
-        if let Some(verdict) = price_observation.filter(observation::ObservationVerdict::is_stale) {
-            state
-                .log_skip(
-                    "warn",
-                    "execute",
-                    format!(
-                        "Trade skipped: market price stale ({:?}; unchanged for {:.0}s, limit {:.0}s from {:?})",
-                        verdict.stale, verdict.age_seconds, verdict.limit.seconds, verdict.limit.source
-                    ),
-                    json!({
-                        "exchange": decision.exchange,
-                        "symbol": decision.symbol,
-                        "side": side,
-                        "observation": verdict,
-                    }),
                 )
                 .await;
             return ExecutionOutcome::NotExecuted;
@@ -5510,6 +5491,7 @@ async fn execute_with_gate_record(
         }
     }
 
+    let mut fresh_snapshot = None;
     let mut sale_quantity = None;
     if side == "sell" {
         let base_asset = decision
@@ -5570,21 +5552,16 @@ async fn execute_with_gate_record(
             }
 
             match sell_availability {
-                SellBalanceAvailability::Available {
-                    free,
-                    total,
-                    value_usd,
-                } => {
-                    let price = sale_size::price(
-                        octobot,
-                        &execution_exchange,
-                        &decision.symbol,
-                        free,
-                        total,
-                        value_usd,
-                    )
-                    .await
-                    .or(decision.reference_price);
+                SellBalanceAvailability::Available { free, total } => {
+                    let snapshot =
+                        match price_for_order(octobot, state, &execution_exchange, decision, side)
+                            .await
+                        {
+                            Ok(snapshot) => snapshot,
+                            Err(outcome) => return outcome,
+                        };
+                    let price = Some(snapshot.price);
+                    fresh_snapshot = Some(snapshot);
                     let most = sale_size::most(config, &execution_exchange, &decision.symbol, free);
                     if let Some(sale) =
                         sale_size::size(execution_amount_usd, decision.sized_at, most, price)
@@ -5690,24 +5667,14 @@ async fn execute_with_gate_record(
     // Reprice only after venue routing and balance-based amount capping. This
     // ensures both the economics gate and subsequent fill telemetry refer to
     // the exact venue, symbol and notional that will be submitted.
-    if !decision.override_applied {
-        let fresh_snapshot = match octobot
-            .get_market_snapshot(&execution_exchange, &decision.symbol)
-            .await
-        {
+    let fresh_snapshot = match fresh_snapshot {
+        Some(snapshot) => snapshot,
+        None => match price_for_order(octobot, state, &execution_exchange, decision, side).await {
             Ok(snapshot) => snapshot,
-            Err(error) => {
-                state
-                    .log_skip(
-                        "warn",
-                        "execute",
-                        format!("Trade skipped: immediate repricing failed: {error}"),
-                        target,
-                    )
-                    .await;
-                return ExecutionOutcome::NotExecuted;
-            }
-        };
+            Err(outcome) => return outcome,
+        },
+    };
+    if !decision.override_applied {
         let fresh_age = (now_ts() - fresh_snapshot.fetched_at).max(0.0);
         if fresh_age > config.market_snapshot_ttl_seconds {
             state
@@ -5781,8 +5748,8 @@ async fn execute_with_gate_record(
                 .await;
             return ExecutionOutcome::NotExecuted;
         }
-        execution_reference_price = Some(fresh_snapshot.price);
     }
+    let execution_reference_price = Some(fresh_snapshot.price);
 
     let Some(intent_key) = execution_intent_key(side, &execution_exchange, &decision.symbol) else {
         state
@@ -6661,16 +6628,9 @@ async fn effective_micro_trade_floor_usd(
 
 #[derive(Clone, Copy, Debug)]
 enum SellBalanceAvailability {
-    Available {
-        free: f64,
-        total: f64,
-        value_usd: Option<f64>,
-    },
+    Available { free: f64, total: f64 },
     Missing,
-    NonPositive {
-        free: f64,
-        total: f64,
-    },
+    NonPositive { free: f64, total: f64 },
 }
 
 #[derive(Clone, Debug)]
@@ -7003,7 +6963,6 @@ fn portfolio_balance_state(
         Some(balance) if balance.free > 0.0 => SellBalanceAvailability::Available {
             free: balance.free,
             total: balance.total,
-            value_usd: balance.value_usd,
         },
         Some(balance) => SellBalanceAvailability::NonPositive {
             free: balance.free,
@@ -7035,7 +6994,6 @@ fn portfolio_balance_state_for_exchange(
             SellBalanceAvailability::Available {
                 free: balance.free,
                 total: balance.total,
-                value_usd: balance.value_usd,
             }
         }
         Some(balance) => SellBalanceAvailability::NonPositive {
@@ -8323,64 +8281,39 @@ async fn fetch_discovery_snapshots(
     )
 }
 
-/// Record when each market's payload was first seen, read the venue's own
-/// ticker where Gail has one, and split off stale prices (see
-/// [`observation`]). Call it on raw OctoBot snapshots, before venue
-/// enrichment fills gaps from the venue: enrichment would hide a repeat.
-///
-/// Returns `(fresh, stale, summary)`. Stale rows never feed an advisory, a
-/// gate, a markout or an order; callers keep them only as lake evidence.
-pub(crate) async fn screen_market_observations(
+/// Log which markets a pass since `started_at` had to leave out because their
+/// venue states no current price, and show every such market in the status.
+/// Returns how many the pass left out.
+pub(crate) async fn report_price_gaps(
     state: &SharedTradingState,
-    venue_tickers: &VenueTickerClient,
-    snapshots: Vec<MarketSnapshot>,
-) -> (
-    Vec<MarketSnapshot>,
-    Vec<MarketSnapshot>,
-    observation::ObservationScreenSummary,
-) {
-    let venues = snapshots
-        .iter()
-        .map(|snapshot| snapshot.exchange.trim().to_ascii_lowercase())
-        .filter(|exchange| venue_tickers.supports(exchange))
-        .collect::<HashSet<_>>();
-    let mut books = HashMap::new();
-    for venue in venues {
-        let book = venue_tickers.book(&venue).await;
-        books.insert(venue, book);
-    }
-    let now = now_ts();
-    let mut current = state.0.lock().await;
-    current.observations.screen(snapshots, now, |snapshot| {
-        books
-            .get(&snapshot.exchange.trim().to_ascii_lowercase())?
-            .as_ref()?
-            .get(&snapshot.symbol)
-            .cloned()
-    })
-}
-
-/// Log the stale prices one screening pass removed, if any.
-async fn log_stale_observations(
-    state: &SharedTradingState,
+    octobot: &OctobotClient,
     context: &str,
-    summary: &observation::ObservationScreenSummary,
-) {
-    let removed = summary.stale_venue_proof + summary.stale_exceeded_limit;
-    if removed == 0 {
-        return;
+    started_at: f64,
+) -> usize {
+    const EXAMPLES: usize = 5;
+    let gaps = octobot.price_gaps().await;
+    let left_out = gaps
+        .iter()
+        .filter(|(_, gap)| gap.last_asked_at >= started_at)
+        .map(|(market, gap)| format!("{market}: {}", gap.why))
+        .collect::<Vec<_>>();
+    state.0.lock().await.price_gaps = gaps;
+    if !left_out.is_empty() {
+        let examples = &left_out[..left_out.len().min(EXAMPLES)];
+        state
+            .log(
+                "warn",
+                "market_data",
+                format!(
+                    "{context}: left out {} market(s) without a current price from their venue ({})",
+                    left_out.len(),
+                    examples.join("; ")
+                ),
+                json!({ "markets_without_price": left_out.len(), "examples": examples }),
+            )
+            .await;
     }
-    state
-        .log(
-            "warn",
-            "market_data",
-            format!(
-                "{context}: dropped {removed} stale market price(s) (venue proof {}, over the pair's limit {})",
-                summary.stale_venue_proof, summary.stale_exceeded_limit
-            ),
-            json!({ "observation_screen": summary }),
-        )
-        .await;
+    left_out.len()
 }
 
 /// Fill missing 24h statistics from venue tickers and record the coverage.

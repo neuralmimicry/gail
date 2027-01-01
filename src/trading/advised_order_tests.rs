@@ -8,6 +8,9 @@ use serde_json::Value;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
+#[path = "venue_price_tests.rs"]
+mod venue_price_tests;
+
 use super::tests::tests::qualify_fixture_for_live;
 use super::*;
 use crate::config::{GailConfig, ProviderProfile};
@@ -62,9 +65,24 @@ impl Answer {
 
 type Hook = Box<dyn FnOnce() + Send>;
 
+/// The venue's public price list.
+#[derive(Clone, Copy)]
+struct PriceList {
+    status: u16,
+    /// The `Retry-After` header.
+    retry_after: Option<u32>,
+}
+
 /// What the mock services answer; a test may change it at any time.
 struct Script {
+    /// What the venue's list says.
     prices: HashMap<&'static str, f64>,
+    /// How old the list says a price is, in seconds; `None` leaves its time
+    /// out. A market that is not here has a price of now.
+    price_ages: HashMap<&'static str, Option<f64>>,
+    price_list: PriceList,
+    /// What OctoBot says, where that is not the venue's price.
+    octobot_prices: HashMap<&'static str, f64>,
     portfolio: Value,
     answers: [Answer; 3],
     answer_delay: Duration,
@@ -214,7 +232,9 @@ async fn mount_octobot(server: &MockServer, script: &Arc<Mutex<Script>>) {
                 .query_pairs()
                 .find_map(|(key, value)| (key == "symbol").then(|| value.into_owned()))
                 .unwrap_or_default();
-            match prices.lock().unwrap().prices.get(symbol.as_str()) {
+            let script = prices.lock().unwrap();
+            let own = script.octobot_prices.get(symbol.as_str());
+            match own.or_else(|| script.prices.get(symbol.as_str())) {
                 Some(price) => ResponseTemplate::new(200)
                     .set_body_json(json!({"symbol": symbol, "last": price, "timestamp": now_ts()})),
                 None => ResponseTemplate::new(404),
@@ -258,24 +278,55 @@ async fn mount_octobot(server: &MockServer, script: &Arc<Mutex<Script>>) {
         .await;
 }
 
-/// The venue's public 24 h statistics: TOP is liquid and rises, QUIET is not.
-async fn mount_venue_statistics(server: &MockServer) {
-    Mock::given(method("GET"))
-        .and(path("/api/v3/ticker/24hr"))
-        .respond_with(|_: &Request| {
-            let row = |symbol: &str, last: f64, open: f64, volume: f64| {
-                json!({"symbol": symbol, "lastPrice": last.to_string(),
-                    "openPrice": open.to_string(), "quoteVolume": volume.to_string(),
-                    "closeTime": (now_ts() * 1_000.0) as u64})
+/// The venues' public price lists, with the same prices: TOP is liquid and
+/// rises, QUIET is not.
+async fn mount_venue_statistics(server: &MockServer, script: &Arc<Mutex<Script>>) {
+    for (route, names) in [
+        (
+            "/api/v3/ticker/24hr",
+            ["lastPrice", "openPrice", "closeTime"],
+        ),
+        ("/api/v2/spot/market/tickers", ["lastPr", "open", "ts"]),
+    ] {
+        let script = script.clone();
+        let answer = move |_: &Request| {
+            let script = script.lock().unwrap();
+            let [last, open, time] = names;
+            let row = |symbol: &str, opened: f64, volume: f64| {
+                let price = script.prices.get(symbol)?;
+                let mut row = json!({"symbol": symbol.replace('/', ""), last: price.to_string(),
+                    open: opened.to_string(), "quoteVolume": volume.to_string()});
+                if let Some(age) = script.price_ages.get(symbol).copied().unwrap_or(Some(0.0)) {
+                    row[time] = json!(((now_ts() - age) * 1_000.0) as u64);
+                }
+                Some(row)
             };
-            ResponseTemplate::new(200).set_body_json(json!([
-                row("BTCUSDT", 50_000.0, 49_900.0, 1_500_000_000.0),
-                row("TOPUSDT", 100.0, 94.0, 900_000_000.0),
-                row("QUIETUSDT", 10.0, 9.9, 5_000_000.0),
-            ]))
-        })
-        .mount(server)
-        .await;
+            let rows = [
+                row("BTC/USDT", 49_900.0, 1_500_000_000.0),
+                row(TOP, 94.0, 900_000_000.0),
+                row(QUIET, 9.9, 5_000_000.0),
+            ];
+            let list = json!(rows.into_iter().flatten().collect::<Vec<_>>());
+            let list = match time {
+                "ts" => json!({"code": "00000", "data": list}),
+                _ => list,
+            };
+            let PriceList {
+                status,
+                retry_after,
+            } = script.price_list;
+            let answer = ResponseTemplate::new(status).set_body_json(list);
+            match retry_after {
+                Some(seconds) => answer.insert_header("retry-after", seconds.to_string().as_str()),
+                None => answer,
+            }
+        };
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(answer)
+            .mount(server)
+            .await;
+    }
 }
 
 async fn mount_advisor(server: &MockServer, script: &Arc<Mutex<Script>>, index: usize) {
@@ -334,6 +385,12 @@ impl World {
     async fn with(answers: [Answer; 3], adjust: impl FnOnce(&mut TradingConfig)) -> Self {
         let script = Arc::new(Mutex::new(Script {
             prices: HashMap::from([("BTC/USDT", 50_000.0), (TOP, 100.0), (QUIET, 10.0)]),
+            price_ages: HashMap::new(),
+            price_list: PriceList {
+                status: 200,
+                retry_after: None,
+            },
+            octobot_prices: HashMap::new(),
             portfolio: cash_only(),
             answers,
             answer_delay: Duration::ZERO,
@@ -348,7 +405,7 @@ impl World {
         }));
         let venue = MockServer::start().await;
         mount_octobot(&venue, &script).await;
-        mount_venue_statistics(&venue).await;
+        mount_venue_statistics(&venue, &script).await;
 
         let storage = tempfile::tempdir().unwrap();
         let file = |name: &str| storage.path().join(name).display().to_string();
@@ -386,15 +443,17 @@ impl World {
         let state = SharedTradingState::new(1_000, 100);
         qualify_fixture_for_live(&state, &config).await;
         let service = GailService::new(gail).await.expect("service");
+        let venue_tickers = VenueTickerClient::new(
+            true,
+            &HashMap::from(["binance", "bitget"].map(|name| (name.to_string(), venue.uri()))),
+            120.0,
+            5.0,
+            venue_tickers::DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE,
+        );
         Self {
-            octobot: OctobotClient::new(&venue.uri(), None, 5.0),
-            venue_tickers: VenueTickerClient::new(
-                true,
-                &HashMap::from([("binance".to_string(), venue.uri())]),
-                120.0,
-                5.0,
-                venue_tickers::DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE,
-            ),
+            octobot: OctobotClient::new(&venue.uri(), None, 5.0)
+                .with_market_screen(&[], Some(venue_tickers.clone())),
+            venue_tickers,
             venue_assets: VenueAssetClient::disabled(),
             venue_candles: VenueCandleClient::disabled(),
             refiner: RefinerClient::new("http://127.0.0.1:9", None, 1.0),
@@ -1351,7 +1410,7 @@ async fn a_sale_names_its_quantity_and_a_purchase_its_amount() {
         (0.4, 40.0, 0.4),
         // The first stage of a larger holding.
         (0.8, 80.0, 0.5),
-        // OctoBot values it lower than the market does.
+        // OctoBot values it lower than the market does. The market decides.
         (0.4, 38.0, 0.4),
     ] {
         let case = format!("{held} for {value}");
@@ -1366,7 +1425,7 @@ async fn a_sale_names_its_quantity_and_a_purchase_its_amount() {
         let named = order["quantity"].as_f64().unwrap();
         assert_eq!(named, quantity, "{case}: {order}");
         let amount_usd = order["amount_usd"].as_f64().unwrap();
-        assert!((named * value / held - amount_usd).abs() < 0.0101, "{case}");
+        assert!((named * 100.0 - amount_usd).abs() < 0.0101, "{case}");
     }
     let world = World::new(wants(QUIET)).await;
     world.evaluate().await;
@@ -1381,13 +1440,14 @@ async fn a_sale_names_its_quantity_and_a_purchase_its_amount() {
 async fn a_sale_keeps_its_quantity_when_the_price_moves() {
     // The trend rule plans at 100 USD: all of a holding, and the first stage.
     for (held, quantity) in [(0.4, 0.4), (0.8, 0.5)] {
-        for price in [90.0, 110.0] {
+        for price in [99.9, 110.0] {
             let world = World::with(all(Answer::hold()), trend_overlay).await;
             world.set_portfolio(holding("TOP", held, held * 100.0));
             world.evaluate().await;
             world.set_trend("TOP", false).await;
             let planned = world.plan_trend().await;
             world.set_portfolio(holding("TOP", held, held * price));
+            world.script().prices.insert(TOP, price);
             world.order_trend(planned).await;
             let order = world.last_order().await;
             let case = format!("{held} at {price}: {order}, {}", world.log().await);
@@ -1401,7 +1461,10 @@ async fn a_sale_keeps_its_quantity_when_the_price_moves() {
     })
     .await;
     world.set_portfolio(holding("QUIET", 2.0, 20.0));
-    world.when_asked(|script| script.portfolio = holding("QUIET", 2.0, 22.0));
+    world.when_asked(|script| {
+        script.portfolio = holding("QUIET", 2.0, 22.0);
+        script.prices.insert(QUIET, 11.0);
+    });
     let kind = MaintenanceKind::Pruning {
         signal_review: true,
     };

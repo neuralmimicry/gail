@@ -10,9 +10,9 @@
 ///   order cancellation, market snapshots, and general status. A market order
 ///   is one `POST /api/orders?action=create_order`.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use once_cell::sync::Lazy;
@@ -27,7 +27,7 @@ use tracing::{debug, warn};
 use url::form_urlencoded;
 
 use super::venue_order_rules::{OrderSize, VenueOrderRules, merge_minimum};
-use super::venue_tickers::{VenueTickerBook, VenueTickerClient};
+use super::venue_tickers::{NoPrice, VenueQuote, VenueTickerBook, VenueTickerClient};
 use crate::{
     adaptive_schema::{self, AdaptiveApiSchema},
     api_issues,
@@ -39,6 +39,8 @@ const OCTOBOT_API: &str = "octobot";
 const OCTOBOT_REJECTION_BELOW_EXCHANGE_MINIMUM: &str = "below_exchange_minimum";
 const MAX_PARALLEL_MARKET_SNAPSHOT_REQUESTS: usize = 8;
 const MARKET_SNAPSHOT_RETRY_ATTEMPTS: usize = 3;
+/// Starts the error of a market whose venue states no current price for it.
+const NO_CURRENT_PRICE: &str = "no current price";
 const EXCHANGE_BREAKER_FAILURE_THRESHOLD: u32 = 3;
 const EXCHANGE_BREAKER_BASE_COOLDOWN_SECONDS: f64 = 30.0;
 const EXCHANGE_BREAKER_MAX_COOLDOWN_SECONDS: f64 = 900.0;
@@ -362,16 +364,15 @@ pub struct MarketMicrostructure {
     pub listing_age_days: Option<f64>,
     pub quote_volume_24h: Option<f64>,
     pub source_latency_ms: Option<f64>,
-    /// When Gail first saw this exact payload (see `trading::observation`).
-    /// OctoBot re-stamps every ticker it serves, so `fetched_at` cannot show
-    /// that a price stopped updating; this can.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub observation_first_seen_at: Option<f64>,
-    /// The venue's own ticker time for this market, from its public API.
+    /// The time for which the venue states this price (see
+    /// [`super::venue_tickers::VenueTicker::observed_at`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub venue_observed_at: Option<f64>,
-    /// The observation screen judged this price stale. Stale rows are kept in
-    /// the market data lake as evidence but never feed a decision.
+    /// Both only in rows of older builds, which took prices from OctoBot and
+    /// judged by their repeats whether they still moved. The market data lake
+    /// keeps such rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation_first_seen_at: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation_stale: Option<bool>,
 }
@@ -533,8 +534,23 @@ pub struct OctobotClient {
     /// (see [`super::venue_order_rules`]); `None` sends orders unchecked.
     venue_order_rules: Option<VenueOrderRules>,
 
-    /// Markets left alone (see [`Self::with_market_screen`]).
+    /// Markets left alone (see [`Self::with_market_screen`]), and the venues'
+    /// price lists.
     market_screen: MarketScreen,
+
+    /// See [`Self::price_gaps`].
+    price_gaps: Arc<Mutex<BTreeMap<String, PriceGap>>>,
+}
+
+/// A market whose venue states no current price for it. It gets no order, no
+/// paper fill and no vote until the venue does.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PriceGap {
+    #[serde(flatten)]
+    pub why: NoPrice,
+    /// Unix seconds of the first read in a row without a price, and of the last.
+    pub since: f64,
+    pub last_asked_at: f64,
 }
 
 /// Which markets Gail neither observes nor buys, although OctoBot offers them.
@@ -543,7 +559,7 @@ struct MarketScreen {
     /// `trading.excluded_markets`, normalised as `exchange/BASE/QUOTE`.
     excluded: Arc<HashSet<String>>,
     /// The venues' own bulk tickers: a pair absent from a loaded book is not
-    /// traded there.
+    /// traded there, and every price comes from them.
     tickers: Option<VenueTickerClient>,
 }
 
@@ -609,6 +625,7 @@ impl OctobotClient {
             exchange_circuit: Arc::new(Mutex::new(HashMap::new())),
             venue_order_rules: None,
             market_screen: MarketScreen::default(),
+            price_gaps: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -625,6 +642,51 @@ impl OctobotClient {
             tickers,
         };
         self
+    }
+
+    /// Every market whose last read found no current price, by `exchange/PAIR`.
+    pub async fn price_gaps(&self) -> BTreeMap<String, PriceGap> {
+        self.price_gaps.lock().await.clone()
+    }
+
+    /// The market's price as its own venue states it, from a request sent at
+    /// `asked_at` or later.
+    async fn venue_quote(
+        &self,
+        exchange: &str,
+        symbol: &str,
+        asked_at: Instant,
+    ) -> Result<VenueQuote, String> {
+        let quote = match &self.market_screen.tickers {
+            Some(tickers) => tickers.current(exchange, symbol, asked_at).await,
+            None => Err(NoPrice::without_an_answer(
+                "no price list of its venue is set up".to_string(),
+            )),
+        };
+        let market = format!(
+            "{}/{}",
+            exchange.trim().to_ascii_lowercase(),
+            symbol.trim().to_ascii_uppercase()
+        );
+        let mut gaps = self.price_gaps.lock().await;
+        match quote {
+            Ok(quote) => {
+                gaps.remove(&market);
+                Ok(quote)
+            }
+            Err(why) => {
+                let now = current_unix_timestamp_f64();
+                let error = format!("{NO_CURRENT_PRICE} for {market}: {why}");
+                let since = gaps.get(&market).map_or(now, |gap| gap.since);
+                let gap = PriceGap {
+                    why,
+                    since,
+                    last_asked_at: now,
+                };
+                gaps.insert(market, gap);
+                Err(error)
+            }
+        }
     }
 
     async fn venue_market_screen(&self, exchange: &str) -> VenueMarketScreen {
@@ -1735,19 +1797,25 @@ impl OctobotClient {
         &self,
         exchange: &str,
         symbol: &str,
+        asked_at: Instant,
     ) -> Result<MarketSnapshot, String> {
         if self.exchange_circuit_open(exchange).await {
             return Err(format!("exchange circuit breaker open for {exchange}"));
         }
         let mut last_error = String::new();
         for attempt in 0..MARKET_SNAPSHOT_RETRY_ATTEMPTS {
-            match self.get_market_snapshot(exchange, symbol).await {
+            match self.market_snapshot_since(exchange, symbol, asked_at).await {
                 Ok(snapshot) => {
                     self.record_exchange_success(exchange).await;
                     return Ok(snapshot);
                 }
                 Err(error) => {
                     last_error = error;
+                    // The venue's list says nothing about OctoBot, and asking
+                    // it again at once would answer the same or load it more.
+                    if last_error.starts_with(NO_CURRENT_PRICE) {
+                        return Err(last_error);
+                    }
                     // A symbol with no usable dashboard or ticker data is a
                     // deterministic per-symbol condition, not an exchange
                     // outage.  The caller records the symbol cooldown, so
@@ -1772,8 +1840,40 @@ impl OctobotClient {
         Err(last_error)
     }
 
-    /// Fetch market data (ticker) for a symbol on an exchange.
+    /// A market as it is now. The price and the 24h figures are the venue's
+    /// own, from a request sent after this call; without them there is no
+    /// snapshot.
     pub async fn get_market_snapshot(
+        &self,
+        exchange: &str,
+        symbol: &str,
+    ) -> Result<MarketSnapshot, String> {
+        self.market_snapshot_since(exchange, symbol, Instant::now())
+            .await
+    }
+
+    /// [`Self::get_market_snapshot`] from a price list asked for at `asked_at`
+    /// or later, so a pass over many markets reads each venue's list once.
+    async fn market_snapshot_since(
+        &self,
+        exchange: &str,
+        symbol: &str,
+        asked_at: Instant,
+    ) -> Result<MarketSnapshot, String> {
+        // Tests about something else need no venue: without one they take the
+        // price their OctoBot states. No other build contains this.
+        #[cfg(test)]
+        if self.market_screen.tickers.is_none() {
+            return self.octobot_snapshot(exchange, symbol).await;
+        }
+        let quote = self.venue_quote(exchange, symbol, asked_at).await?;
+        Ok(quote.apply(self.octobot_snapshot(exchange, symbol).await?))
+    }
+
+    /// What OctoBot holds about a market. Its price and 24h figures come from
+    /// its current candle, which can stand still while the market moves, so
+    /// they are never used: see [`Self::market_snapshot_since`].
+    async fn octobot_snapshot(
         &self,
         exchange: &str,
         symbol: &str,
@@ -3936,6 +4036,7 @@ impl OctobotClient {
             symbol: String,
         }
 
+        let asked_at = Instant::now();
         let requested_limit = limit.max(1);
         let limit = requested_limit.min(OCTOBOT_MARKET_SNAPSHOT_HARD_LIMIT);
         if requested_limit > OCTOBOT_MARKET_SNAPSHOT_HARD_LIMIT {
@@ -4107,7 +4208,11 @@ impl OctobotClient {
             let client = self.clone();
             join_set.spawn(async move {
                 let result = client
-                    .get_market_snapshot_with_resilience(&target.exchange_name, &target.symbol)
+                    .get_market_snapshot_with_resilience(
+                        &target.exchange_name,
+                        &target.symbol,
+                        asked_at,
+                    )
                     .await;
                 (
                     target.exchange_name,
@@ -4140,6 +4245,7 @@ impl OctobotClient {
                                 .get_market_snapshot_with_resilience(
                                     &next_target.exchange_name,
                                     &next_target.symbol,
+                                    asked_at,
                                 )
                                 .await;
                             (
@@ -4158,7 +4264,10 @@ impl OctobotClient {
                         self.mark_market_snapshot_unavailable(&exchange_key, &symbol)
                             .await;
                     }
-                    warn!("trading: ticker {}/{} failed: {}", exchange, symbol, err);
+                    // A missing price is reported once per pass.
+                    if !err.starts_with(NO_CURRENT_PRICE) {
+                        warn!("trading: ticker {}/{} failed: {}", exchange, symbol, err);
+                    }
                     if let Some(next_target) = pending.next() {
                         *requested_by_exchange
                             .entry(next_target.exchange_key.clone())
@@ -4169,6 +4278,7 @@ impl OctobotClient {
                                 .get_market_snapshot_with_resilience(
                                     &next_target.exchange_name,
                                     &next_target.symbol,
+                                    asked_at,
                                 )
                                 .await;
                             (
@@ -4189,9 +4299,10 @@ impl OctobotClient {
                         let client = self.clone();
                         join_set.spawn(async move {
                             let result = client
-                                .get_market_snapshot(
+                                .market_snapshot_since(
                                     &next_target.exchange_name,
                                     &next_target.symbol,
+                                    asked_at,
                                 )
                                 .await;
                             (
@@ -4233,6 +4344,7 @@ impl OctobotClient {
         &self,
         targets: &[(String, String)],
     ) -> Vec<MarketSnapshot> {
+        let asked_at = Instant::now();
         // Portfolio balances can contain dust from delisted markets. Do not
         // probe those symbols through the dashboard compatibility route: the
         // route intentionally creates an in-memory OctoBot symbol object for
@@ -4312,7 +4424,7 @@ impl OctobotClient {
             let client = self.clone();
             join_set.spawn(async move {
                 let result = client
-                    .get_market_snapshot_with_resilience(&exchange, &symbol)
+                    .get_market_snapshot_with_resilience(&exchange, &symbol, asked_at)
                     .await;
                 (exchange, symbol, result)
             });
@@ -4339,7 +4451,7 @@ impl OctobotClient {
                 let client = self.clone();
                 join_set.spawn(async move {
                     let result = client
-                        .get_market_snapshot_with_resilience(&exchange, &symbol)
+                        .get_market_snapshot_with_resilience(&exchange, &symbol, asked_at)
                         .await;
                     (exchange, symbol, result)
                 });

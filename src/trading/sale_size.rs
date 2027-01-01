@@ -63,27 +63,6 @@ pub(super) fn size(
     })
 }
 
-/// The price at which the free part of a holding is valued: OctoBot's own
-/// valuation, or the market's price if it has none.
-pub(super) async fn price(
-    octobot: &OctobotClient,
-    exchange: &str,
-    symbol: &str,
-    free: f64,
-    total: f64,
-    value_usd: Option<f64>,
-) -> Option<f64> {
-    let mut value = sellable_value_usd(free, total, value_usd, None);
-    if value.is_none()
-        && let Ok(snapshot) = octobot.get_market_snapshot(exchange, symbol).await
-    {
-        value = sellable_value_usd(free, total, value_usd, Some(snapshot.price));
-    }
-    value
-        .map(|value| value / free)
-        .filter(|price| price.is_finite() && *price > 0.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

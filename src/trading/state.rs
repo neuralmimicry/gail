@@ -292,6 +292,9 @@ pub struct TradingStatusSnapshot {
     pub evaluation_count: u64,
     pub trade_count: u64,
     pub open_positions: usize,
+    /// See [`TradingState::price_gaps`].
+    #[serde(default, skip_deserializing)]
+    pub markets_without_price: std::collections::BTreeMap<String, super::octobot::PriceGap>,
     pub last_error: Option<String>,
     pub has_pending_override: bool,
     pub config_overrides_active: bool,
@@ -432,11 +435,9 @@ pub struct TradingState {
     /// startup so a restart does not thin the sampling for a day.
     #[serde(default)]
     pub advised_markets: Vec<super::market_sampler::AdvisedMarket>,
-    /// When each market's price last really changed, and each market's own
-    /// staleness limit ([`super::observation`]). Persisted so a restart keeps
-    /// the fitted limits.
-    #[serde(default)]
-    pub observations: super::observation::ObservationBook,
+    /// Markets whose venue stated no current price at their last read.
+    #[serde(skip)]
+    pub price_gaps: std::collections::BTreeMap<String, super::octobot::PriceGap>,
     /// The advisor risk gate, calibrated from outcomes.
     #[serde(default)]
     pub risk_gate: super::risk_gate::RiskGateState,
@@ -524,7 +525,7 @@ impl TradingState {
             bgb_float: super::bgb_float::BgbFloatState::default(),
             state_restore_failure: None,
             advised_markets: Vec::new(),
-            observations: Default::default(),
+            price_gaps: Default::default(),
             risk_gate: Default::default(),
             evidence: Default::default(),
             reversal: Default::default(),
@@ -693,6 +694,7 @@ impl TradingState {
             evaluation_count: self.evaluation_count,
             trade_count: self.trade_count,
             open_positions: self.open_position_count(),
+            markets_without_price: self.price_gaps.clone(),
             last_error: self.last_error.clone(),
             has_pending_override: self.pending_override.is_some(),
             config_overrides_active: self.config_overrides.is_some(),
@@ -1026,7 +1028,6 @@ impl SharedTradingState {
             bgb_float,
             state_restore_failure,
             advised_markets,
-            observations,
             risk_gate,
             evidence,
             reversal,
@@ -1041,6 +1042,7 @@ impl SharedTradingState {
             pending_override: _,
             // Describes the previous process.
             last_error: _,
+            price_gaps: _,
             // A replay ends with its process; restoring `true` would block
             // every later one.
             backtest_in_progress: _,
@@ -1095,7 +1097,6 @@ impl SharedTradingState {
         state.regime_overlay = regime_overlay;
         state.bgb_float = bgb_float;
         state.advised_markets = advised_markets;
-        state.observations = observations;
         state.risk_gate = risk_gate;
         state.evidence = evidence;
         state.reversal = reversal;

@@ -119,13 +119,11 @@ pub struct TradingConfig {
     /// Minimum composite score required before auto-buying a discovered symbol.
     pub token_discovery_min_composite_score: f64,
 
-    /// Read rolling 24h statistics for every pair from the venues' public
-    /// market-data APIs, one request per venue. They fill the 24h change and
-    /// volume that OctoBot does not provide for pairs it does not watch, and
-    /// let discovery rank the listed universe by quote volume. The source is
-    /// read-only and unauthenticated; when it is off or unreachable, missing
-    /// statistics stay missing and discovery falls back to OctoBot's rolling
-    /// universe scan.
+    /// Read the price and the rolling 24h statistics of every pair from the
+    /// venues' public market-data APIs, one request per venue. Every price
+    /// comes from there, and discovery ranks the listed universe by quote
+    /// volume. The source is read-only and unauthenticated. While it is off or
+    /// unreachable there are no prices, and so no orders, not even on paper.
     pub venue_tickers_enabled: bool,
 
     /// OctoBot exchange name -> public market-data API base URL. Only venues

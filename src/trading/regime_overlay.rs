@@ -607,15 +607,6 @@ pub(super) async fn plan_decisions(
         .collect::<Vec<_>>();
     let snapshots = octobot.get_market_snapshots_for_targets(&targets).await;
     let now = now_ts();
-    {
-        // Execution checks these prices against each pair's staleness limit.
-        let mut current = state.0.lock().await;
-        for snapshot in &snapshots {
-            current
-                .observations
-                .observe_payload(snapshot, snapshot.fetched_at.min(now));
-        }
-    }
     let fresh = |action: &OverlayAction| -> Option<MarketSnapshot> {
         snapshots
             .iter()
