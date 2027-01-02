@@ -9998,13 +9998,13 @@ pub(super) mod tests {
         };
         let header_only = crate::trading::refiner::ResearchContext {
             query: "cryptocurrency market sentiment ETH bitget".to_string(),
-            context: "Preferred sites: bloomberg.com\n\
+            notes: "Preferred sites: bloomberg.com\n\
                       Time relevance policy: newest timestamped evidence ranks above older or undated matches.\n\
                       Reference date (UTC): 2026-12-24\n\
                       Timestamp coverage: 0/0 matches carried parseable dates.\n\n"
                 .to_string(),
-            matches: Vec::new(),
             source: "refiner/crypto".to_string(),
+            ..crate::trading::refiner::ResearchContext::default()
         };
         assert!(
             !header_only.is_empty(),
@@ -10027,8 +10027,8 @@ pub(super) mod tests {
                     content: "Crypto Fear & Greed Index for 2026-12-29: 12 of 100 (Extreme Fear)."
                         .to_string(),
                     source: Some("https://alternative.me/crypto/fear-and-greed-index/".to_string()),
-                    citation: None,
                     published_at_unix: Some(1_798_502_400),
+                    ..crate::trading::refiner::RagMatch::default()
                 }],
                 ..header_only.clone()
             };

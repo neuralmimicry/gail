@@ -35,6 +35,7 @@ pub mod quantitative;
 pub mod refiner;
 pub mod regime_overlay;
 pub mod regime_tags;
+pub mod research_block;
 pub mod reversal;
 mod review_confirm;
 mod review_worker;
@@ -1287,7 +1288,9 @@ async fn run_single_evaluation(
             &current.regime_overlay,
             now,
         );
-        tags.observe_research(&research.context, now);
+        // Only the text Refiner itself puts first: any other text could
+        // carry the same words with a value of its own.
+        tags.observe_research(research.pinned_text(), now);
         current.evidence.regime_tags = tags.clone();
         tags
     };
