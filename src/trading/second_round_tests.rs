@@ -60,6 +60,17 @@ impl World {
             .collect()
     }
 
+    /// Whether each of the three advisors has got `count` questions. They are
+    /// asked at the same time, but not at the same moment.
+    async fn all_have(&self, count: usize) -> bool {
+        for advisor in 0..3 {
+            if self.questions(advisor).await.len() != count {
+                return false;
+            }
+        }
+        true
+    }
+
     /// What each advisor does with the next question.
     fn next(&self, replies: [Reply; 3]) {
         let mut script = self.script();
@@ -425,7 +436,7 @@ async fn a_second_answer_is_kept_whatever_stops_the_order() {
             .await;
         if stop == "an evaluation" {
             until(&world, "the second question", async || {
-                world.questions(2).await.len() == 2
+                world.all_have(2).await
             })
             .await;
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -855,11 +866,11 @@ async fn the_loop_sells_by_the_trend_while_the_advisors_are_silent() {
     world.next(silence());
     let (evaluate, _running) = start_the_loop(&world).await;
 
-    until(&world, "the trend sale", async || {
-        world.orders().await == ["sell TOP/USDT"]
+    // Which of the two comes first is open; the silence lasts longer.
+    until(&world, "the trend sale and the question", async || {
+        world.orders().await == ["sell TOP/USDT"] && world.all_have(2).await
     })
     .await;
-    assert_eq!(world.questions(0).await.len(), 2, "{}", world.log().await);
     assert!(world.end().await.is_empty(), "{}", world.log().await);
 
     world.script().portfolio = cash_only();
@@ -872,7 +883,7 @@ async fn the_loop_sells_by_the_trend_while_the_advisors_are_silent() {
     let lapsed = log.find("dropped: an evaluation is due and goes first");
     let supported = log.find("the second round supports it");
     assert!(lapsed.is_some() && lapsed < supported, "{log}");
-    assert_eq!(world.questions(0).await.len(), 4, "{log}");
+    assert!(world.all_have(4).await, "{log}");
 }
 
 /// The trend turns only after the loop has looked for the orders of the trend
@@ -890,7 +901,7 @@ async fn a_trend_that_turns_after_the_look_sells_with_the_next_evaluation() {
     // The last thing an evaluation logs before it looks.
     until(&world, "the first evaluation", async || {
         let log = world.log().await;
-        log.contains("TRADING_EVIDENCE_REFRESHED") && world.questions(0).await.len() == 2
+        log.contains("TRADING_EVIDENCE_REFRESHED") && world.all_have(2).await
     })
     .await;
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -909,7 +920,7 @@ async fn a_trend_that_turns_after_the_look_sells_with_the_next_evaluation() {
     assert_eq!(world.end().await, "evaluation_due", "{log}");
     assert_eq!(log.matches("the advisors are asked again").count(), 2);
     until(&world, "the second silent question", async || {
-        world.questions(0).await.len() == 4
+        world.all_have(4).await
     })
     .await;
     assert_eq!(world.orders().await, ["sell TOP/USDT"]);
