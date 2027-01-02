@@ -723,6 +723,58 @@ async fn advisors_who_disagree_on_the_coin_do_not_add_up() {
     assert!(log.contains("2 recommendation(s) do not count"), "{log}");
 }
 
+/// How many convinced advisors of three it takes. An advisor who says hold
+/// thins the signal out, but does not count as disagreement: two convinced
+/// ones are enough, and even one, if it is certain enough to cover the costs.
+#[tokio::test]
+async fn advisors_who_hold_do_not_stop_the_convinced_ones() {
+    let convinced = |confidence: f64, risk: f64| Answer::new("strong_buy", QUIET, confidence, risk);
+    for (answers, orders) in [
+        (
+            [convinced(0.9, 0.2), convinced(0.9, 0.2), Answer::hold()],
+            vec!["buy QUIET/USDT"],
+        ),
+        (
+            [convinced(1.0, 0.0), Answer::hold(), Answer::hold()],
+            vec!["buy QUIET/USDT"],
+        ),
+        (
+            [convinced(0.9, 0.2), Answer::hold(), Answer::hold()],
+            vec![],
+        ),
+    ] {
+        let world = World::with(answers, |config| config.estimated_fee_bps = 20.0).await;
+        world.evaluate().await;
+        assert_eq!(world.orders().await, orders, "{}", world.log().await);
+    }
+}
+
+/// Without news the advisors are asked all the same, and their advice counts:
+/// Refiner may miss or refuse the collection (404) or wait for its database
+/// (503).
+#[tokio::test]
+async fn a_round_without_news_still_orders() {
+    for (status, error) in [(404, "index_not_found"), (503, "rag_metadata_unavailable")] {
+        let service = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/rag/query"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({"error": error})))
+            .expect(1..)
+            .mount(&service)
+            .await;
+        let mut world = World::new(all(Answer::new("strong_buy", QUIET, 0.9, 0.2))).await;
+        world.refiner = RefinerClient::new(&service.uri(), None, 1.0);
+        world.evaluate().await;
+        assert_eq!(world.orders().await, ["buy QUIET/USDT"], "{status}");
+        let requests = service.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.url.path() == "/api/rag/query")
+        );
+    }
+}
+
 /// How long advice stays valid in the tests with a slower round. The order has
 /// this long to follow in real time, so it must be ample for a busy machine.
 const SLOW_ROUND_ADVICE_LIMIT: Duration = Duration::from_secs(10);
