@@ -426,8 +426,7 @@ mod tests {
 
     fn of<'a>(entries: &'a [(String, String)], feed: &str) -> &'a str {
         let mut texts = entries.iter().filter(|(name, _)| name == feed);
-        let text = texts.next().map_or("", |(_, text)| text.as_str());
-        text
+        texts.next().map_or("", |(_, text)| text.as_str())
     }
 
     fn feeds(entries: &[(String, String)]) -> Vec<&str> {

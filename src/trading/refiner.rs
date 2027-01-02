@@ -698,7 +698,7 @@ impl RefinerClient {
                 .join("\n\n");
         }
 
-        return Ok(ResearchContext {
+        Ok(ResearchContext {
             query: query.to_string(),
             context,
             news: NewsSources::of(&matches),
@@ -706,7 +706,7 @@ impl RefinerClient {
             matches,
             source: format!("refiner/{}", index_name),
             ..ResearchContext::default()
-        });
+        })
     }
 
     /// Query Refiner using the base query plus optional `site:<domain>` variants in parallel.
