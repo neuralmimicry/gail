@@ -170,7 +170,7 @@ async fn read_request(stream: &mut TcpStream) -> bool {
 
 /// A server that answers each request with the next text and then closes the
 /// connection, or keeps it open. It counts the requests.
-async fn serve(answers: Vec<(&'static str, bool)>) -> (String, Arc<AtomicUsize>) {
+pub(super) async fn serve(answers: Vec<(&'static str, bool)>) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let count = Arc::new(AtomicUsize::new(0));
@@ -196,24 +196,28 @@ async fn serve(answers: Vec<(&'static str, bool)>) -> (String, Arc<AtomicUsize>)
 const ELSEWHERE: &str = "HTTP/1.1 302 Found\r\nlocation: /elsewhere\r\ncontent-length: 0\r\n\r\n";
 const ACCEPTED: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 12\r\n\r\n{\"id\":\"one\"}";
 
+/// Answers that do not arrive whole: what happened, what came, and whether the
+/// connection stays open.
+const LOST: [(&str, &str, bool); 6] = [
+    ("closed without an answer", "", false),
+    ("no answer in time", "", true),
+    ("cut in the head", "HTTP/1.1 200 OK\r\ncontent-", false),
+    (
+        "cut in the text of an acceptance",
+        "HTTP/1.1 200 OK\r\ncontent-length: 12\r\n\r\n{\"id\"",
+        false,
+    ),
+    (
+        "cut in the text of a refusal",
+        "HTTP/1.1 400 Bad Request\r\ncontent-length: 90\r\n\r\n{\"error\": \"Portfo",
+        false,
+    ),
+    ("no HTTP", "hello\r\n\r\n", false),
+];
+
 #[tokio::test]
 async fn an_order_whose_answer_is_lost_is_unclear_and_not_sent_again() {
-    for (case, answer, open) in [
-        ("closed without an answer", "", false),
-        ("no answer in time", "", true),
-        ("cut in the head", "HTTP/1.1 200 OK\r\ncontent-", false),
-        (
-            "cut in the text of an acceptance",
-            "HTTP/1.1 200 OK\r\ncontent-length: 12\r\n\r\n{\"id\"",
-            false,
-        ),
-        (
-            "cut in the text of a refusal",
-            "HTTP/1.1 400 Bad Request\r\ncontent-length: 90\r\n\r\n{\"error\": \"Portfo",
-            false,
-        ),
-        ("no HTTP", "hello\r\n\r\n", false),
-    ] {
+    for (case, answer, open) in LOST {
         // On a new connection, and on one that carried an order before.
         for earlier in [0, 1] {
             let mut answers = vec![(ACCEPTED, true); earlier];
@@ -229,6 +233,27 @@ async fn an_order_whose_answer_is_lost_is_unclear_and_not_sent_again() {
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(requests.load(Ordering::SeqCst), earlier + 1, "{case}");
         }
+    }
+}
+
+#[tokio::test]
+async fn a_limit_order_whose_answer_is_lost_is_unclear_and_not_sent_again() {
+    let order = LimitOrderRequest {
+        exchange: "near".to_string(),
+        symbol: "AAA/USDT".to_string(),
+        side: "buy".to_string(),
+        quantity: 2.0,
+        price: 2.5,
+        post_only: true,
+    };
+    for (case, answer, open) in LOST {
+        let (address, requests) = serve(vec![(answer, open)]).await;
+        let client = client(&address, if open { 2.0 } else { 30.0 });
+        let placed = client.place_limit_order(&order).await;
+        let unclear = matches!(placed, Err(octobot::LimitOrderError::Uncertain(_)));
+        assert!(unclear, "{case}: {placed:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "{case}");
     }
 }
 

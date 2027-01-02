@@ -838,7 +838,7 @@ impl OctobotClient {
             .await
             .map_err(|e| format!("OctoBot {label} request failed: {e}"))?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = whole_text(resp, label).await?;
         if status == StatusCode::NOT_FOUND {
             self.observe_failure("GET", path, label, Some(status.as_u16()), text.trim())
                 .await;
@@ -891,7 +891,7 @@ impl OctobotClient {
             .await
             .map_err(|e| format!("OctoBot {label} request failed: {e}"))?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = whole_text(resp, label).await?;
         if status == StatusCode::NOT_FOUND {
             self.observe_failure("GET", path, label, Some(status.as_u16()), text.trim())
                 .await;
@@ -2130,6 +2130,16 @@ impl OctobotClient {
 /// [`order_answer`].
 const CREATE_ORDER: &str = "/api/orders?action=create_order";
 
+/// The text of an answer. One that breaks off, or is not there in time, is an
+/// error, like no answer at all. The status of a refusal is enough.
+async fn whole_text(answer: reqwest::Response, label: &str) -> Result<String, String> {
+    let refused = !answer.status().is_success();
+    match answer.text().await {
+        Err(error) if !refused => Err(format!("OctoBot {label} answer broke off: {error}")),
+        text => Ok(text.unwrap_or_default()),
+    }
+}
+
 /// Creating or cancelling an order is one request, so it follows no redirect:
 /// with 307 and 308 that would be the same order a second time, and with the
 /// others the page it leads to would be taken for the answer. Every other
@@ -2173,9 +2183,7 @@ fn order_answer(
         status.as_u16(),
         summarize_order_attempt_body(body)
     );
-    // Older OctoBot versions answered 400 with this text although the venue
-    // had taken the order.
-    if !status.is_client_error() || body.is_null() || body_has_portfolio_negative_rejection(body) {
+    if !proves_refusal(status, body) {
         return Err(OrderPlacementError::Failed(format!(
             "OctoBot's answer leaves open whether the order exists; it is not sent again. Tried: {CREATE_ORDER} => {answer}"
         )));
@@ -2190,6 +2198,13 @@ fn order_answer(
     Err(OrderPlacementError::Refused(format!(
         "OctoBot refused {side} order for {exchange} {symbol} ${amount_usd:.2}. Tried: {CREATE_ORDER} => {answer}"
     )))
+}
+
+/// Whether an answer without an order id proves that there is no order: 4xx
+/// with a text. Older OctoBot versions answered 400 with one text although the
+/// venue had taken the order.
+fn proves_refusal(status: StatusCode, body: &Value) -> bool {
+    status.is_client_error() && !body.is_null() && !body_has_portfolio_negative_rejection(body)
 }
 
 fn normalize_order_side(raw: &str) -> Option<&'static str> {
@@ -2345,7 +2360,7 @@ fn parse_limit_order_reply(
     }
     let message =
         extract_attempt_message(body).unwrap_or_else(|| summarize_order_attempt_body(body));
-    if status.is_client_error() {
+    if proves_refusal(status, body) {
         if let Some(rejection) = venue_minimum_rejection_from_body(body) {
             return Err(LimitOrderError::BelowVenueMinimum(rejection));
         }
@@ -5923,6 +5938,16 @@ mod limit_order_tests {
             ),
             Err(LimitOrderError::Refused(_))
         ));
+        // The venue may have taken it, as in an answer to a market order.
+        for open in [
+            Value::Null,
+            json!({"error": "PortfolioNegativeValueError: the balance is not enough"}),
+        ] {
+            assert!(matches!(
+                parse_limit_order_reply(StatusCode::BAD_REQUEST, &open),
+                Err(LimitOrderError::Uncertain(_))
+            ));
+        }
         assert!(matches!(
             parse_limit_order_reply(StatusCode::INTERNAL_SERVER_ERROR, &json!({"error": "boom"})),
             Err(LimitOrderError::Uncertain(_))

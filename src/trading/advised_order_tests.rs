@@ -2,6 +2,7 @@
 //! look at a review's choice, against a mock OctoBot, a mock venue and three
 //! mock advisors. All prices, balances and answers are made up.
 
+use std::sync::atomic::Ordering::SeqCst;
 use std::{collections::VecDeque, sync::Mutex};
 
 use serde_json::Value;
@@ -13,6 +14,7 @@ mod second_round_tests;
 #[path = "venue_price_tests.rs"]
 mod venue_price_tests;
 
+use super::one_order_tests::serve;
 use super::tests::tests::qualify_fixture_for_live;
 use super::*;
 use crate::config::{GailConfig, ProviderProfile};
@@ -233,6 +235,10 @@ async fn mount_octobot(server: &MockServer, script: &Arc<Mutex<Script>>) {
             let script = page.lock().unwrap();
             match &script.page {
                 _ if script.failing.contains(PAGE) => ResponseTemplate::new(500),
+                // An address: the page comes from there.
+                Some(page) if page.starts_with("http://") => {
+                    ResponseTemplate::new(302).insert_header("location", page.as_str())
+                }
                 Some(page) => ResponseTemplate::new(200).set_body_string(page.clone()),
                 None => ResponseTemplate::new(404),
             }
@@ -2440,6 +2446,79 @@ async fn a_purchase_respects_what_was_bought_meanwhile() {
     assert_eq!(world.orders().await, ["buy QUIET/USDT"]);
 }
 
+const BREAKS_OFF: &str = "HTTP/1.1 200 OK\r\ncontent-length: 900\r\n\r\n<table><tr>";
+const AMOUNTS: &str =
+    "HTTP/1.1 200 OK\r\ncontent-length: 28\r\n\r\n{\"TOP\":{\"free\":2,\"total\":2}}";
+const VALUES: &str = "HTTP/1.1 200 OK\r\ncontent-length: 77\r\n\r\n<table><tr><td>TOP</td><td>2</td><td>40</td><td>2</td><td>0</td></tr></table>";
+const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\ncontent-length: 90\r\n\r\nNot";
+
+/// The page with the values breaks off: that is no reading, and nothing is
+/// bought on it.
+#[tokio::test]
+async fn a_page_that_breaks_off_is_no_reading() {
+    let before = [CASH, ("binance", "TOP", 0.4, 40.0)];
+    let bought = [before[0], before[1], ("binance", "BTC", 0.001, 50.0)];
+    let (broken, pages) = serve(vec![(BREAKS_OFF, false); 40]).await;
+    let unread = "USDT balance unavailable after portfolio refresh";
+    for review in [false, true] {
+        for (now, whole, sent, reason) in [
+            (&before[..], true, &["buy QUIET/USDT"][..], ""),
+            (&bought, true, &[], "max open positions reached (2/2)"),
+            (&before, false, &[], unread),
+            (&bought, false, &[], unread),
+        ] {
+            let case = format!("review {review}, {} coins, whole {whole}", now.len());
+            let world = World::with(all(Answer::hold()), |config| {
+                unhurried(config);
+                config.max_open_positions = 2;
+            })
+            .await;
+            // Gail knows the value of each coin it has read before.
+            let valued = ["TOP", "BTC", "USDT"];
+            world.set_page(on_a_page(&book(&before), &valued));
+            world.evaluate().await;
+            let (amounts, page) = on_a_page(&book(now), &valued);
+            let page = if whole { page } else { Some(broken.clone()) };
+            world.when_decided(move |script| {
+                script.portfolio = amounts;
+                script.page = page;
+            });
+            world.script().answers = wants(QUIET);
+            if review {
+                world.review_buys(QUIET, 10.0).await;
+            } else {
+                world.evaluate().await;
+            }
+            let log = world.log().await;
+            assert_eq!(world.orders().await, sent, "{case}\n{log}");
+            assert!(log.contains(reason), "{case}\n{log}");
+        }
+    }
+    assert!(pages.load(SeqCst) >= 4);
+}
+
+/// The same for each answer alone: no reading, and nothing else is asked.
+/// Of a route that is not there the status is enough.
+#[tokio::test]
+async fn holdings_that_break_off_are_an_error() {
+    for (answers, asked, read) in [
+        (vec![BREAKS_OFF], 1, false),
+        (vec![AMOUNTS, BREAKS_OFF], 2, false),
+        (vec![AMOUNTS, VALUES, NOT_FOUND], 3, true),
+    ] {
+        let answers = answers.into_iter().map(|answer| (answer, false)).collect();
+        let (address, requests) = serve(answers).await;
+        let holdings = OctobotClient::new(&address, None, 5.0)
+            .get_portfolio()
+            .await;
+        assert_eq!(holdings.is_ok(), read, "{holdings:?}");
+        assert_eq!(requests.load(SeqCst), asked, "{holdings:?}");
+        if let Ok(holdings) = holdings {
+            assert_eq!(holdings.currencies["TOP"].value_usd, Some(40.0));
+        }
+    }
+}
+
 /// A repurchase of the trend rule is sized on the holdings of its plan. What
 /// was bought since is taken off, and never added.
 #[tokio::test]
@@ -3007,6 +3086,67 @@ async fn a_sale_goes_on_with_old_holdings_and_is_marked() {
         world.evaluate().await;
         assert!(waiting_orders(&world).await.is_empty(), "{case}");
     }
+}
+
+/// A page that breaks off stops no sale that is decided: it goes out on the
+/// amounts read last. An advised one that is not yet decided comes again.
+#[tokio::test]
+async fn a_sale_goes_on_when_the_page_breaks_off() {
+    let (broken, pages) = serve(vec![(BREAKS_OFF, false); 40]).await;
+    for kind in ["trend", "reviewed", "advised"] {
+        let trend = kind == "trend";
+        let world = World::with(all(Answer::hold()), |config| {
+            if trend {
+                trend_overlay(config);
+            } else {
+                unhurried(config);
+            }
+            config.portfolio_pruning_min_composite_score = 0.3;
+        })
+        .await;
+        let (asset, symbol, price, held) = if trend {
+            ("TOP", TOP, 100.0, 0.4)
+        } else {
+            ("QUIET", QUIET, 10.0, 2.0)
+        };
+        let whole = on_a_page(&holding(asset, held, held * price), &[asset, "USDT"]);
+        world.set_page(whole.clone());
+        world.evaluate().await;
+        let page = Some(broken.clone());
+        let breaks = move |script: &mut Script| script.page = page;
+        let sells = all(Answer::new("strong_sell", symbol, 0.9, 0.2));
+        match kind {
+            "trend" => {
+                world.set_trend(asset, false).await;
+                let planned = world.plan_trend().await;
+                breaks(&mut world.script());
+                world.order_trend(planned).await;
+            }
+            "reviewed" => {
+                world.script().answers = sells;
+                world.when_decided(breaks);
+                let choice = review_choice(TradeAction::Sell, symbol, price, 961.0);
+                let pruning = MaintenanceKind::Pruning {
+                    signal_review: true,
+                };
+                world.finish_review(pruning, vec![choice]).await;
+            }
+            _ => {
+                world.script().answers = sells;
+                world.when_asked(breaks);
+                world.evaluate().await;
+                let log = world.log().await;
+                assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
+                assert!(log.contains("holdings unavailable"), "{log}");
+                world.set_page(whole);
+                world.evaluate().await;
+            }
+        }
+        let log = world.log().await;
+        let sent = world.orders().await;
+        assert_eq!(sent, [format!("sell {symbol}")], "{kind}: {log}");
+    }
+    assert!(pages.load(SeqCst) >= 3);
 }
 
 /// An evaluation goes on without a refresh. Its records, the status and the
