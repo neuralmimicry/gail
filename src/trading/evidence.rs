@@ -139,12 +139,16 @@ impl RoundRecord {
             && names_coin(&other.symbol, &self.symbol)
     }
 
-    /// Whether the advisors said the same in both rounds. Unlike the decision,
-    /// their own signal does not depend on a cooldown or on open positions.
+    /// Whether the advisors said the same about the same coin in both rounds.
+    /// Unlike the decision, their own signal does not depend on a cooldown or
+    /// on open positions. Advice too weak for a side still leans to one, and
+    /// that is not the same as no advice.
     pub(super) fn same_advice(&self, other: &Self) -> bool {
         let side = |round: &Self| trade_action_side(&signal_to_action(round.ai_signal));
-        side(self) == side(other)
-            && (side(self).is_none() || names_coin(&other.symbol, &self.symbol))
+        let leaning = |round: &Self| round.ai_signal.partial_cmp(&0.0);
+        names_coin(&other.symbol, &self.symbol)
+            && side(self) == side(other)
+            && leaning(self) == leaning(other)
     }
 }
 
@@ -653,6 +657,21 @@ mod tests {
         assert_eq!(shown["other_advice_without_news"], 2);
         let note = shown["note"].as_str().unwrap();
         assert!(note.contains("an upper limit for the effect of the news"));
+        // What counts as the same advice about the coin.
+        for (one, other, same) in [
+            (1.0, 0.34, true),
+            (1.0, 0.1, false),
+            (-0.5, -0.3, true),
+            (-0.5, 0.5, false),
+            (0.1, 0.1, true),
+            (0.1, 0.0, false),
+            (0.1, -0.1, false),
+        ] {
+            let said = |signal: f64| round(1.0, "BTC/USDT", TradeAction::Hold, signal);
+            assert_eq!(said(one).same_advice(&said(other)), same, "{one}, {other}");
+            let elsewhere = round(1.0, "ETH/USDT", TradeAction::Hold, other);
+            assert!(!said(one).same_advice(&elsewhere), "{one}, {other}");
+        }
     }
 
     fn markout(source: &str, index: usize, age: f64) -> TradeMarkout {

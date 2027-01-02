@@ -143,7 +143,7 @@ enum End {
     Supported,
     /// Supported, but stopped by the advisor gates: a record on paper.
     Gated,
-    /// The advisors say something else without the news.
+    /// Without the news the advisors say something else about the coin.
     OtherAnswer,
     LowScore,
     NoAnswer,
@@ -720,7 +720,12 @@ pub(super) async fn settle(
     let (decision, gate) = match decided {
         Ok(decided) => decided,
         Err(mut refusal) => {
-            refusal.second = undecided.map(|said| refusal.second.unwrap_or(said));
+            // Only what the advisors say about the candidate's coin is kept and
+            // compared, whatever market the rules looked at afterwards.
+            let about_the_coin = refusal
+                .second
+                .filter(|second| names_coin(&second.symbol, &candidate.first.symbol));
+            refusal.second = undecided.map(|said| about_the_coin.unwrap_or(said));
             let second = refusal.second.as_deref();
             if refusal.end == End::OtherAnswer
                 && second.is_some_and(|second| candidate.first.same_advice(second))

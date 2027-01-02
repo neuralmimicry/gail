@@ -266,10 +266,16 @@ async fn one_second_round(
         if !live {
             on_paper(config);
         }
+        if end == "gated" {
+            // Nothing but the gate stops this one.
+            config.minimum_net_edge_bps = 0.0;
+        }
     })
     .await;
     if action == "strong_sell" {
-        world.script().portfolio = holding("QUIET", 2.0, 20.0);
+        // The rules like to sell the larger holding, which nobody named.
+        let held = [("QUIET", 2.0, 20.0), ("TOP", 0.4, 40.0)];
+        world.script().portfolio = holdings(&held);
     }
     let candidate = world.first_round().await;
     let log = world.log().await;
@@ -292,9 +298,14 @@ async fn one_second_round(
     let kept = world.advised().await;
     assert_eq!(kept.result.as_deref(), Some(end), "{case}: {log}");
     assert_eq!(kept.first_round.ai_signal > 0.0, action == "strong_buy");
-    let same = usize::from(matches!(end, "supported" | "gated"));
+    let same = usize::from(matches!(end, "supported" | "gated" | "not_allowed"));
     let other = usize::from(end == "other_answer");
     assert_eq!(kept.second_round.is_some(), same + other == 1, "{case}");
+    if let Some(second) = &kept.second_round {
+        assert_eq!(second.symbol, QUIET, "{case}: {log}");
+        let same_side = second.ai_signal * kept.first_round.ai_signal > 0.0;
+        assert_eq!(same_side, same == 1, "{case}: {log}");
+    }
     let outcome = kept.outcome.as_deref().unwrap_or_default();
     match (end, live) {
         ("supported", true) => assert_eq!(outcome, "ordered", "{case}: {log}"),
@@ -314,17 +325,35 @@ async fn one_second_round(
 async fn an_order_needs_the_same_trade_from_a_full_second_round() {
     let named = |action, target: &str| Reply::Say(Answer::new(action, target, 0.9, 0.2));
     let mut failed = 0;
-    for (action, other_side) in [("strong_buy", "strong_sell"), ("strong_sell", "strong_buy")] {
+    for (action, plain, other_side) in [
+        ("strong_buy", "buy", "strong_sell"),
+        ("strong_sell", "sell", "strong_buy"),
+    ] {
         let yes = || named(action, QUIET);
         let other = say(Answer::new(other_side, QUIET, 0.9, 0.2));
-        let another = say(Answer::new("strong_buy", TOP, 0.9, 0.2));
+        let another = || named("strong_buy", TOP);
+        let against = named(other_side, QUIET);
         let fail = || Reply::Fail;
-        let risky = say(Answer::new(action, QUIET, 0.98, 0.8));
+        // A strong word about a high risk counts as a weak one, and the rules
+        // do not follow it. The plain word gets as far as the gate.
+        let too_weak = say(Answer::new(action, QUIET, 0.98, 0.8));
+        let risky = say(Answer::new(plain, QUIET, 0.98, 0.8));
         let cases = [
             ("the same", [yes(), yes(), yes()], "supported"),
             ("hold", say(Answer::hold()), "other_answer"),
             ("the other side", other, "other_answer"),
-            ("another coin", another, "other_answer"),
+            (
+                "another coin",
+                [another(), another(), another()],
+                "other_answer",
+            ),
+            (
+                "one still names it",
+                [yes(), another(), another()],
+                "not_allowed",
+            ),
+            ("one against it", [yes(), yes(), against], "not_allowed"),
+            ("the same, too weak", too_weak, "not_allowed"),
             (
                 "one fails once",
                 [yes(), yes(), Reply::FailOnce],
@@ -442,6 +471,30 @@ async fn a_second_answer_is_kept_whatever_stops_the_order() {
         let current = world.state.0.lock().await;
         assert!(current.outcome_ledger.observations.is_empty(), "{stop}");
     }
+}
+
+/// The coin of an advised sale is gone when the answer comes, so the rules
+/// find nothing to sell. The advisors still said the same.
+#[tokio::test]
+async fn a_sale_of_a_coin_that_is_gone_is_the_same_advice() {
+    let world = World::new(all(Answer::new("strong_sell", QUIET, 0.9, 0.2))).await;
+    world.script().portfolio = holding("QUIET", 2.0, 20.0);
+    let candidate = world.first_round().await;
+    let mut rounds = world
+        .start_second_round(candidate.into_iter().collect())
+        .await;
+    let finished = rounds.wait_ready().await;
+    world.script().portfolio = cash_only();
+    let services = world.services.borrowed();
+    second_round::complete(finished, &world.config, &world.state, services).await;
+    let log = world.log().await;
+    assert!(world.orders().await.is_empty(), "{log}");
+    assert_eq!(world.end().await, "not_allowed", "{log}");
+    let kept = world.advised().await;
+    let outcome = kept.outcome.unwrap();
+    assert_eq!(outcome, "the second round is about no market");
+    let said = kept.second_round.unwrap();
+    assert!(said.ai_signal < -0.5 && said.symbol == QUIET, "{log}");
 }
 
 /// The age of the advice counts from the second answer, also while the loop is
