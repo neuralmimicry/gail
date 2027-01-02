@@ -80,14 +80,14 @@ Outcomes of the gate's own decisions are used once there are enough of them;
 until then every advised market counts. A later review that rejects a moved
 threshold returns it to the bootstrap. Every change is logged with its evidence.
 
-The gate judges the evaluation cycle's own decision and the fresh round about a
-review's choice (see `docs/trading-maintenance-cadence.md`). Overlay orders,
+The gate judges the evaluation cycle's own decision and the second round before
+every advised order (see `docs/trading-maintenance-cadence.md`). Overlay orders,
 operator overrides, the maker grid and the BGB float are outside it. The checks
 of the round itself (quorum, coverage, agreement) are unchanged.
 
-**Gated shadows.** A decision the gate stops now runs every read-only execution
-check, and is recorded on paper with its reason and marked at its horizon. It
-never becomes an order. It counts towards paper qualification under the source
+**Gated shadows.** A decision the gate stops now takes the second round and runs
+every read-only execution check, and is recorded on paper with its reason and
+marked at its horizon. It never becomes an order. It counts towards paper qualification under the source
 `gated_shadow`, since it proves the same path.
 
 **Execution monitor.** Whether gated shadows do travel the same path is tested,

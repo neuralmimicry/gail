@@ -26,17 +26,19 @@ use tracing::warn;
 
 use super::{
     config::TradingConfig,
-    now_ts,
+    decision::{TradeDecision, signal_to_action},
+    names_coin, now_ts,
     outcomes::{OutcomeLedger, TradeMarkout},
     quant::QuantResolvedEvaluation,
     regime_tags::{RegimeTags, ToolOutcome, results_by_regime},
     reversal::ReversalState,
     risk_gate::{GateSide, GateVerdict, RiskGateState, SideGate, gate_intents, refit},
-    state::SharedTradingState,
+    state::{SharedTradingState, TradeAction},
     stats::{
         TwoSampleTest, central_interval, classifier_two_sample_test, cluster_bootstrap,
         clusters_by_key, mean_and_sd, required_sample_size, standard_normal_quantile,
     },
+    trade_action_side,
 };
 
 /// Intent sources, as counted by paper qualification and stored on markouts.
@@ -57,6 +59,7 @@ const RESAMPLES: usize = 1_000;
 /// Intents in the same four hours are one observation of the market.
 const CLUSTER_SECONDS: f64 = 4.0 * 3_600.0;
 const ATTEMPTS_KEPT: usize = 500;
+const ADVISED_TRADES_KEPT: usize = 500;
 
 /// What the advisor gate said about a decision on its way to execution.
 #[derive(Clone, Debug, Default)]
@@ -95,6 +98,80 @@ pub struct LiveAttempt {
     pub result: AttemptResult,
 }
 
+/// What one advisory round said about a trade.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoundRecord {
+    pub at: f64,
+    pub exchange: String,
+    pub symbol: String,
+    pub action: TradeAction,
+    pub ai_signal: f64,
+    pub ai_confidence: f64,
+    /// The signal the decision was made on.
+    pub signal: f64,
+    pub net_edge_bps: f64,
+    pub price: Option<f64>,
+    /// Whose advice a trade rests on; empty for a hold.
+    pub providers: Vec<String>,
+}
+
+impl RoundRecord {
+    pub fn of(decision: &TradeDecision) -> Self {
+        Self {
+            at: decision.created_at,
+            exchange: decision.exchange.clone(),
+            symbol: decision.symbol.clone(),
+            action: decision.action.clone(),
+            ai_signal: decision.ai_signal,
+            ai_confidence: decision.ai_confidence,
+            signal: decision.blended_signal,
+            net_edge_bps: decision.economics.expected_net_edge_bps,
+            price: decision.reference_price,
+            providers: decision.provider_keys.clone(),
+        }
+    }
+
+    /// Whether `other` means the same coin and the same side.
+    pub(super) fn wants_same_trade(&self, other: &Self) -> bool {
+        let side = trade_action_side(&self.action);
+        side.is_some()
+            && side == trade_action_side(&other.action)
+            && names_coin(&other.symbol, &self.symbol)
+    }
+
+    /// Whether the advisors said the same about the same coin in both rounds.
+    /// Unlike the decision, their own signal does not depend on a cooldown or
+    /// on open positions. Advice too weak for a side still leans to one, and
+    /// that is not the same as no advice.
+    pub(super) fn same_advice(&self, other: &Self) -> bool {
+        let side = |round: &Self| trade_action_side(&signal_to_action(round.ai_signal));
+        let leaning = |round: &Self| round.ai_signal.partial_cmp(&0.0);
+        names_coin(&other.symbol, &self.symbol)
+            && side(self) == side(other)
+            && leaning(self) == leaning(other)
+    }
+}
+
+/// A trade the advisors named, with what both of their rounds said. The first
+/// one saw the news; the second one, before any order, did not.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AdvisedTrade {
+    /// Which first round named it: an evaluation or a review.
+    pub origin: String,
+    /// What the trend rule said about the coin: `on`, `off` or `unknown`.
+    pub coin_trend: String,
+    /// Why the advisor gate stopped the first round, if it did.
+    pub gate_reason: Option<String>,
+    pub first_round: RoundRecord,
+    /// `None` if the advisors were not asked a second time, or not all of them
+    /// answered.
+    pub second_round: Option<RoundRecord>,
+    /// How the second round ended (`second_round::End`), once it has.
+    pub result: Option<String>,
+    /// Why there was no order, or what came of it.
+    pub outcome: Option<String>,
+}
+
 /// Persisted evidence (`TradingState::evidence`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -104,6 +181,8 @@ pub struct EvidenceState {
     /// Markouts of paper signals and gated shadows.
     pub shadow_outcomes: OutcomeLedger,
     pub live_attempts: VecDeque<LiveAttempt>,
+    /// The latest trades the advisors named, oldest first.
+    pub advised_trades: VecDeque<AdvisedTrade>,
     pub last_refresh_at: Option<f64>,
     /// Report of the last refresh.
     pub report: Value,
@@ -121,10 +200,61 @@ impl EvidenceState {
         });
     }
 
+    pub fn record_advised_trade(&mut self, trade: AdvisedTrade) {
+        while self.advised_trades.len() >= ADVISED_TRADES_KEPT {
+            self.advised_trades.pop_front();
+        }
+        self.advised_trades.push_back(trade);
+    }
+
+    /// Add what the second round said to the record of the first one.
+    pub fn end_second_round(
+        &mut self,
+        first: &RoundRecord,
+        second: Option<&RoundRecord>,
+        result: &str,
+        outcome: Option<&str>,
+    ) {
+        let open = self
+            .advised_trades
+            .iter_mut()
+            .rev()
+            .find(|trade| trade.result.is_none() && trade.first_round == *first);
+        if let Some(trade) = open {
+            trade.second_round = second.cloned();
+            trade.result = Some(result.to_string());
+            trade.outcome = outcome.map(str::to_string);
+        }
+    }
+
+    /// What the execution did with a trade the second round supported.
+    pub fn note_outcome(&mut self, first: &RoundRecord, outcome: &str) {
+        let mut trades = self.advised_trades.iter_mut().rev();
+        if let Some(trade) = trades.find(|trade| trade.first_round == *first) {
+            trade.outcome = Some(outcome.to_string());
+        }
+    }
+
+    /// How often the advisors say the same without the news.
+    fn second_rounds_json(&self) -> Value {
+        let rounds = self.advised_trades.iter().filter_map(|trade| {
+            let second = trade.second_round.as_ref()?;
+            Some(trade.first_round.same_advice(second))
+        });
+        let (same, other): (Vec<_>, Vec<_>) = rounds.partition(|same| *same);
+        json!({
+            "trades_named": self.advised_trades.len(),
+            "same_advice_without_news": same.len(),
+            "other_advice_without_news": other.len(),
+            "note": "Only trades the advisors named are asked about twice. Prices and a model's own variation also differ between two rounds, so the other advice is an upper limit for the effect of the news, not the effect itself.",
+        })
+    }
+
     pub fn status_json(&self) -> Value {
         json!({
             "regime": self.regime_tags,
             "shadow_outcomes": self.shadow_outcomes.observations.len(),
+            "second_rounds": self.second_rounds_json(),
             "refreshed_at": self.last_refresh_at,
             "report": self.report,
         })
@@ -464,6 +594,85 @@ fn outcome_difference(
 mod tests {
     use super::*;
     use crate::trading::{outcomes::ExecutionPath, state::TradeAction};
+
+    /// A cooldown turns the second decision into a hold. The advisors still
+    /// said the same, and another coin is another answer.
+    #[test]
+    fn the_advice_of_both_rounds_is_kept_and_compared() {
+        let round = |at: f64, symbol: &str, action: TradeAction, ai_signal: f64| {
+            RoundRecord::of(&TradeDecision {
+                action,
+                symbol: symbol.to_string(),
+                ai_signal,
+                created_at: at,
+                ..TradeDecision::hold("")
+            })
+        };
+        let first = |at: f64| round(at, "BTC/USDT", TradeAction::Buy, 0.5);
+        let mut evidence = EvidenceState::default();
+        for at in [1.0, 2.0, 3.0, 4.0, 5.0] {
+            evidence.record_advised_trade(AdvisedTrade {
+                origin: "Evaluation".to_string(),
+                coin_trend: "on".to_string(),
+                gate_reason: None,
+                first_round: first(at),
+                second_round: None,
+                result: None,
+                outcome: None,
+            });
+        }
+        let second = [
+            (
+                1.0,
+                Some(round(1.5, "BTC/USDT", TradeAction::Hold, 0.5)),
+                "other_answer",
+            ),
+            (
+                2.0,
+                Some(round(2.5, "ETH/USDT", TradeAction::Buy, 0.5)),
+                "other_answer",
+            ),
+            (
+                3.0,
+                Some(round(3.5, "BTC/USDT", TradeAction::Hold, 0.0)),
+                "other_answer",
+            ),
+            (4.0, None, "timed_out"),
+        ];
+        for (at, said, result) in &second {
+            evidence.end_second_round(&first(*at), said.as_ref(), result, Some("why"));
+            let kept = &evidence.advised_trades[*at as usize - 1];
+            assert_eq!(kept.second_round, *said);
+            assert_eq!(kept.result.as_deref(), Some(*result));
+            assert_eq!(kept.outcome.as_deref(), Some("why"));
+        }
+        assert_eq!(evidence.advised_trades[4].result, None);
+        // It is kept over a restart.
+        let text = serde_json::to_string(&evidence).unwrap();
+        let read: EvidenceState = serde_json::from_str(&text).unwrap();
+        assert_eq!(read.advised_trades, evidence.advised_trades);
+        let shown = &read.status_json()["second_rounds"];
+        assert_eq!(shown["trades_named"], 5);
+        assert_eq!(shown["same_advice_without_news"], 1);
+        assert_eq!(shown["other_advice_without_news"], 2);
+        let note = shown["note"].as_str().unwrap();
+        assert!(note.contains("an upper limit for the effect of the news"));
+        // What counts as the same advice about the coin.
+        for (one, other, same) in [
+            (1.0, 0.34, true),
+            (1.0, 0.1, false),
+            (-0.5, -0.3, true),
+            (-0.5, 0.5, false),
+            (0.1, 0.1, true),
+            (0.1, 0.0, false),
+            (0.1, -0.1, false),
+        ] {
+            let said = |signal: f64| round(1.0, "BTC/USDT", TradeAction::Hold, signal);
+            assert_eq!(said(one).same_advice(&said(other)), same, "{one}, {other}");
+            let elsewhere = round(1.0, "ETH/USDT", TradeAction::Hold, other);
+            assert!(!said(one).same_advice(&elsewhere), "{one}, {other}");
+        }
+    }
 
     fn markout(source: &str, index: usize, age: f64) -> TradeMarkout {
         TradeMarkout {

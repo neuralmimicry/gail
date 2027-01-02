@@ -1198,6 +1198,126 @@ pub(super) mod tests {
         assert_eq!(state.trade_count, 1);
     }
 
+    /// A fill as OctoBot lists it: venue, pair, time, amount and id.
+    fn listed(
+        (exchange, symbol): (&str, &str),
+        ts: f64,
+        amount_usd: f64,
+        id: &str,
+    ) -> ExecutedTrade {
+        ExecutedTrade {
+            ts,
+            exchange: exchange.to_string(),
+            symbol: symbol.to_string(),
+            action: TradeAction::Buy,
+            amount_usd,
+            price: Some(0.1 + 0.2),
+            order_id: Some(id.to_string()),
+            confidence: 0.0,
+            rationale: "imported".to_string(),
+            ai_votes: serde_json::Value::Null,
+            fuzzy_confidence: 0.0,
+            ai_confidence: 0.0,
+            source: TradeRecordSource::OctobotImported,
+            regime_overlay: None,
+            strategy: None,
+        }
+    }
+
+    const PAIR: (&str, &str) = ("venue-a", "AAA/USDT");
+
+    #[test]
+    fn a_fill_that_octobot_lists_again_under_another_id_adds_no_row() {
+        use crate::trading::state::TradingState;
+        let mut state = TradingState::new(100, 100);
+        let own = ExecutedTrade {
+            source: TradeRecordSource::Gail,
+            ..listed(PAIR, 1_000.0, 20.0, "own")
+        };
+        state.record_trade(own);
+        // The same fill in OctoBot's list is a row beside Gail's own, as ever.
+        let mut selling = listed(PAIR, 1_000.0, 20.0, "sale");
+        selling.action = TradeAction::Sell;
+        let fills = [
+            listed(PAIR, 1_000.0, 20.0, "a"),
+            selling,
+            listed(PAIR, 1_000.001, 20.0, "a millisecond later"),
+            listed(PAIR, 1_130.0, 20.0, "the next order"),
+            listed(("venue-b", "AAA/USDT"), 1_000.0, 20.0, "another venue"),
+            listed(("venue-a", "BBB/USDT"), 1_000.0, 20.0, "another pair"),
+            ExecutedTrade {
+                price: Some(0.4),
+                ..listed(PAIR, 1_000.0, 20.0, "another price")
+            },
+        ];
+        assert_eq!(state.import_trade_history(fills.clone()), fills.len());
+        let rows = serde_json::to_value(&state.trade_history).unwrap();
+
+        for start in 0..207 {
+            // OctoBot and Gail start again: new ids, and a state from disk.
+            let saved = serde_json::to_string(&state).unwrap();
+            state = serde_json::from_str(&saved).unwrap();
+            let again = fills.iter().enumerate().map(|(number, fill)| {
+                let mut fill = fill.clone();
+                fill.order_id = Some(format!("{start}-{number}"));
+                fill.exchange = fill.exchange.to_uppercase();
+                fill
+            });
+            assert_eq!(state.import_trade_history(again), 0);
+        }
+        assert_eq!(serde_json::to_value(&state.trade_history).unwrap(), rows);
+
+        // Without a price there is only the id to go by.
+        let unpriced = |id: &str| ExecutedTrade {
+            price: None,
+            ..listed(PAIR, 2_000.0, 20.0, id)
+        };
+        assert_eq!(
+            state.import_trade_history([unpriced("x"), unpriced("y")]),
+            2
+        );
+        assert_eq!(state.import_trade_history([unpriced("x")]), 0);
+    }
+
+    #[test]
+    fn a_fill_that_has_grown_keeps_its_row_and_gets_the_larger_amount() {
+        use crate::trading::state::TradingState;
+        let mut state = TradingState::new(100, 100);
+        let first_part = listed(PAIR, 1_000.0, 9.0, "a");
+        assert_eq!(state.import_trade_history([first_part]), 1);
+        // Two rows that an earlier version added for one fill stay.
+        state.trade_history.extend([
+            listed(PAIR, 2_000.0, 5.0, "b"),
+            listed(PAIR, 2_000.0, 7.0, "c"),
+        ]);
+        let listing = [
+            listed(PAIR, 1_000.0, 100.0, "d"),
+            listed(PAIR, 1_000.0, 40.0, "e"),
+            listed(PAIR, 2_000.0, 6.0, "f"),
+            listed(PAIR, 2_000.0, 8.0, "g"),
+        ];
+        assert_eq!(state.import_trade_history(listing), 0);
+        let rows = |trades: &std::collections::VecDeque<ExecutedTrade>| {
+            trades
+                .iter()
+                .map(|trade| (trade.order_id.clone().unwrap(), trade.amount_usd))
+                .collect::<Vec<_>>()
+        };
+        let expected = [("a", 100.0), ("b", 5.0), ("c", 8.0)];
+        let expected = expected.map(|(id, amount)| (id.to_string(), amount));
+        assert_eq!(rows(&state.trade_history), expected);
+        assert_eq!(rows(&state.recent_trades), expected, "both lists agree");
+
+        // A new fill that one list has twice is one row, too.
+        let twice = [
+            listed(PAIR, 3_000.0, 3.0, "h"),
+            listed(PAIR, 3_000.0, 4.0, "i"),
+        ];
+        assert_eq!(state.import_trade_history(twice), 1);
+        assert_eq!(rows(&state.trade_history)[3..], [("h".to_string(), 4.0)]);
+        assert_eq!(state.trade_count, 0);
+    }
+
     #[test]
     fn state_record_trade_updates_last_trade_at() {
         use crate::trading::state::TradingState;
@@ -1415,6 +1535,72 @@ pub(super) mod tests {
         assert_eq!(s.quant_migration.promoted_at, Some(99_999.0));
         assert_eq!(s.quant_migration.pending.len(), 1);
         assert_eq!(s.quant_migration.pending[0].evaluation_id, "quant-pending");
+    }
+
+    #[tokio::test]
+    async fn the_log_says_when_the_paper_qualification_ends() {
+        let mut config = default_config();
+        config.paper_qualification_min_evaluations = 2;
+        config.paper_qualification_min_validated_intents = 2;
+        config.paper_qualification_validity_seconds = 1_000;
+        for (operator, auto_gate) in [(false, true), (true, false), (false, false)] {
+            config.live_execution_enabled = operator;
+            config.live_execution_auto_gate_enabled = auto_gate;
+            let revision = super::super::paper_decision_fingerprint(
+                crate::build_info::revision(),
+                None,
+                &config,
+            );
+            let policy = super::super::paper_qualification_policy(&config);
+            let state = SharedTradingState::new(100, 50);
+            let evaluate = async |at| {
+                super::super::record_completed_evaluation(&state, &config, None, at, at).await
+            };
+            for at in [0.0, 100.0, 200.0] {
+                evaluate(at).await;
+            }
+            for (key, at) in [("x", 210.0), ("y", 240.0)] {
+                let mut current = state.0.lock().await;
+                let count = current.evaluation_count;
+                let paper = &mut current.paper_qualification;
+                paper.observe_intent(SOURCE_SIGNAL, &revision, key, count, at, policy);
+                assert_eq!(paper.is_qualified(&revision, at, policy), key == "y");
+            }
+            let mut said = Vec::new();
+            for at in (300..=1_500).step_by(100) {
+                let at = f64::from(at);
+                evaluate(at).await;
+                let current = state.0.lock().await;
+                let status = super::super::live_execution_status(&current, &config, None, at);
+                assert_eq!(
+                    status["paper_qualification_ends_soon"],
+                    (1_010.0..=1_240.0).contains(&at),
+                    "{at}"
+                );
+                if at < 1_240.0 {
+                    assert_eq!(status["paper_requalification_seconds"], 230.0);
+                }
+                let warnings = current
+                    .activity_log
+                    .iter()
+                    .filter(|entry| entry.level == "warn")
+                    .collect::<Vec<_>>();
+                if warnings.len() > said.len() {
+                    said.push((at, warnings[warnings.len() - 1].message.clone()));
+                }
+            }
+            if !operator && !auto_gate {
+                assert!(said.is_empty(), "no real order is lost: {said:?}");
+                continue;
+            }
+            let [(soon_at, soon), (ended_at, ended)] = said.as_slice() else {
+                panic!("one line before and one after the end: {said:?}");
+            };
+            assert_eq!((*soon_at, *ended_at), (1_100.0, 1_300.0));
+            assert!(soon.contains("ends in 0.0 h"), "{soon}");
+            assert!(soon.contains("2 evaluations and 2 paper intents"), "{soon}");
+            assert!(ended.contains("has ended"), "{ended}");
+        }
     }
 
     #[tokio::test]
@@ -1711,7 +1897,10 @@ pub(super) mod tests {
                 "paper_qualification": { "build_revision": "revision-a", "started_at": 10.0, "last_observation_at": 11.0,
                                          "qualified_at": 12.0, "evaluation_count_at_start": 5, "observed_evaluations": 8,
                                          "validated_intents": 2, "duplicate_intents_rejected": 1,
-                                         "validated_by_source": { "signal": 2 }, "recent_intents": { "buy:x": 20.0 } },
+                                         "validated_by_source": { "signal": 2 }, "first_intent_at": 10.5,
+                                         "intents_complete_at": 11.5, "unreported_end_at": 9.5, "end_announced": true,
+                                         "recent_intents": { "buy:x": 20.0 } },
+                "evaluation_times": { "completed_at": [10.0, 11.0] },
                 "alpha_sleeves": { "evaluations": 4, "last_evaluated_at": 5.0, "last_recorded_by_sleeve": { "pairs": 1.0 } },
                 "llm_risk_overlay": { "updated_at": 1.0, "expires_at": 2.0, "risk_score": 0.25, "veto": true, "responders": 3 },
                 "regime_overlay": { "assets": { "AAA": { "symbol": "AAA/USDT", "last_switch_at": 4.0 } },
@@ -1815,6 +2004,7 @@ pub(super) mod tests {
         for field in [
             "state_writer",
             "setting_changes",
+            "evaluation_times",
             "risk_gate",
             "evidence",
             "reversal",
@@ -1822,7 +2012,15 @@ pub(super) mod tests {
             state.remove(field);
         }
         if let Some(paper) = state["paper_qualification"].as_object_mut() {
-            paper.remove("validated_by_source");
+            for field in [
+                "validated_by_source",
+                "first_intent_at",
+                "intents_complete_at",
+                "unreported_end_at",
+                "end_announced",
+            ] {
+                paper.remove(field);
+            }
         }
     }
 
@@ -1839,7 +2037,13 @@ pub(super) mod tests {
         state.persist_checked(&path).await.unwrap();
         let saved = saved_state(&path).await;
         let fresh = serde_json::to_value(crate::trading::state::TradingState::new(70, 50)).unwrap();
-        for field in ["risk_gate", "evidence", "reversal", "paper_qualification"] {
+        for field in [
+            "risk_gate",
+            "evidence",
+            "reversal",
+            "paper_qualification",
+            "evaluation_times",
+        ] {
             assert_eq!(saved.get(field), fresh.get(field), "{field}");
         }
         for field in ["paused", "trade_history", "bgb_float", "outcome_ledger"] {
@@ -6701,6 +6905,91 @@ pub(super) mod tests {
             .expect("explicit operator override may repeat a recent fill");
     }
 
+    /// Before an order, Gail looks for an equal one that was filled just now.
+    /// The answer is the same with the rows that an earlier version added for
+    /// repeats and with one row for each fill.
+    #[tokio::test]
+    async fn repeats_of_fills_do_not_change_the_check_before_an_order() {
+        use crate::trading::{claim_execution_intent, execution_intent_key, state::TradingState};
+        let config = TradingConfig {
+            min_trade_interval_seconds: 120,
+            ..TradingConfig::default()
+        };
+        let (logs, trades) = (config.log_ring_size, config.trade_ring_size);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let other = ("venue-a", "BBB/USDT");
+        let bought = |pair, ago: f64| listed(pair, now - ago, 20.0, "purchase");
+        let sold = |pair, ago: f64| ExecutedTrade {
+            action: TradeAction::Sell,
+            ..listed(pair, now - ago, 20.0, "sale")
+        };
+        // The newest fills, and whether a purchase and a sale may follow.
+        let cases = [
+            (vec![], [true, true]),
+            (vec![bought(PAIR, 60.0)], [false, true]),
+            (vec![sold(PAIR, 60.0)], [true, false]),
+            (vec![bought(other, 60.0)], [true, true]),
+            (vec![bought(PAIR, 90.0), sold(other, 30.0)], [false, true]),
+            (vec![bought(PAIR, 200.0)], [true, true]),
+        ];
+        for (newest, expected) in cases {
+            let old = [
+                bought(PAIR, 9_000.0),
+                sold(PAIR, 8_000.0),
+                bought(other, 7_000.0),
+            ];
+            let list = [&old[..], &newest[..]].concat();
+            let mut answers = Vec::new();
+            for repeated in [false, true] {
+                let mut saved = TradingState::new(logs, trades);
+                // One row at each start of OctoBot since the fill.
+                let starts = |fill: &ExecutedTrade| match repeated {
+                    true if fill.ts < now - 1_000.0 => 207,
+                    true => 3,
+                    false => 1,
+                };
+                saved.trade_history = list
+                    .iter()
+                    .flat_map(|fill| {
+                        (0..starts(fill)).map(move |start| ExecutedTrade {
+                            order_id: Some(format!("{start}-{}", fill.ts)),
+                            ..fill.clone()
+                        })
+                    })
+                    .collect();
+                let rows = saved.trade_history.len();
+                assert_eq!(rows > trades, repeated);
+
+                let storage = tempfile::tempdir().unwrap();
+                let path = storage.path().join("state.json");
+                std::fs::write(&path, serde_json::to_string(&saved).unwrap()).unwrap();
+                let state = SharedTradingState::new(logs, trades);
+                state.restore(&path).await;
+                {
+                    let mut current = state.0.lock().await;
+                    assert_eq!(current.import_trade_history(list.clone()), 0);
+                    assert_eq!(current.trade_history.len(), rows);
+                    assert_eq!(current.recent_trades.len(), rows.min(trades));
+                }
+                let mut answer = Vec::new();
+                for side in ["buy", "sell"] {
+                    let key = execution_intent_key(side, PAIR.0, PAIR.1).unwrap();
+                    let claimed = claim_execution_intent(&state, &key, &config, false).await;
+                    if let Err(reason) = &claimed {
+                        assert!(reason.contains("equivalent order filled"), "{reason}");
+                    }
+                    answer.push(claimed.is_ok());
+                }
+                answers.push(answer);
+            }
+            assert_eq!(answers[0], expected, "each fill once: {newest:?}");
+            assert_eq!(answers[1], answers[0], "with repeats: {newest:?}");
+        }
+    }
+
     #[test]
     fn buy_amount_cap_uses_selected_exchange_quote_balance() {
         let portfolio = OctobotPortfolio {
@@ -9709,13 +9998,13 @@ pub(super) mod tests {
         };
         let header_only = crate::trading::refiner::ResearchContext {
             query: "cryptocurrency market sentiment ETH bitget".to_string(),
-            context: "Preferred sites: bloomberg.com\n\
+            notes: "Preferred sites: bloomberg.com\n\
                       Time relevance policy: newest timestamped evidence ranks above older or undated matches.\n\
                       Reference date (UTC): 2026-12-24\n\
                       Timestamp coverage: 0/0 matches carried parseable dates.\n\n"
                 .to_string(),
-            matches: Vec::new(),
             source: "refiner/crypto".to_string(),
+            ..crate::trading::refiner::ResearchContext::default()
         };
         assert!(
             !header_only.is_empty(),
@@ -9738,8 +10027,8 @@ pub(super) mod tests {
                     content: "Crypto Fear & Greed Index for 2026-12-29: 12 of 100 (Extreme Fear)."
                         .to_string(),
                     source: Some("https://alternative.me/crypto/fear-and-greed-index/".to_string()),
-                    citation: None,
                     published_at_unix: Some(1_798_502_400),
+                    ..crate::trading::refiner::RagMatch::default()
                 }],
                 ..header_only.clone()
             };

@@ -716,7 +716,7 @@ impl EffectiveConfig {
     }
 }
 
-fn signal_to_action(signal: f64) -> TradeAction {
+pub(super) fn signal_to_action(signal: f64) -> TradeAction {
     match signal {
         s if s >= 0.65 => TradeAction::StrongBuy,
         s if s >= 0.2 => TradeAction::Buy,

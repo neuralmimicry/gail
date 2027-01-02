@@ -157,6 +157,8 @@ the gate itself, computed as the execution path computes it:
 - `paper_qualified`, `paper_revision_matches` and
   `paper_qualification_expires_at` show the paper evidence for the running
   decision fingerprint;
+- `paper_qualification_ends_soon` says that it ends sooner than a new one may
+  take, which `paper_requalification_seconds` gives as measured;
 - `auto_live_ready`, `operator_permission` and `profitability_qualified` are
   the other inputs.
 

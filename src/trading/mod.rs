@@ -35,11 +35,12 @@ pub mod quantitative;
 pub mod refiner;
 pub mod regime_overlay;
 pub mod regime_tags;
+pub mod research_block;
 pub mod reversal;
-mod review_confirm;
 mod review_worker;
 pub mod risk_gate;
 mod sale_size;
+pub mod second_round;
 pub mod setting_overrides;
 pub mod slippage;
 pub mod state;
@@ -93,7 +94,7 @@ use octobot::{
     VenueMinimumRejection,
 };
 use outcomes::{ExecutionPath, TradeMarkout};
-use qualification::PaperQualificationPolicy;
+use qualification::{PaperQualificationPolicy, QualificationNotice};
 use quant::{QuantMode, evaluate_symbol as evaluate_quant_symbol, evaluate_universe};
 use quantitative::backtest::NativeBacktestReport;
 use quantitative::regime::OverlayActionKind;
@@ -637,11 +638,24 @@ async fn run_evaluation_loop(
         advised_markets,
         shutdown.clone(),
     );
+    let services = LoopServices {
+        octobot,
+        venue_tickers,
+        venue_assets,
+        venue_candles,
+        refiner,
+        fuzzy_engine: Arc::new(fuzzy_engine),
+        advisor,
+        decision_engine: Arc::new(decision_engine),
+        market_data_lake,
+    };
+    let octobot = &services.octobot;
+    let market_data_lake = services.market_data_lake.as_ref();
     let mut maintenance_review = review_worker::ReadOnlyReview::new();
-    let mut last_discovery_ts: f64 = 0.0;
-    let mut last_pruning_ts: f64 = 0.0;
-    let mut last_overlay_review_ts: f64 = 0.0;
-    let mut last_review_was_overlay_only = false;
+    let mut review_schedule = ReviewSchedule::default();
+    // At most one candidate waits for the second answer of the advisors. It
+    // waits beside the loop, which goes on with the orders of the trend rule.
+    let mut second_rounds = second_round::SecondRounds::new();
     info!(
         interval_seconds = config.evaluation_interval_seconds,
         backtesting_enabled = config.backtesting_enabled,
@@ -649,7 +663,7 @@ async fn run_evaluation_loop(
     );
 
     loop {
-        let should_evaluate = tokio::select! {
+        let wake = tokio::select! {
             biased;
             _ = shutdown.changed() => {
                 if let Some(task) = primary_advisory_task.take() {
@@ -659,228 +673,155 @@ async fn run_evaluation_loop(
                 state.persist(&data_path).await;
                 break;
             }
-            result = maintenance_review.wait_ready() => {
-                let services = MaintenanceServices {
-                    octobot: &octobot,
-                    venue_tickers: &venue_tickers,
-                    venue_assets: &venue_assets,
-                    venue_candles: &venue_candles,
-                    refiner: &refiner,
-                    fuzzy_engine: &fuzzy_engine,
-                    advisor: &advisor,
-                    decision_engine: &decision_engine,
-                    market_data_lake: market_data_lake.as_ref(),
-                };
-                complete_maintenance_review(result, &config, &state, services).await;
-                state.persist(&data_path).await;
-                false
-            }
-            Some(()) = evaluation_rx.recv() => true,
-            _ = tick.tick() => true,
+            finished = second_rounds.wait_ready() => LoopWake::SecondRound(Box::new(finished)),
+            result = maintenance_review.wait_ready() => LoopWake::Review(result),
+            Some(()) = evaluation_rx.recv() => LoopWake::Evaluation,
+            _ = tick.tick() => LoopWake::Evaluation,
         };
-        if should_evaluate {
-            if now_ts() - last_trade_history_sync_ts
-                >= config.trade_history_sync_interval_seconds as f64
-            {
-                match sync_octobot_trade_history(&state, &octobot, &data_path).await {
-                    Ok((fetched, imported, total)) => {
-                        info!(
-                            fetched,
-                            imported, total, "trading: refreshed complete OctoBot trade history"
-                        );
-                    }
-                    Err(err) => {
-                        warn!("trading: OctoBot trade-history refresh failed: {err}");
-                    }
-                }
-                last_trade_history_sync_ts = now_ts();
-            }
-            if datalake_bootstrap_task
-                .as_ref()
-                .is_some_and(JoinHandle::is_finished)
-            {
-                let task = datalake_bootstrap_task
-                    .take()
-                    .expect("finished bootstrap task must be present");
-                match task.await {
-                    Ok((reason, true)) => {
-                        info!(reason = %reason, "trading: market datalake bootstrap completed");
-                    }
-                    Ok((reason, false)) => {
-                        pending_datalake_bootstrap_reason = Some(reason);
-                    }
-                    Err(error) => {
-                        warn!(error = %error, "trading: market datalake bootstrap task failed");
-                        pending_datalake_bootstrap_reason =
-                            Some("bootstrap task failed and requires retry".to_string());
-                    }
-                }
-            }
-            if datalake_bootstrap_task.is_none()
-                && let Some(reason) = pending_datalake_bootstrap_reason.clone()
-                && let Some(lake) = market_data_lake.as_ref()
-                && now_ts() - last_datalake_bootstrap_attempt_ts
-                    >= config.market_datalake_bootstrap_retry_seconds as f64
-            {
-                datalake_bootstrap_task = Some(spawn_market_datalake_bootstrap(
-                    config.clone(),
-                    state.clone(),
-                    octobot.clone(),
-                    lake.clone(),
-                    reason,
-                ));
-                last_datalake_bootstrap_attempt_ts = now_ts();
-                pending_datalake_bootstrap_reason = None;
-            }
-            let paused = {
-                let s = state.0.lock().await;
-                s.paused
-            };
-            if paused {
-                debug!("trading: evaluation skipped — bridge is paused");
-                continue;
-            }
-            {
-                run_single_evaluation(
-                    &config,
-                    &state,
-                    EvaluationServices {
-                        octobot: &octobot,
-                        venue_tickers: &venue_tickers,
-                        venue_assets: &venue_assets,
-                        venue_candles: &venue_candles,
-                        refiner: &refiner,
-                        fuzzy_engine: &fuzzy_engine,
-                        advisor: &advisor,
-                        decision_engine: &decision_engine,
-                        market_data_lake: market_data_lake.as_ref(),
-                        data_path: &data_path,
-                        primary_advisory_task: &mut primary_advisory_task,
-                    },
-                )
-                .await;
-                {
-                    let mut current = state.0.lock().await;
-                    current.exchange_circuit = octobot.exchange_circuit_snapshot().await;
-                }
-                // The evaluation snapshot is durable before slower maintenance
-                // cycles begin. Individual filled orders also persist eagerly.
+        match wake {
+            LoopWake::SecondRound(finished) => {
+                second_round::complete(*finished, &config, &state, services.borrowed()).await;
                 state.persist(&data_path).await;
-                evidence::refresh_if_due(&config, &state, &data_path).await;
-
-                // Provider-heavy maintenance returns plans to this single
-                // execution owner. It cannot queue unbounded work or race the
-                // primary evaluator's order submissions and position limits.
-                if !maintenance_review.is_pending() {
-                    let now = now_ts();
-                    let discovery_due = config.token_discovery_enabled
-                        && now - last_discovery_ts
-                            >= config.token_discovery_interval_seconds as f64;
-                    let pruning_due = config.portfolio_pruning_enabled
-                        && now - last_pruning_ts
-                            >= config.portfolio_pruning_interval_seconds as f64;
-                    // Oldest due review wins, so neither kind monopolises the
-                    // single worker when both intervals have elapsed.
-                    let signal_review = MaintenanceKind::Pruning {
-                        signal_review: true,
-                    };
-                    let kind = match (discovery_due, pruning_due) {
-                        (true, true) if last_pruning_ts < last_discovery_ts => Some(signal_review),
-                        (true, _) => Some(MaintenanceKind::Discovery),
-                        (_, true) => Some(signal_review),
-                        _ => None,
-                    };
-                    // A staged regime-overlay order needs no advisory round, so
-                    // it runs alone and finishes in seconds. It alternates with
-                    // a due signal review, so neither can starve the other.
-                    let overlay_due = now - last_overlay_review_ts
-                        >= REGIME_OVERLAY_MIN_REVIEW_SPACING_SECONDS
-                        && regime_overlay::actions_pending(&config, &state).await;
-                    let kind = if overlay_due && (kind.is_none() || !last_review_was_overlay_only) {
-                        Some(MaintenanceKind::Pruning {
-                            signal_review: false,
-                        })
-                    } else {
-                        kind
-                    };
-                    if let Some(kind) = kind {
-                        state
-                            .log_info(
-                                "maintenance",
-                                format!("Starting independent read-only {kind:?} review"),
-                            )
-                            .await;
-                        match kind {
-                            MaintenanceKind::Discovery => last_discovery_ts = now,
-                            MaintenanceKind::Pruning {
-                                signal_review: true,
-                            } => last_pruning_ts = now,
-                            MaintenanceKind::Pruning {
-                                signal_review: false,
-                            } => last_overlay_review_ts = now,
-                        }
-                        last_review_was_overlay_only = matches!(
-                            kind,
-                            MaintenanceKind::Pruning {
-                                signal_review: false
-                            }
-                        );
-                        let config = config.clone();
-                        let state = state.clone();
-                        let octobot = octobot.clone();
-                        let venue_tickers = venue_tickers.clone();
-                        let venue_assets = venue_assets.clone();
-                        let venue_candles = venue_candles.clone();
-                        let refiner = refiner.clone();
-                        let advisor = advisor.clone();
-                        let lake = market_data_lake.clone();
-                        maintenance_review.start(async move {
-                            let fuzzy = FuzzyEngine::new();
-                            let engine = DecisionEngine::new(config.fuzzy_weight);
-                            let fingerprint = advisor.qualification_fingerprint();
-                            let services = MaintenanceServices {
-                                octobot: &octobot,
-                                venue_tickers: &venue_tickers,
-                                venue_assets: &venue_assets,
-                                venue_candles: &venue_candles,
-                                refiner: &refiner,
-                                fuzzy_engine: &fuzzy,
-                                advisor: &advisor,
-                                decision_engine: &engine,
-                                market_data_lake: lake.as_ref(),
-                            };
-                            let decisions = match kind {
-                                MaintenanceKind::Discovery => {
-                                    plan_non_portfolio_discovery_cycle(&config, &state, services)
-                                        .await
-                                        .into_iter()
-                                        .collect()
-                                }
-                                MaintenanceKind::Pruning { signal_review } => {
-                                    plan_portfolio_pruning_cycle(
-                                        &config,
-                                        &state,
-                                        services,
-                                        signal_review,
-                                    )
-                                    .await
-                                }
-                            };
-                            MaintenanceReviewResult {
-                                kind,
-                                decisions,
-                                model_fingerprint: fingerprint,
-                            }
-                        });
-                    }
+                // A review that is due may have waited for this round.
+                if !state.0.lock().await.paused {
+                    start_due_review(
+                        &mut review_schedule,
+                        &mut maintenance_review,
+                        second_rounds.is_pending(),
+                        &config,
+                        &state,
+                        &services,
+                    )
+                    .await;
                 }
             }
-            state.persist(&data_path).await;
+            LoopWake::Review(result) => {
+                let candidates =
+                    complete_maintenance_review(result, &config, &state, services.borrowed()).await;
+                for candidate in candidates {
+                    second_rounds
+                        .offer(candidate, &config, &state, &services)
+                        .await;
+                }
+                state.persist(&data_path).await;
+            }
+            LoopWake::Evaluation => {
+                if now_ts() - last_trade_history_sync_ts
+                    >= config.trade_history_sync_interval_seconds as f64
+                {
+                    match sync_octobot_trade_history(&state, octobot, &data_path).await {
+                        Ok((fetched, imported, total)) => {
+                            info!(
+                                fetched,
+                                imported,
+                                total,
+                                "trading: refreshed complete OctoBot trade history"
+                            );
+                        }
+                        Err(err) => {
+                            warn!("trading: OctoBot trade-history refresh failed: {err}");
+                        }
+                    }
+                    last_trade_history_sync_ts = now_ts();
+                }
+                if datalake_bootstrap_task
+                    .as_ref()
+                    .is_some_and(JoinHandle::is_finished)
+                {
+                    let task = datalake_bootstrap_task
+                        .take()
+                        .expect("finished bootstrap task must be present");
+                    match task.await {
+                        Ok((reason, true)) => {
+                            info!(reason = %reason, "trading: market datalake bootstrap completed");
+                        }
+                        Ok((reason, false)) => {
+                            pending_datalake_bootstrap_reason = Some(reason);
+                        }
+                        Err(error) => {
+                            warn!(error = %error, "trading: market datalake bootstrap task failed");
+                            pending_datalake_bootstrap_reason =
+                                Some("bootstrap task failed and requires retry".to_string());
+                        }
+                    }
+                }
+                if datalake_bootstrap_task.is_none()
+                    && let Some(reason) = pending_datalake_bootstrap_reason.clone()
+                    && let Some(lake) = market_data_lake
+                    && now_ts() - last_datalake_bootstrap_attempt_ts
+                        >= config.market_datalake_bootstrap_retry_seconds as f64
+                {
+                    datalake_bootstrap_task = Some(spawn_market_datalake_bootstrap(
+                        config.clone(),
+                        state.clone(),
+                        octobot.clone(),
+                        lake.clone(),
+                        reason,
+                    ));
+                    last_datalake_bootstrap_attempt_ts = now_ts();
+                    pending_datalake_bootstrap_reason = None;
+                }
+                let paused = {
+                    let s = state.0.lock().await;
+                    s.paused
+                };
+                if paused {
+                    debug!("trading: evaluation skipped — bridge is paused");
+                    continue;
+                }
+                {
+                    second_rounds.lapse(&state).await;
+                    let candidate = run_single_evaluation(
+                        &config,
+                        &state,
+                        EvaluationServices {
+                            services: services.borrowed(),
+                            data_path: &data_path,
+                            primary_advisory_task: &mut primary_advisory_task,
+                        },
+                    )
+                    .await;
+                    if let Some(candidate) = candidate {
+                        second_rounds
+                            .offer(candidate, &config, &state, &services)
+                            .await;
+                    }
+                    {
+                        let mut current = state.0.lock().await;
+                        current.exchange_circuit = octobot.exchange_circuit_snapshot().await;
+                    }
+                    // The evaluation snapshot is durable before slower maintenance
+                    // cycles begin. Individual filled orders also persist eagerly.
+                    state.persist(&data_path).await;
+                    evidence::refresh_if_due(&config, &state, &data_path).await;
+
+                    // Provider-heavy maintenance returns plans to this single
+                    // execution owner. It cannot queue unbounded work or race the
+                    // primary evaluator's order submissions and position limits.
+                    start_due_review(
+                        &mut review_schedule,
+                        &mut maintenance_review,
+                        second_rounds.is_pending(),
+                        &config,
+                        &state,
+                        &services,
+                    )
+                    .await;
+                }
+                state.persist(&data_path).await;
+            }
         }
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// What the evaluation loop does next.
+enum LoopWake {
+    Evaluation,
+    SecondRound(Box<second_round::Finished>),
+    Review(Result<MaintenanceReviewResult, tokio::task::JoinError>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MaintenanceKind {
     Discovery,
     /// `signal_review: false` stages regime-overlay orders only, without the
@@ -888,6 +829,122 @@ enum MaintenanceKind {
     Pruning {
         signal_review: bool,
     },
+}
+
+const SIGNAL_REVIEW: MaintenanceKind = MaintenanceKind::Pruning {
+    signal_review: true,
+};
+const OVERLAY_REVIEW: MaintenanceKind = MaintenanceKind::Pruning {
+    signal_review: false,
+};
+
+/// When each kind of review last started.
+#[derive(Debug, Default)]
+struct ReviewSchedule {
+    last_discovery_ts: f64,
+    last_pruning_ts: f64,
+    last_overlay_review_ts: f64,
+    last_review_was_overlay_only: bool,
+}
+
+impl ReviewSchedule {
+    /// The review to start at `now`. `advisors_busy`: a second round runs, and
+    /// a review that asks the advisors waits for it. `overlay_pending`: the
+    /// trend rule has an order to place, which needs no advisor.
+    fn next(
+        &self,
+        config: &TradingConfig,
+        now: f64,
+        advisors_busy: bool,
+        overlay_pending: bool,
+    ) -> Option<MaintenanceKind> {
+        let discovery_due = !advisors_busy
+            && config.token_discovery_enabled
+            && now - self.last_discovery_ts >= config.token_discovery_interval_seconds as f64;
+        let pruning_due = !advisors_busy
+            && config.portfolio_pruning_enabled
+            && now - self.last_pruning_ts >= config.portfolio_pruning_interval_seconds as f64;
+        // Oldest due review wins, so neither kind monopolises the
+        // single worker when both intervals have elapsed.
+        let kind = match (discovery_due, pruning_due) {
+            (true, true) if self.last_pruning_ts < self.last_discovery_ts => Some(SIGNAL_REVIEW),
+            (true, _) => Some(MaintenanceKind::Discovery),
+            (_, true) => Some(SIGNAL_REVIEW),
+            _ => None,
+        };
+        // A staged regime-overlay order needs no advisory round, so
+        // it runs alone and finishes in seconds. It alternates with
+        // a due signal review, so neither can starve the other.
+        let overlay_due = overlay_pending
+            && now - self.last_overlay_review_ts >= REGIME_OVERLAY_MIN_REVIEW_SPACING_SECONDS;
+        if overlay_due && (kind.is_none() || !self.last_review_was_overlay_only) {
+            Some(OVERLAY_REVIEW)
+        } else {
+            kind
+        }
+    }
+
+    fn started(&mut self, kind: MaintenanceKind, now: f64) {
+        match kind {
+            MaintenanceKind::Discovery => self.last_discovery_ts = now,
+            SIGNAL_REVIEW => self.last_pruning_ts = now,
+            OVERLAY_REVIEW => self.last_overlay_review_ts = now,
+        }
+        self.last_review_was_overlay_only = kind == OVERLAY_REVIEW;
+    }
+}
+
+/// Start the review that is due, unless one runs already.
+///
+/// Provider-heavy maintenance returns plans to the single execution owner. It
+/// cannot queue unbounded work or race the primary evaluator's order
+/// submissions and position limits.
+async fn start_due_review(
+    schedule: &mut ReviewSchedule,
+    worker: &mut review_worker::ReadOnlyReview<MaintenanceReviewResult>,
+    advisors_busy: bool,
+    config: &Arc<TradingConfig>,
+    state: &SharedTradingState,
+    services: &LoopServices,
+) {
+    if worker.is_pending() {
+        return;
+    }
+    let now = now_ts();
+    let overlay_pending = regime_overlay::actions_pending(config, state).await;
+    let Some(kind) = schedule.next(config, now, advisors_busy, overlay_pending) else {
+        return;
+    };
+    state
+        .log_info(
+            "maintenance",
+            format!("Starting independent read-only {kind:?} review"),
+        )
+        .await;
+    schedule.started(kind, now);
+    let config = config.clone();
+    let state = state.clone();
+    let services = services.clone();
+    worker.start(async move {
+        let model_fingerprint = services.advisor.qualification_fingerprint();
+        let services = services.borrowed();
+        let decisions = match kind {
+            MaintenanceKind::Discovery => {
+                plan_non_portfolio_discovery_cycle(&config, &state, services)
+                    .await
+                    .into_iter()
+                    .collect()
+            }
+            MaintenanceKind::Pruning { signal_review } => {
+                plan_portfolio_pruning_cycle(&config, &state, services, signal_review).await
+            }
+        };
+        MaintenanceReviewResult {
+            kind,
+            decisions,
+            model_fingerprint,
+        }
+    });
 }
 
 /// Least time between two overlay-only reviews. Staged overlay orders are at
@@ -904,16 +961,18 @@ struct MaintenanceReviewResult {
 /// A completed read-only plan wakes the existing execution owner immediately.
 ///
 /// Trend overlay orders need no advice and go to execution as planned. A coin
-/// chosen by its advisory score is looked at again first (`review_confirm`).
+/// chosen by its advisory score is only a candidate, returned for its second
+/// round (`second_round`).
 async fn complete_maintenance_review(
     result: Result<MaintenanceReviewResult, tokio::task::JoinError>,
     config: &TradingConfig,
     state: &SharedTradingState,
     services: MaintenanceServices<'_>,
-) {
+) -> Vec<second_round::Candidate> {
     let MaintenanceServices {
         octobot, advisor, ..
     } = services;
+    let mut candidates = Vec::new();
     match result {
         Ok(MaintenanceReviewResult {
             kind,
@@ -950,44 +1009,11 @@ async fn complete_maintenance_review(
                     .await;
                     continue;
                 }
-                let mut confirmed =
-                    review_confirm::confirm(config, state, services, decision).await;
-                // The fresh round took time: ask again.
-                if confirmed.is_ok()
-                    && let Some(reason) = stopped().await
-                {
-                    confirmed = Err(format!("stopped during the fresh round: {reason}"));
-                }
-                match confirmed {
-                    Ok(confirmed) => {
-                        execute_with_gate_record(
-                            octobot,
-                            &confirmed.decision,
-                            state,
-                            config,
-                            model_fingerprint.as_deref(),
-                            &confirmed.gate,
-                        )
-                        .await;
-                    }
-                    Err(reason) => {
-                        state
-                            .log(
-                                "info",
-                                "maintenance",
-                                format!(
-                                    "{kind:?} choice {:?} {}/{} dropped: {reason}",
-                                    decision.action, decision.exchange, decision.symbol
-                                ),
-                                json!({
-                                    "exchange": decision.exchange,
-                                    "symbol": decision.symbol,
-                                    "reason": reason,
-                                    "review_choice_age_seconds": now_ts() - decision.created_at,
-                                }),
-                            )
-                            .await;
-                    }
+                let candidate =
+                    second_round::Candidate::chosen_by_review(kind, decision, &model_fingerprint);
+                if let Some(candidate) = candidate {
+                    second_round::note_advised(state, &candidate).await;
+                    candidates.push(candidate);
                 }
             }
         }
@@ -1000,6 +1026,7 @@ async fn complete_maintenance_review(
                 .await;
         }
     }
+    candidates
 }
 
 /// Why a review's plan may no longer lead to orders. A pending override belongs
@@ -1091,34 +1118,31 @@ fn native_backtest_summary(
 // ---------------------------------------------------------------------------
 
 struct EvaluationServices<'a> {
-    octobot: &'a OctobotClient,
-    venue_tickers: &'a VenueTickerClient,
-    venue_assets: &'a VenueAssetClient,
-    venue_candles: &'a VenueCandleClient,
-    refiner: &'a RefinerClient,
-    fuzzy_engine: &'a FuzzyEngine,
-    advisor: &'a TradingAdvisor,
-    decision_engine: &'a DecisionEngine,
-    market_data_lake: Option<&'a MarketDataLake>,
+    services: MaintenanceServices<'a>,
     data_path: &'a PathBuf,
     primary_advisory_task: &'a mut Option<JoinHandle<()>>,
 }
 
+/// One evaluation. What the advisors want to trade is returned as a candidate
+/// for the second round; orders that need no advice are placed here.
 async fn run_single_evaluation(
     config: &TradingConfig,
     state: &SharedTradingState,
     services: EvaluationServices<'_>,
-) {
+) -> Option<second_round::Candidate> {
     let EvaluationServices {
-        octobot,
-        venue_tickers,
-        venue_assets,
-        venue_candles,
-        refiner,
-        fuzzy_engine,
-        advisor,
-        decision_engine,
-        market_data_lake,
+        services:
+            MaintenanceServices {
+                octobot,
+                venue_tickers,
+                venue_assets,
+                venue_candles,
+                refiner,
+                fuzzy_engine,
+                advisor,
+                decision_engine,
+                market_data_lake,
+            },
         data_path,
         primary_advisory_task,
     } = services;
@@ -1166,7 +1190,7 @@ async fn run_single_evaluation(
                 "No fresh market data available; skipping advisory and execution cycle",
             )
             .await;
-        return;
+        return None;
     }
     resolve_trade_markouts(state, &market_snapshots, config).await;
     let historical_features = if let Some(lake) = market_data_lake {
@@ -1219,12 +1243,9 @@ async fn run_single_evaluation(
                 }),
             )
             .await;
-        return;
+        return None;
     }
-    let quant_primary = {
-        let current = state.0.lock().await;
-        config.quant_shadow_enabled && current.quant_migration.is_primary()
-    };
+    let quant_primary = quant_leads(config, state).await;
     if !quant_primary && let Some(task) = primary_advisory_task.take() {
         task.abort();
     }
@@ -1287,7 +1308,9 @@ async fn run_single_evaluation(
             &current.regime_overlay,
             now,
         );
-        tags.observe_research(&research.context, now);
+        // Only the text Refiner itself puts first: any other text could
+        // carry the same words with a value of its own.
+        tags.observe_research(research.pinned_text(), now);
         current.evidence.regime_tags = tags.clone();
         tags
     };
@@ -1504,29 +1527,10 @@ async fn run_single_evaluation(
     // An adviser may still name an excluded asset (from its own knowledge,
     // since the prompt no longer lists one). Its buy then carries no buy
     // pressure and cannot lock the decision market.
-    let (llm_consensus, rejected_advisory_targets) = match llm_consensus {
-        Some(consensus) => {
-            let (consensus, rejected) =
-                advisor::neutralise_excluded_buy_targets(consensus, |target| {
-                    asset_exclusions.target_block_reason(target)
-                });
-            (Some(consensus), rejected)
-        }
-        None => (None, Vec::new()),
+    let llm_consensus = match llm_consensus {
+        Some(round) => Some(without_excluded_buys(state, &asset_exclusions, round).await),
+        None => None,
     };
-    if !rejected_advisory_targets.is_empty() {
-        state
-            .log(
-                "warn",
-                "decision",
-                format!(
-                    "Rejected {} adviser buy recommendation(s) naming an asset Gail must not buy",
-                    rejected_advisory_targets.len()
-                ),
-                json!({ "rejected_targets": rejected_advisory_targets }),
-            )
-            .await;
-    }
     match sleeve_result {
         Ok(next_state) => {
             let actionable = next_state
@@ -1613,60 +1617,30 @@ async fn run_single_evaluation(
     );
 
     let effective_trade_floor = effective_micro_trade_floor_usd(state, config).await;
-    let target_selection = if quant_primary {
-        select_quant_primary_market(
-            &market_snapshots,
-            &quant_signal,
-            &portfolio,
-            effective_trade_floor,
-        )
-    } else {
-        choose_decision_market_candidate_with_regime_and_history(
-            &market_snapshots,
-            &consensus,
-            research_snapshot.as_ref(),
-            &portfolio,
-            effective_trade_floor,
-            &market_regime,
-            &historical_features,
-        )
+    let markets = RoundMarkets {
+        snapshots: &market_snapshots,
+        features: &historical_features,
+        regime: &market_regime,
+        best_ranked: research_snapshot.as_ref(),
+        portfolio: &portfolio,
+        regime_tags: &regime_tags,
+        trade_floor_usd: effective_trade_floor,
     };
-    // From here on only the advice about the chosen coin counts: towards the
-    // risk gate, the rules and every limit of the decision.
     let round_consensus = consensus;
-    let (consensus, advice_for_other_coins) = match target_selection.snapshot.as_ref() {
-        Some(target) if !quant_primary => {
-            advisor::advice_for_coin(&round_consensus, |hint| names_coin(hint, &target.symbol))
-        }
-        _ => (round_consensus.clone(), 0),
-    };
-    if advice_for_other_coins > 0
-        && let Some(target) = target_selection.snapshot.as_ref()
-    {
-        state
-            .log_info(
-                "decision",
-                format!(
-                    "{advice_for_other_coins} recommendation(s) do not count towards {}/{}: no advisor may move a coin it did not name (they said {})",
-                    target.exchange,
-                    target.symbol,
-                    advised_trades(&round_consensus)
-                ),
-            )
-            .await;
-    }
-    let risk_verdict = judge_advisor_risk(
+    let WeighedRound {
+        target: target_selection,
+        consensus,
+        advice_for_other_coins,
+        risk: risk_verdict,
+        blocked: execution_gate_reason,
+    } = weigh_round(
         config,
         state,
-        &consensus,
-        target_selection.snapshot.as_ref(),
-        &historical_features,
-        &regime_tags,
-        &portfolio,
-        quant_primary,
+        &round_consensus,
+        markets,
+        quant_primary.then_some(&quant_signal),
     )
     .await;
-    let execution_gate_reason = degraded_live_execution_reason(&consensus, config, &risk_verdict);
     record_quant_evaluation(
         state,
         &quant_signal,
@@ -1967,7 +1941,8 @@ async fn run_single_evaluation(
         )
         .await;
 
-    // --- 6. Execute ranked actionable decisions ---
+    // --- 6. Order, or name a candidate for the second round ---
+    let mut candidate = None;
     if let Some((operator_override, decision)) = attempted_override.as_ref() {
         // An override replaces this cycle's decisions; it is attempted once
         // (including Hold and Cancel) and then cleared.
@@ -1993,9 +1968,24 @@ async fn run_single_evaluation(
             let gate = GateRecord::new(&risk_verdict, blocked);
             // A coin the regime overlay has never tracked is checked before
             // it is bought; a tracked `off` coin is also refused at execution.
-            if let Some(reason) =
-                regime_overlay::buy_block_reason(config, state, venue_candles, decision).await
-            {
+            let trend_blocks =
+                regime_overlay::buy_block_reason(config, state, venue_candles, decision).await;
+            let advised = if quant_primary {
+                None
+            } else {
+                let asked_about =
+                    advisor.markets_to_ask(&market_snapshots, &historical_features, &portfolio);
+                second_round::Candidate::from_evaluation(
+                    decision,
+                    &asked_about,
+                    gate.blocked.clone(),
+                    advisor.qualification_fingerprint(),
+                )
+            };
+            if let Some(advised) = &advised {
+                second_round::note_advised(state, advised).await;
+            }
+            if let Some(reason) = trend_blocks {
                 state
                     .log_skip(
                         "info",
@@ -2009,6 +1999,12 @@ async fn run_single_evaluation(
                     )
                     .await;
                 continue;
+            }
+            // The answers so far only name a coin and a side. Nothing is
+            // ordered, not even on paper, before the second round.
+            if advised.is_some() {
+                candidate = advised;
+                break;
             }
             let elm_fingerprint = advisor.qualification_fingerprint();
             execute_with_gate_record(
@@ -2037,6 +2033,7 @@ async fn run_single_evaluation(
         "trading: evaluation cycle complete in {:.1}ms",
         (now_ts() - eval_start) * 1000.0
     );
+    candidate
 }
 
 /// Advance the lifetime evaluation counter and the running build's paper
@@ -2075,6 +2072,54 @@ async fn record_completed_evaluation(
                 "min_validated_intents": policy.min_validated_intents,
             }),
         );
+    }
+    let current = &mut *current;
+    current.evaluation_times.record(completed_at, policy);
+    // Without real orders nothing is lost when the qualification ends.
+    if !config.live_execution_enabled && !config.live_execution_auto_gate_enabled {
+        return;
+    }
+    let notice = current.paper_qualification.take_notice(
+        &build_revision,
+        &current.evaluation_times,
+        completed_at,
+        policy,
+    );
+    if let Some(notice) = notice {
+        let (line, context) = qualification_notice_text(notice, completed_at, policy);
+        warn!("trading: {line}");
+        current.log("warn", "paper", line, context);
+    }
+}
+
+fn qualification_notice_text(
+    notice: QualificationNotice,
+    now: f64,
+    policy: PaperQualificationPolicy,
+) -> (String, serde_json::Value) {
+    let needs = format!(
+        "a new one needs {} evaluations and {} paper intents, and paper intents come only with a signal",
+        policy.min_evaluations, policy.min_validated_intents
+    );
+    match notice {
+        QualificationNotice::EndsSoon {
+            ends_at,
+            requalification_seconds,
+        } => (
+            format!(
+                "The paper qualification ends in {:.1} h and real orders stop, sales included; {needs}. Once a signal is there it takes up to {:.1} h",
+                (ends_at - now) / 3_600.0,
+                requalification_seconds / 3_600.0
+            ),
+            json!({
+                "ends_at": ends_at,
+                "requalification_seconds": requalification_seconds,
+            }),
+        ),
+        QualificationNotice::Ended { ended_at } => (
+            format!("The paper qualification has ended. No real orders, sales included: {needs}"),
+            json!({ "ended_at": ended_at }),
+        ),
     }
 }
 
@@ -2555,7 +2600,7 @@ struct EvaluatedSymbol {
     decision: TradeDecision,
     scorecard: SymbolScorecard,
     /// What the advisor gates say about this round. A review only ranks; the
-    /// fresh look at its choice (`review_confirm`) is held to them.
+    /// second round about its choice (`second_round`) is held to them.
     gate: GateRecord,
 }
 
@@ -2566,6 +2611,127 @@ struct DecisionCandidate {
     composite_score: f64,
     composite_score_reason: String,
     market_opportunity_score: f64,
+}
+
+/// `round` with every recommendation to buy an asset Gail must not buy turned
+/// into a hold.
+async fn without_excluded_buys(
+    state: &SharedTradingState,
+    exclusions: &AssetExclusions,
+    round: advisor::AiConsensus,
+) -> advisor::AiConsensus {
+    let (round, rejected) = advisor::neutralise_excluded_buy_targets(round, |target| {
+        exclusions.target_block_reason(target)
+    });
+    if !rejected.is_empty() {
+        state
+            .log(
+                "warn",
+                "decision",
+                format!(
+                    "Rejected {} adviser buy recommendation(s) naming an asset Gail must not buy",
+                    rejected.len()
+                ),
+                json!({ "rejected_targets": rejected }),
+            )
+            .await;
+    }
+    round
+}
+
+/// What a round of advice about the whole market is weighed on.
+#[derive(Clone, Copy)]
+struct RoundMarkets<'a> {
+    snapshots: &'a [MarketSnapshot],
+    features: &'a HashMap<String, MarketHistoricalFeatures>,
+    regime: &'a MarketRegimeContagion,
+    /// The market Gail ranks first by itself.
+    best_ranked: Option<&'a MarketSnapshot>,
+    portfolio: &'a OctobotPortfolio,
+    regime_tags: &'a RegimeTags,
+    trade_floor_usd: f64,
+}
+
+/// A round of advice, and the one market it is used for.
+struct WeighedRound {
+    target: DecisionMarketSelection,
+    /// The advice about that market's coin only.
+    consensus: advisor::AiConsensus,
+    advice_for_other_coins: usize,
+    risk: GateVerdict,
+    /// Why the advisor gates stop an order of this round.
+    blocked: Option<String>,
+}
+
+/// Choose the market a round is about and judge the advice for it. The first
+/// and the second round before an order go through here alike. `quant_signal`:
+/// the quant strategy leads, and no advisor does.
+async fn weigh_round(
+    config: &TradingConfig,
+    state: &SharedTradingState,
+    round: &advisor::AiConsensus,
+    markets: RoundMarkets<'_>,
+    quant_signal: Option<&quant::QuantSignal>,
+) -> WeighedRound {
+    let target = match quant_signal {
+        Some(signal) => select_quant_primary_market(
+            markets.snapshots,
+            signal,
+            markets.portfolio,
+            markets.trade_floor_usd,
+        ),
+        None => choose_decision_market_candidate_with_regime_and_history(
+            markets.snapshots,
+            round,
+            markets.best_ranked,
+            markets.portfolio,
+            markets.trade_floor_usd,
+            markets.regime,
+            markets.features,
+        ),
+    };
+    // From here on only the advice about the chosen coin counts: towards the
+    // risk gate, the rules and every limit of the decision.
+    let (consensus, advice_for_other_coins) = match target.snapshot.as_ref() {
+        Some(market) if quant_signal.is_none() => {
+            advisor::advice_for_coin(round, |hint| names_coin(hint, &market.symbol))
+        }
+        _ => (round.clone(), 0),
+    };
+    if advice_for_other_coins > 0
+        && let Some(market) = target.snapshot.as_ref()
+    {
+        state
+            .log_info(
+                "decision",
+                format!(
+                    "{advice_for_other_coins} recommendation(s) do not count towards {}/{}: no advisor may move a coin it did not name (they said {})",
+                    market.exchange,
+                    market.symbol,
+                    advised_trades(round)
+                ),
+            )
+            .await;
+    }
+    let risk = judge_advisor_risk(
+        config,
+        state,
+        &consensus,
+        target.snapshot.as_ref(),
+        markets.features,
+        markets.regime_tags,
+        markets.portfolio,
+        quant_signal.is_some(),
+    )
+    .await;
+    let blocked = degraded_live_execution_reason(&consensus, config, &risk);
+    WeighedRound {
+        target,
+        consensus,
+        advice_for_other_coins,
+        risk,
+        blocked,
+    }
 }
 
 /// The evaluation loop's decision for its target market, and the reason when
@@ -2589,7 +2755,29 @@ fn decide_for_target(
     config: &TradingConfig,
     quant_primary: bool,
 ) -> (TradeDecision, Option<String>) {
-    let mut decision = engine.decide(fuzzy, consensus, target, state, config);
+    let decision = engine.decide(fuzzy, consensus, target, state, config);
+    let decision = with_its_market(decision, target);
+    if quant_primary || decision.override_applied {
+        return (decision, None);
+    }
+    only_for_a_named_coin(decision, consensus)
+}
+
+/// The same for the second round, whatever an operator has queued meanwhile.
+fn decide_market_for_target(
+    engine: &DecisionEngine,
+    fuzzy: &FuzzyDecision,
+    consensus: &advisor::AiConsensus,
+    target: &MarketSnapshot,
+    state: &TradingState,
+    config: &TradingConfig,
+) -> (TradeDecision, Option<String>) {
+    let decision = engine.decide_market(fuzzy, consensus, Some(target), state, config);
+    only_for_a_named_coin(with_its_market(decision, Some(target)), consensus)
+}
+
+/// A hold names no market itself; say which one it is about.
+fn with_its_market(mut decision: TradeDecision, target: Option<&MarketSnapshot>) -> TradeDecision {
     if let Some(target) = target {
         if decision.exchange.trim().is_empty() {
             decision.exchange = target.exchange.clone();
@@ -2598,10 +2786,7 @@ fn decide_for_target(
             decision.symbol = target.symbol.clone();
         }
     }
-    if quant_primary || decision.override_applied {
-        return (decision, None);
-    }
-    only_for_a_named_coin(decision, consensus)
+    decision
 }
 
 /// `decision`, or a hold with the reason when no advisor recommended its
@@ -2800,8 +2985,38 @@ async fn persisted_market_history(
     lake.features_for_snapshots(snapshots).await
 }
 
-/// Services a discovery or pruning review and the fresh look at its choice
-/// need.
+/// Everything the evaluation loop works with, for the work that runs beside it.
+#[derive(Clone)]
+struct LoopServices {
+    octobot: OctobotClient,
+    venue_tickers: VenueTickerClient,
+    venue_assets: VenueAssetClient,
+    venue_candles: VenueCandleClient,
+    refiner: RefinerClient,
+    fuzzy_engine: Arc<FuzzyEngine>,
+    advisor: TradingAdvisor,
+    decision_engine: Arc<DecisionEngine>,
+    market_data_lake: Option<MarketDataLake>,
+}
+
+impl LoopServices {
+    fn borrowed(&self) -> MaintenanceServices<'_> {
+        MaintenanceServices {
+            octobot: &self.octobot,
+            venue_tickers: &self.venue_tickers,
+            venue_assets: &self.venue_assets,
+            venue_candles: &self.venue_candles,
+            refiner: &self.refiner,
+            fuzzy_engine: &self.fuzzy_engine,
+            advisor: &self.advisor,
+            decision_engine: &self.decision_engine,
+            market_data_lake: self.market_data_lake.as_ref(),
+        }
+    }
+}
+
+/// Services a discovery or pruning review and the second round about its
+/// choice need.
 #[derive(Clone, Copy)]
 struct MaintenanceServices<'a> {
     octobot: &'a OctobotClient,
@@ -2825,11 +3040,8 @@ async fn plan_non_portfolio_discovery_cycle(
         venue_tickers,
         venue_assets,
         venue_candles,
-        refiner,
-        fuzzy_engine,
-        advisor,
-        decision_engine,
         market_data_lake,
+        ..
     } = services;
     let override_pending = state.0.lock().await.pending_override.is_some();
     if override_pending {
@@ -2940,10 +3152,7 @@ async fn plan_non_portfolio_discovery_cycle(
     let mut evaluated = evaluate_symbol_candidates_parallel(
         config,
         state,
-        refiner,
-        fuzzy_engine,
-        advisor,
-        decision_engine,
+        services,
         &portfolio,
         &candidates,
         false,
@@ -3132,13 +3341,8 @@ async fn plan_signal_pruning(
     let MaintenanceServices {
         octobot,
         venue_tickers,
-        venue_assets: _,
-        venue_candles: _,
-        refiner,
-        fuzzy_engine,
-        advisor,
-        decision_engine,
         market_data_lake,
+        ..
     } = services;
 
     let started_at = now_ts();
@@ -3199,10 +3403,7 @@ async fn plan_signal_pruning(
     let mut evaluated = evaluate_symbol_candidates_parallel(
         config,
         state,
-        refiner,
-        fuzzy_engine,
-        advisor,
-        decision_engine,
+        services,
         &portfolio,
         &candidates,
         true,
@@ -3359,54 +3560,86 @@ async fn load_current_portfolio_snapshot(
     }
 }
 
+/// One coin of a review, and what its advice is judged on.
+#[derive(Clone, Copy)]
+struct SymbolUnderReview<'a> {
+    snapshot: &'a MarketSnapshot,
+    in_portfolio: bool,
+    features: Option<&'a MarketHistoricalFeatures>,
+    portfolio: &'a OctobotPortfolio,
+    market_regime: Option<&'a MarketRegimeContagion>,
+}
+
 async fn evaluate_symbol_candidate(
     config: &TradingConfig,
     state: &SharedTradingState,
-    refiner: &RefinerClient,
-    fuzzy_engine: &FuzzyEngine,
-    advisor: &TradingAdvisor,
-    decision_engine: &DecisionEngine,
-    portfolio: &OctobotPortfolio,
-    snapshot: &MarketSnapshot,
-    in_portfolio: bool,
-    historical_features: Option<&MarketHistoricalFeatures>,
-    market_regime: Option<&MarketRegimeContagion>,
+    services: MaintenanceServices<'_>,
+    symbol: SymbolUnderReview<'_>,
 ) -> EvaluatedSymbol {
-    let quant_parameters = {
-        let current = state.0.lock().await;
-        (config.quant_shadow_enabled && current.quant_migration.is_primary())
-            .then(|| current.quant_migration.active_parameters().clone())
-    };
-    let research_query = build_research_query(config, Some(snapshot));
-    let research = if quant_parameters.is_some() {
-        refiner::ResearchContext::empty(research_query)
+    let round = if quant_leads(config, state).await {
+        None
     } else {
-        refiner
+        let research = services
+            .refiner
             .research_with_site_hints_best_effort(
                 &config.research_index_name,
-                &research_query,
+                &build_research_query(config, Some(symbol.snapshot)),
                 &config.research_site_hints,
                 config.research_top_k,
                 config.research_max_parallel_queries,
             )
-            .await
-    };
-    let consensus = if let Some(parameters) = quant_parameters.as_ref() {
-        evaluate_quant_symbol(parameters, snapshot, historical_features).as_consensus()
-    } else {
-        let consensus = advisor
+            .await;
+        let round = services
+            .advisor
             .consult_all(
-                std::slice::from_ref(snapshot),
-                &historical_features_map(snapshot, historical_features),
+                std::slice::from_ref(symbol.snapshot),
+                &historical_features_map(symbol.snapshot, symbol.features),
                 &research,
-                portfolio,
+                symbol.portfolio,
                 config.max_parallel_advisors,
             )
             .await;
+        Some(round)
+    };
+    let regime_tags = state.0.lock().await.evidence.regime_tags.clone();
+    judge_symbol(config, state, services, symbol, round, &regime_tags).await
+}
+
+/// Whether the quant strategy decides. No advisor is asked then.
+async fn quant_leads(config: &TradingConfig, state: &SharedTradingState) -> bool {
+    config.quant_shadow_enabled && state.0.lock().await.quant_migration.is_primary()
+}
+
+/// Judge the advisors' `round` about one coin: the same rules for a review and
+/// for the second round about its choice. Without a round the quant strategy
+/// decides.
+async fn judge_symbol(
+    config: &TradingConfig,
+    state: &SharedTradingState,
+    services: MaintenanceServices<'_>,
+    symbol: SymbolUnderReview<'_>,
+    round: Option<advisor::AiConsensus>,
+    regime_tags: &RegimeTags,
+) -> EvaluatedSymbol {
+    let MaintenanceServices {
+        fuzzy_engine,
+        advisor,
+        decision_engine,
+        ..
+    } = services;
+    let SymbolUnderReview {
+        snapshot,
+        in_portfolio,
+        features: historical_features,
+        portfolio,
+        market_regime,
+    } = symbol;
+    let quant_primary = round.is_none();
+    let consensus = if let Some(round) = round {
         // As in the evaluation cycle: a buy naming an excluded asset (this
         // candidate is never one, but an adviser may name another) is a hold.
         let exclusions = current_asset_exclusions(state, config).await;
-        let (consensus, rejected) = advisor::neutralise_excluded_buy_targets(consensus, |target| {
+        let (consensus, rejected) = advisor::neutralise_excluded_buy_targets(round, |target| {
             exclusions.target_block_reason(target)
         });
         if !rejected.is_empty() {
@@ -3425,17 +3658,21 @@ async fn evaluate_symbol_candidate(
         }
         // The prompt lists one market, but an advisor may still name another.
         advisor::advice_for_coin(&consensus, |hint| names_coin(hint, &snapshot.symbol)).0
+    } else {
+        let parameters = {
+            let current = state.0.lock().await;
+            current.quant_migration.active_parameters().clone()
+        };
+        evaluate_quant_symbol(&parameters, snapshot, historical_features).as_consensus()
     };
-    let quant_primary = quant_parameters.is_some();
     let gate = {
-        let regime_tags = state.0.lock().await.evidence.regime_tags.clone();
         let verdict = judge_advisor_risk(
             config,
             state,
             &consensus,
             Some(snapshot),
             &historical_features_map(snapshot, historical_features),
-            &regime_tags,
+            regime_tags,
             portfolio,
             quant_primary,
         )
@@ -3447,7 +3684,7 @@ async fn evaluate_symbol_candidate(
         Some(snapshot),
         historical_features,
         &consensus,
-        &research,
+        &refiner::ResearchContext::empty(String::new()),
         portfolio,
         market_regime,
         config,
@@ -3779,10 +4016,7 @@ fn apply_elm_edge_veto(
 async fn evaluate_symbol_candidates_parallel(
     config: &TradingConfig,
     state: &SharedTradingState,
-    refiner: &RefinerClient,
-    fuzzy_engine: &FuzzyEngine,
-    advisor: &TradingAdvisor,
-    decision_engine: &DecisionEngine,
+    services: MaintenanceServices<'_>,
     portfolio: &OctobotPortfolio,
     candidates: &[MarketSnapshot],
     in_portfolio: bool,
@@ -3790,28 +4024,16 @@ async fn evaluate_symbol_candidates_parallel(
     market_regime: &MarketRegimeContagion,
 ) -> Vec<EvaluatedSymbol> {
     stream::iter(candidates.iter().cloned())
-        .map(|snapshot| {
-            let historical = historical_features
-                .get(&market_feature_key(&snapshot.exchange, &snapshot.symbol))
-                .cloned();
-            let candidate_in_portfolio =
-                in_portfolio || snapshot_in_portfolio(&snapshot, portfolio);
-            async move {
-                evaluate_symbol_candidate(
-                    config,
-                    state,
-                    refiner,
-                    fuzzy_engine,
-                    advisor,
-                    decision_engine,
-                    portfolio,
-                    &snapshot,
-                    candidate_in_portfolio,
-                    historical.as_ref(),
-                    Some(market_regime),
-                )
-                .await
-            }
+        .map(|snapshot| async move {
+            let symbol = SymbolUnderReview {
+                snapshot: &snapshot,
+                in_portfolio: in_portfolio || snapshot_in_portfolio(&snapshot, portfolio),
+                features: historical_features
+                    .get(&market_feature_key(&snapshot.exchange, &snapshot.symbol)),
+                portfolio,
+                market_regime: Some(market_regime),
+            };
+            evaluate_symbol_candidate(config, state, services, symbol).await
         })
         .buffer_unordered(config.max_parallel_symbol_evaluations.max(1))
         .collect()
@@ -4966,10 +5188,16 @@ pub(crate) fn live_execution_status(
         "auto_gate_enabled": config.live_execution_auto_gate_enabled,
         "paper_qualified": paper_qualified,
         "paper_revision_matches": state.paper_qualification.build_revision == revision,
-        "paper_qualification_expires_at": state
+        "paper_qualification_expires_at": state.paper_qualification.ends_at(policy),
+        "paper_qualification_ends_soon": state.paper_qualification.ends_soon(
+            &revision,
+            &state.evaluation_times,
+            now,
+            policy,
+        ),
+        "paper_requalification_seconds": state
             .paper_qualification
-            .qualified_at
-            .map(|qualified_at| qualified_at + policy.validity_seconds.max(1.0)),
+            .requalification_seconds(&state.evaluation_times, policy),
         // A runtime change does not restart the window, so it is shown here.
         "runtime_setting_changes": state.setting_changes.report(
             state.config_overrides.as_ref(),
@@ -5018,6 +5246,20 @@ pub(crate) enum ExecutionOutcome {
     /// before OctoBot was called (`checked_by: "gail"`). The intent lease
     /// was released.
     RejectedBelowVenueMinimum(VenueMinimumRejection),
+}
+
+impl ExecutionOutcome {
+    /// For a record that outlives the log.
+    fn summary(&self) -> &'static str {
+        match self {
+            Self::NotExecuted => "stopped by a check right before the order; the log says which",
+            Self::Paper { .. } => "recorded on paper",
+            Self::Placed { .. } => "ordered",
+            Self::Uncertain => "sent, but it failed or its answer was lost",
+            Self::Held => "held back until the holdings show or allow it",
+            Self::RejectedBelowVenueMinimum(_) => "below the smallest order of the venue",
+        }
+    }
 }
 
 /// Paper-qualification state after one paper intent was observed.
@@ -5801,7 +6043,7 @@ async fn execute_with_gate_record(
         .holding_horizon_seconds
         .unwrap_or(config.markout_horizon_seconds)
         .clamp(60, 30 * 86_400);
-    let (regime_tags, holdings_mark) = {
+    let (regime_tags, holdings_mark, coin_trend) = {
         let current = state.0.lock().await;
         // A sale also goes out on holdings that could not be refreshed.
         let read = current.current_portfolio.as_ref();
@@ -5809,6 +6051,9 @@ async fn execute_with_gate_record(
         (
             current.evidence.regime_tags.clone(),
             holdings::both_marks(decision.holdings.as_deref(), now.as_deref()),
+            overlay_config
+                .enabled
+                .then(|| second_round::coin_trend(&current, &decision.symbol).to_string()),
         )
     };
     let markout = |order_id: String, executed_at: f64, entry_price: f64| TradeMarkout {
@@ -5832,6 +6077,7 @@ async fn execute_with_gate_record(
             round_trip_cost_bps: execution_round_trip_cost_bps,
         }),
         holdings: holdings_mark.clone(),
+        coin_trend: coin_trend.clone(),
         ..TradeMarkout::default()
     };
 

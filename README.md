@@ -417,7 +417,14 @@ Each evaluation runs the following pipeline steps in sequence:
 OctoBot is queried for market snapshots (price, 24 h change %, 24 h volume), portfolio totals where available, and open orders. The client probes `/api/ping` at startup; Continuum deployments normally keep OctoBot native web auth disabled behind shared ingress auth, so Gail does not attempt the old non-existent JSON password-login endpoint. Up to 20 snapshots are fetched across all configured exchanges and currency filters. Gail records each OctoBot endpoint's observed shape, status, failures, and log-derived semantic hints in an adaptive API schema; optional routes that prove missing or temporarily bad are skipped for a short TTL while fallback routes are used. Each fetched snapshot is then ingested into Gail's incremental market datalake (JSONL + optional Postgres upsert) so historical context accumulates over time without re-pulling full datasets every cycle. On startup, Gail can run a one-time historical bootstrap/backfill when it detects a new build/schema state in datalake metadata, then return to normal incremental ingestion.
 
 **Step 2 — Research** (`refiner.rs`)
-The highest-signal market snapshot (scored by `|Δ%| × ln(volume+1)`) is used to build a Refiner RAG query from the `research_query_template`. Gail queries the configured RAG index (`research_index_name`) and can fan out additional source-biased queries in parallel using `site:<domain>` hints (for example `bloomberg.com`) from `research_site_hints`. Refiner's `/api/rag/query` endpoint returns ranked context passages (default top 5). Gail merges the contexts, de-duplicates matches, extracts publication dates from metadata/citations/URLs where available, and prioritises the newest timestamped evidence ahead of older or undated matches before passing context to AI advisors.
+The highest-signal market snapshot (scored by `|Δ%| × ln(volume+1)`) is used to build a Refiner RAG query from the `research_query_template`. Gail queries the configured RAG index (`research_index_name`) and can fan out additional source-biased queries in parallel using `site:<domain>` hints (for example `bloomberg.com`) from `research_site_hints`. Refiner's `/api/rag/query` endpoint returns ranked context passages (default top 5). Gail merges the contexts, de-duplicates matches, extracts publication dates from metadata/citations/URLs where available, and hands the texts to the AI advisors in one block of at most 1,800 bytes (`research_block.rs`):
+
+- News texts are taken from all sources in turn, newest first within each, and share the room equally. One source is one feed address (`metadata.feed_url`) that Refiner reports; texts without it count as one unknown source. A date in the future counts as no date, and undated texts come last.
+- The names of the sources are treated as foreign text, like the texts themselves: cleaned, on one line, short, and inside the marked block.
+- A text that Refiner pins (`metadata.evidence_pinned`) comes first. Only such a text supplies the Fear & Greed value of the regime tags.
+- If all news texts come from one source, or Refiner does not say from which, the question and the log say so. `/metrics` has the counts as `gail_trading_news_*`.
+
+A missing or refused collection (404) and a service that is not ready (503) mean a round without news. Gail never writes to the collection: in a new installation, name its owner in Refiner's `REFINER_RESEARCH_FEEDS_OWNERS`.
 
 **Step 3 — Multi-AI advisory** (`advisor.rs`)
 `TradingAdvisor::consult_all()` deterministically validates, de-duplicates, ranks, and reduces market rows before firing a bounded set of Gail provider profiles in parallel. One wall-clock round deadline covers provider ranking, the first wave, and fallbacks. Completed responses are always retained; a valid early quorum cancels stragglers, while deadline expiry records unfinished work as failed coverage. Each provider receives a compact structured prompt containing market data, portfolio state, and research context, and is asked to respond with:
@@ -474,6 +481,9 @@ Action thresholds on the blended signal:
 - `signal ≤ −0.65` → `strong_sell`
 - `signal ≤ −0.20` → `sell`
 - otherwise → `hold`
+
+**Second round** (`second_round.rs`)
+What the advisors say first only names a coin and a side. Before an order, or its record on paper, the same advisors are asked again with new prices, without the news, and without anything of their first answer. The order comes from that answer alone: the full quorum has to answer, and the result has to be the same trade. Orders of the trend overlay do not wait for it. See [`docs/trading-maintenance-cadence.md`](docs/trading-maintenance-cadence.md).
 
 **Step 6 — Execution** (`mod.rs`)
 Gail evaluates decisions and has live execution enabled by default. Before any order it expires stale snapshots/advisories, refreshes the exact exchange/symbol price, rejects adverse drift, and rechecks expected net edge. It then refreshes exchange-scoped balances and, in strict mode, refuses venue fallback. An authority-tagged economic intent lease is atomically persisted before any mutating OctoBot endpoint. Each order is one request to OctoBot, whatever the answer; a sale names its quantity, from the holding that was just read.
@@ -550,6 +560,8 @@ Every market a trading advisory reads is also snapshotted every `market_sampler_
 | `src/trading/octobot.rs` | `OctobotClient` — OctoBot web API probe, market data, portfolio totals, orders |
 | `src/trading/venue_order_rules.rs` | Venue minimum order size (public API rules + configured floor), checked before every order |
 | `src/trading/refiner.rs` | `RefinerClient` — RAG research queries |
+| `src/trading/research_block.rs` | The news part of an advisor's question: sources in turn, cleaned names, one byte budget |
+| `src/trading/second_round.rs` | The second question without news before every advised order, beside the evaluation loop |
 | `src/trading/fuzzy.rs` | `FuzzyEngine` — Type-2 interval fuzzy logic, 25 rules, Karnik-Mendel |
 | `src/trading/advisor.rs` | `TradingAdvisor` — parallel multi-AI advisory, consensus aggregation |
 | `src/trading/decision.rs` | `DecisionEngine` — signal blending, risk gates, trade sizing |

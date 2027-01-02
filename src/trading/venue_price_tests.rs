@@ -416,13 +416,13 @@ async fn paper_orders(world: &World) -> u64 {
     current.paper_qualification.validated_intents
 }
 
-/// The price rises by a tenth while the advisors are asked. The order step sees
-/// it, although OctoBot and the list read before do not show it.
+/// The price rises by a tenth after the second round. The order step sees it,
+/// although OctoBot and the list read before do not show it.
 #[tokio::test]
 async fn an_order_is_checked_at_a_price_asked_for_right_before_it() {
     let world = World::new(wants(QUIET)).await;
     octobot_stands_still(&world);
-    world.when_asked(|script| {
+    world.when_decided(|script| {
         script.prices.insert(QUIET, 11.0);
     });
     world.evaluate().await;
@@ -440,10 +440,10 @@ async fn an_order_is_checked_at_a_price_asked_for_right_before_it() {
 }
 
 /// Without a price right before it there is no purchase, neither for real nor
-/// on paper.
+/// on paper, and without one for the second round there is no second answer.
 #[tokio::test]
 async fn nothing_is_bought_without_a_current_price() {
-    for live in [true, false] {
+    for (live, decided) in [(true, true), (true, false), (false, true), (false, false)] {
         for (case, breaks) in BROKEN {
             let world = World::with(wants(QUIET), |config| {
                 config.live_execution_enabled = live;
@@ -452,10 +452,16 @@ async fn nothing_is_bought_without_a_current_price() {
             .await;
             octobot_stands_still(&world);
             let on_paper = paper_orders(&world).await;
-            world.when_asked(breaks);
+            if decided {
+                world.when_decided(breaks);
+            } else {
+                world.when_asked(breaks);
+            }
             world.evaluate().await;
             let log = world.log().await;
-            let case = format!("{case}, live {live}: {log}");
+            let case = format!("{case}, live {live}, decided {decided}: {log}");
+            let second_question = !log.contains("dropped: no current price");
+            assert_eq!(second_question, decided, "{case}");
             assert_eq!(world.orders().await, Vec::<String>::new(), "{case}");
             assert_eq!(paper_orders(&world).await, on_paper, "{case}");
             assert!(
