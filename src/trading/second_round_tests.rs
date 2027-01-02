@@ -251,88 +251,103 @@ async fn the_second_round_reads_the_prices_again() {
 
 // -- the answer -------------------------------------------------------------
 
+/// One second round: the first answers name QUIET with `action`, the second
+/// ones are `replies`, and the round must come to `end`.
+async fn one_second_round(
+    action: &'static str,
+    case: &'static str,
+    replies: [Reply; 3],
+    end: &'static str,
+    live: bool,
+) {
+    let case = format!("{action}, {case}, live {live}");
+    let answers = all(Answer::new(action, QUIET, 0.9, 0.2));
+    let mut world = World::with(answers, |config| {
+        if !live {
+            on_paper(config);
+        }
+    })
+    .await;
+    if action == "strong_sell" {
+        world.script().portfolio = holding("QUIET", 2.0, 20.0);
+    }
+    let candidate = world.first_round().await;
+    let log = world.log().await;
+    assert!(candidate.is_some(), "{case}: {log}");
+    assert_eq!(world.records().await, (0, 0), "{case}: {log}");
+    world.next(replies);
+    if end == "timed_out" {
+        world.hurry(3.0);
+    }
+    world.second_rounds(candidate.into_iter().collect()).await;
+    let log = world.log().await;
+    assert_eq!(world.end().await, end, "{case}: {log}");
+    let ordered = usize::from(end == "supported");
+    let orders = world.orders().await.len();
+    assert_eq!(orders, if live { ordered } else { 0 }, "{case}: {log}");
+    let on_paper = if live { 0 } else { ordered };
+    let gated = usize::from(end == "gated");
+    assert_eq!(world.records().await, (on_paper, gated), "{case}: {log}");
+    // Both answers are kept, and whether the news made a difference.
+    let kept = world.advised().await;
+    assert_eq!(kept.result.as_deref(), Some(end), "{case}: {log}");
+    assert_eq!(kept.first_round.ai_signal > 0.0, action == "strong_buy");
+    let same = usize::from(matches!(end, "supported" | "gated"));
+    let other = usize::from(end == "other_answer");
+    assert_eq!(kept.second_round.is_some(), same + other == 1, "{case}");
+    let outcome = kept.outcome.as_deref().unwrap_or_default();
+    match (end, live) {
+        ("supported", true) => assert_eq!(outcome, "ordered", "{case}: {log}"),
+        ("supported", false) => assert_eq!(outcome, "recorded on paper", "{case}: {log}"),
+        _ => assert!(!outcome.is_empty(), "{case}: {log}"),
+    }
+    let status = world.state.0.lock().await.evidence.status_json();
+    let shown = &status["second_rounds"];
+    assert_eq!(shown["trades_named"], 1, "{case}");
+    assert_eq!(shown["same_advice_without_news"], same, "{case}: {log}");
+    assert_eq!(shown["other_advice_without_news"], other, "{case}: {log}");
+}
+
 /// Only the full number of advisors and the same trade lead to an order, live
 /// and on paper, for purchases and sales.
 #[tokio::test]
 async fn an_order_needs_the_same_trade_from_a_full_second_round() {
     let named = |action, target: &str| Reply::Say(Answer::new(action, target, 0.9, 0.2));
+    let mut failed = 0;
     for (action, other_side) in [("strong_buy", "strong_sell"), ("strong_sell", "strong_buy")] {
         let yes = || named(action, QUIET);
+        let other = say(Answer::new(other_side, QUIET, 0.9, 0.2));
+        let another = say(Answer::new("strong_buy", TOP, 0.9, 0.2));
+        let fail = || Reply::Fail;
+        let risky = say(Answer::new(action, QUIET, 0.98, 0.8));
         let cases = [
             ("the same", [yes(), yes(), yes()], "supported"),
             ("hold", say(Answer::hold()), "other_answer"),
+            ("the other side", other, "other_answer"),
+            ("another coin", another, "other_answer"),
             (
-                "the other side",
-                say(Answer::new(other_side, QUIET, 0.9, 0.2)),
-                "other_answer",
+                "one fails once",
+                [yes(), yes(), Reply::FailOnce],
+                "supported",
             ),
             (
-                "another coin",
-                say(Answer::new("strong_buy", TOP, 0.9, 0.2)),
-                "other_answer",
+                "one keeps failing",
+                [yes(), yes(), fail()],
+                "too_few_answers",
             ),
-            ("one fails", [yes(), yes(), Reply::Fail], "too_few_answers"),
-            (
-                "all fail",
-                [Reply::Fail, Reply::Fail, Reply::Fail],
-                "no_answer",
-            ),
+            ("all fail", [fail(), fail(), fail()], "no_answer"),
             ("one is silent", [yes(), yes(), Reply::Silence], "timed_out"),
-            (
-                "a risk over the gate",
-                say(Answer::new(action, QUIET, 0.98, 0.8)),
-                "gated",
-            ),
+            ("a risk over the gate", risky, "gated"),
         ];
         for live in [true, false] {
             for (case, replies, end) in cases.clone() {
-                let case = format!("{action}, {case}, live {live}");
-                let answers = all(Answer::new(action, QUIET, 0.9, 0.2));
-                let mut world = World::with(answers, |config| {
-                    if !live {
-                        on_paper(config);
-                    }
-                })
-                .await;
-                if action == "strong_sell" {
-                    world.script().portfolio = holding("QUIET", 2.0, 20.0);
-                }
-                let candidate = world.first_round().await;
-                let log = world.log().await;
-                assert!(candidate.is_some(), "{case}: {log}");
-                assert_eq!(world.records().await, (0, 0), "{case}: {log}");
-                world.next(replies);
-                world.hurry(3.0);
-                world.second_rounds(candidate.into_iter().collect()).await;
-                let log = world.log().await;
-                assert_eq!(world.end().await, end, "{case}: {log}");
-                let ordered = usize::from(end == "supported");
-                let orders = world.orders().await.len();
-                assert_eq!(orders, if live { ordered } else { 0 }, "{case}: {log}");
-                let on_paper = if live { 0 } else { ordered };
-                let gated = usize::from(end == "gated");
-                assert_eq!(world.records().await, (on_paper, gated), "{case}: {log}");
-                // Both answers are kept, and whether the news made a difference.
-                let kept = world.advised().await;
-                assert_eq!(kept.result.as_deref(), Some(end), "{case}: {log}");
-                assert_eq!(kept.first_round.ai_signal > 0.0, action == "strong_buy");
-                let same = usize::from(matches!(end, "supported" | "gated"));
-                let other = usize::from(end == "other_answer");
-                assert_eq!(kept.second_round.is_some(), same + other == 1, "{case}");
-                let outcome = kept.outcome.as_deref().unwrap_or_default();
-                match (end, live) {
-                    ("supported", true) => assert_eq!(outcome, "ordered", "{case}"),
-                    ("supported", false) => assert_eq!(outcome, "recorded on paper", "{case}"),
-                    _ => assert!(!outcome.is_empty(), "{case}"),
-                }
-                let status = world.state.0.lock().await.evidence.status_json();
-                let shown = &status["second_rounds"];
-                assert_eq!(shown["trades_named"], 1, "{case}");
-                assert_eq!(shown["same_advice_without_news"], same, "{case}");
-                assert_eq!(shown["other_advice_without_news"], other, "{case}");
+                // Every case runs, also after one has failed.
+                let round = tokio::spawn(one_second_round(action, case, replies, end, live));
+                failed += usize::from(round.await.is_err());
             }
         }
     }
+    assert_eq!(failed, 0, "cases failed");
 }
 
 /// A trade the gate stops in the first round is not ordered because the second

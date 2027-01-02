@@ -72,7 +72,9 @@ impl Answer {
 #[derive(Clone)]
 enum Reply {
     Say(Answer),
-    /// A server error.
+    /// One server error. Gail asks again after it.
+    FailOnce,
+    /// A server error, now and every time from then on.
     Fail,
     /// No answer while the test runs.
     Silence,
@@ -371,18 +373,18 @@ async fn mount_advisor(server: &MockServer, script: &Arc<Mutex<Script>>, index: 
             let (reply, delay, hook) = {
                 let mut script = script.lock().unwrap();
                 let usual = Reply::Say(script.answers[index].clone());
-                (
-                    script.next[index].pop_front().unwrap_or(usual),
-                    script.answer_delay,
-                    script.when_asked.take(),
-                )
+                let reply = script.next[index].pop_front().unwrap_or(usual);
+                if matches!(reply, Reply::Fail) {
+                    script.next[index].push_front(Reply::Fail);
+                }
+                (reply, script.answer_delay, script.when_asked.take())
             };
             if let Some(hook) = hook {
                 hook();
             }
             let answer = match reply {
                 Reply::Say(answer) => answer,
-                Reply::Fail => return ResponseTemplate::new(500),
+                Reply::FailOnce | Reply::Fail => return ResponseTemplate::new(500),
                 Reply::Silence => {
                     return ResponseTemplate::new(500).set_delay(Duration::from_secs(3_600));
                 }
