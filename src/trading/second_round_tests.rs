@@ -536,18 +536,54 @@ async fn an_answer_that_waited_too_long_is_not_used() {
     }
 }
 
-/// While the quant strategy leads, no advisor is asked a second time either.
+/// While the quant strategy leads, no advisor is asked a second time either,
+/// and no second answer is kept: not if it drops the choice for want of a price
+/// history, and not if it supports it in a market that has risen for days.
 #[tokio::test]
 async fn the_quant_strategy_needs_no_second_answer() {
-    let world = World::with(wants(QUIET), |config| config.quant_shadow_enabled = true).await;
-    world.state.0.lock().await.quant_migration.mode = QuantMode::Primary;
-    let choice = review_choice(TradeAction::Buy, QUIET, 10.0, 961.0);
-    world
-        .finish_review(MaintenanceKind::Discovery, vec![choice])
+    for rising in [false, true] {
+        let mut world = World::with(wants(QUIET), |config| {
+            unhurried(config);
+            config.quant_shadow_enabled = true;
+        })
         .await;
-    assert!(!world.end().await.is_empty());
-    assert!(world.questions(0).await.is_empty());
-    assert!(world.advised().await.second_round.is_none());
+        world.state.0.lock().await.quant_migration.mode = QuantMode::Primary;
+        if rising {
+            let config = TradingConfig {
+                market_datalake_file_path: world
+                    ._storage
+                    .path()
+                    .join("lake.jsonl")
+                    .display()
+                    .to_string(),
+                market_datalake_long_window_days: 2,
+                ..world.config.clone()
+            };
+            let lake = MarketDataLake::new(&config, None, world.state.clone()).await;
+            let now = now_ts();
+            let history = (1..=120).rev().map(|half_hours| MarketSnapshot {
+                exchange: "binance".to_string(),
+                symbol: QUIET.to_string(),
+                price: 10.0 * 0.9975_f64.powi(half_hours),
+                volume_24h: Some(500_000.0),
+                fetched_at: now - 1_800.0 * f64::from(half_hours),
+                ..MarketSnapshot::default()
+            });
+            let kept = lake.ingest_snapshots(&history.collect::<Vec<_>>()).await;
+            assert_eq!(kept.persisted, 120);
+            world.services.market_data_lake = Some(lake);
+        }
+        let choice = review_choice(TradeAction::Buy, QUIET, 10.0, 961.0);
+        world
+            .finish_review(MaintenanceKind::Discovery, vec![choice])
+            .await;
+        let log = world.log().await;
+        assert_eq!(world.end().await == "supported", rising, "{log}");
+        assert!(world.orders().await.len() <= usize::from(rising), "{log}");
+        assert!(world.questions(0).await.is_empty());
+        let kept = world.advised().await;
+        assert!(kept.second_round.is_none(), "{kept:?}");
+    }
 }
 
 // -- beside the loop --------------------------------------------------------
@@ -924,4 +960,21 @@ async fn a_trend_that_turns_after_the_look_sells_with_the_next_evaluation() {
     })
     .await;
     assert_eq!(world.orders().await, ["sell TOP/USDT"]);
+}
+
+/// A review that asks the advisors waits for a second round. It starts right
+/// after that round, not only with the next evaluation.
+#[tokio::test]
+async fn a_review_that_waited_starts_right_after_the_second_round() {
+    let world = world_of_the_loop().await;
+    let (_evaluate, _running) = start_the_loop(&world).await;
+    let review = "Starting independent read-only Pruning { signal_review: true } review";
+    until(&world, "the review", async || {
+        world.log().await.contains(review)
+    })
+    .await;
+    let log = world.log().await;
+    let supported = log.find("the second round supports it");
+    assert!(supported.is_some() && supported < log.find(review), "{log}");
+    assert_eq!(log.matches("Starting evaluation cycle").count(), 1, "{log}");
 }
