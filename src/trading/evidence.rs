@@ -218,9 +218,7 @@ impl EvidenceState {
         }
     }
 
-    /// How often the advisors say the same without the news. Prices and a
-    /// model's own variation differ between two rounds as well, so the news
-    /// explain at most the other answers, not each of them.
+    /// How often the advisors say the same without the news.
     fn second_rounds_json(&self) -> Value {
         let rounds = self.advised_trades.iter().filter_map(|trade| {
             let second = trade.second_round.as_ref()?;
@@ -231,6 +229,7 @@ impl EvidenceState {
             "trades_named": self.advised_trades.len(),
             "same_advice_without_news": same.len(),
             "other_advice_without_news": other.len(),
+            "note": "Only trades the advisors named are asked about twice. Prices and a model's own variation also differ between two rounds, so the other advice is an upper limit for the effect of the news, not the effect itself.",
         })
     }
 
@@ -633,12 +632,12 @@ mod tests {
         let text = serde_json::to_string(&evidence).unwrap();
         let read: EvidenceState = serde_json::from_str(&text).unwrap();
         assert_eq!(read.advised_trades, evidence.advised_trades);
-        let counts = json!({
-            "trades_named": 5,
-            "same_advice_without_news": 1,
-            "other_advice_without_news": 2,
-        });
-        assert_eq!(read.status_json()["second_rounds"], counts);
+        let shown = &read.status_json()["second_rounds"];
+        assert_eq!(shown["trades_named"], 5);
+        assert_eq!(shown["same_advice_without_news"], 1);
+        assert_eq!(shown["other_advice_without_news"], 2);
+        let note = shown["note"].as_str().unwrap();
+        assert!(note.contains("an upper limit for the effect of the news"));
     }
 
     fn markout(source: &str, index: usize, age: f64) -> TradeMarkout {

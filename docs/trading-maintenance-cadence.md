@@ -57,9 +57,10 @@ review that needs the advisors starts while a second round runs.
 `gail_trading_advised_trades_total{side,trend}`; the second one counts what the
 trend rule says about each named coin. The last 500 named trades are kept with
 both answers, and `evidence.second_rounds` in `/v1/trading/status` shows how
-often the advisors said the same without the news. Prices and the model's own
-variation also differ between the rounds, so the news explain at most the other
-answers. In the request ledger, `advisory_round` is `first` or
+often the advisors said the same without the news. Only named trades are asked
+about twice, and prices and the model's own variation also differ between the
+rounds, so that number is an upper limit for the effect of the news, not the
+effect itself. In the request ledger, `advisory_round` is `first` or
 `second_without_news`.
 
 If the quant strategy leads, no advisor is asked. A review's choice is still

@@ -319,12 +319,10 @@ async fn an_order_needs_the_same_trade_from_a_full_second_round() {
                 let other = usize::from(end == "other_answer");
                 assert_eq!(kept.second_round.is_some(), same + other == 1, "{case}");
                 let status = world.state.0.lock().await.evidence.status_json();
-                let expected = json!({
-                    "trades_named": 1,
-                    "same_advice_without_news": same,
-                    "other_advice_without_news": other,
-                });
-                assert_eq!(status["second_rounds"], expected, "{case}");
+                let shown = &status["second_rounds"];
+                assert_eq!(shown["trades_named"], 1, "{case}");
+                assert_eq!(shown["same_advice_without_news"], same, "{case}");
+                assert_eq!(shown["other_advice_without_news"], other, "{case}");
             }
         }
     }
