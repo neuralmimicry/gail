@@ -45,6 +45,9 @@ pub struct TradeMarkout {
     /// What the holdings behind the decision missed, if anything.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub holdings: Option<String>,
+    /// What the trend rule said about the coin: `on`, `off` or `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coin_trend: Option<String>,
 }
 
 /// Execution-path measurements of one intent.
@@ -81,6 +84,7 @@ impl Default for TradeMarkout {
             gate_reason: None,
             path: None,
             holdings: None,
+            coin_trend: None,
         }
     }
 }

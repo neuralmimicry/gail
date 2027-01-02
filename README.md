@@ -482,6 +482,9 @@ Action thresholds on the blended signal:
 - `signal ≤ −0.20` → `sell`
 - otherwise → `hold`
 
+**Second round** (`second_round.rs`)
+What the advisors say first only names a coin and a side. Before an order, or its record on paper, the same advisors are asked again with new prices, without the news, and without anything of their first answer. The order comes from that answer alone: the full quorum has to answer, and the result has to be the same trade. Orders of the trend overlay do not wait for it. See [`docs/trading-maintenance-cadence.md`](docs/trading-maintenance-cadence.md).
+
 **Step 6 — Execution** (`mod.rs`)
 Gail evaluates decisions and has live execution enabled by default. Before any order it expires stale snapshots/advisories, refreshes the exact exchange/symbol price, rejects adverse drift, and rechecks expected net edge. It then refreshes exchange-scoped balances and, in strict mode, refuses venue fallback. An authority-tagged economic intent lease is atomically persisted before any mutating OctoBot endpoint. Each order is one request to OctoBot, whatever the answer; a sale names its quantity, from the holding that was just read.
 
@@ -558,6 +561,7 @@ Every market a trading advisory reads is also snapshotted every `market_sampler_
 | `src/trading/venue_order_rules.rs` | Venue minimum order size (public API rules + configured floor), checked before every order |
 | `src/trading/refiner.rs` | `RefinerClient` — RAG research queries |
 | `src/trading/research_block.rs` | The news part of an advisor's question: sources in turn, cleaned names, one byte budget |
+| `src/trading/second_round.rs` | The second question without news before every advised order, beside the evaluation loop |
 | `src/trading/fuzzy.rs` | `FuzzyEngine` — Type-2 interval fuzzy logic, 25 rules, Karnik-Mendel |
 | `src/trading/advisor.rs` | `TradingAdvisor` — parallel multi-AI advisory, consensus aggregation |
 | `src/trading/decision.rs` | `DecisionEngine` — signal blending, risk gates, trade sizing |

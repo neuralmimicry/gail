@@ -1360,6 +1360,7 @@ async fn prometheus_metrics(State(service): State<GailService>, headers: HeaderM
     }
     if let Some(bridge) = service.trading_bridge() {
         rendered.push_str(&crate::trading::research_block::prometheus_metrics());
+        rendered.push_str(&crate::trading::second_round::prometheus_metrics());
         // Bounded wait: a scrape must never queue behind a long trading-state
         // holder. A contended scrape omits the overlay series once.
         if let Ok(state) =

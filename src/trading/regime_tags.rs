@@ -69,6 +69,16 @@ impl RegimeTags {
         next
     }
 
+    /// Only what Gail measured itself: without the index value, which comes from
+    /// the news.
+    pub(super) fn without_index(&self) -> Self {
+        Self {
+            fear_greed: None,
+            fear_greed_date: None,
+            ..self.clone()
+        }
+    }
+
     /// Take the index value from research text, when it carries a current
     /// one. Research is untrusted: only a bounded number and a date are read.
     pub fn observe_research(&mut self, context: &str, now: f64) {

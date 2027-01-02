@@ -42,6 +42,15 @@ impl<T: Send + 'static> ReadOnlyReview<T> {
         self.task.take();
         result
     }
+
+    /// Stop the work and wait until it has stopped. Nothing it was about to do
+    /// happens afterwards, and a result that was ready is dropped.
+    pub(super) async fn cancel(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
 }
 
 impl<T> Drop for ReadOnlyReview<T> {

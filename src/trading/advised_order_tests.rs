@@ -2,12 +2,14 @@
 //! look at a review's choice, against a mock OctoBot, a mock venue and three
 //! mock advisors. All prices, balances and answers are made up.
 
-use std::sync::Mutex;
+use std::{collections::VecDeque, sync::Mutex};
 
 use serde_json::Value;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
+#[path = "second_round_tests.rs"]
+mod second_round_tests;
 #[path = "venue_price_tests.rs"]
 mod venue_price_tests;
 
@@ -41,6 +43,7 @@ struct Answer {
     target: Option<String>,
     confidence: f64,
     risk: f64,
+    reasoning: &'static str,
 }
 
 impl Answer {
@@ -50,6 +53,7 @@ impl Answer {
             target: Some(target.to_string()),
             confidence,
             risk,
+            reasoning: "test",
         }
     }
 
@@ -59,8 +63,19 @@ impl Answer {
             target: None,
             confidence: 0.8,
             risk: 0.3,
+            reasoning: "test",
         }
     }
+}
+
+/// What an advisor does with one question.
+#[derive(Clone)]
+enum Reply {
+    Say(Answer),
+    /// A server error.
+    Fail,
+    /// No answer while the test runs.
+    Silence,
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -85,9 +100,14 @@ struct Script {
     octobot_prices: HashMap<&'static str, f64>,
     portfolio: Value,
     answers: [Answer; 3],
+    /// What each advisor does with its next questions. After that it gives its
+    /// place in `answers`.
+    next: [VecDeque<Reply>; 3],
     answer_delay: Duration,
     /// Runs once, when an advisor is next asked about the market.
     when_asked: Option<Hook>,
+    /// Runs once, between a decision of a second round and its order.
+    when_decided: Option<Hook>,
     /// OctoBot requests that end in a server error, as "METHOD path".
     failing: HashSet<&'static str>,
     /// Every order of this market fails, with this status.
@@ -126,14 +146,8 @@ struct World {
     _storage: tempfile::TempDir,
     config: TradingConfig,
     state: SharedTradingState,
-    octobot: OctobotClient,
-    venue_tickers: VenueTickerClient,
-    venue_assets: VenueAssetClient,
-    venue_candles: VenueCandleClient,
-    refiner: RefinerClient,
-    fuzzy_engine: FuzzyEngine,
-    advisor: TradingAdvisor,
-    decision_engine: DecisionEngine,
+    gail: GailService,
+    services: LoopServices,
 }
 
 fn cash_only() -> Value {
@@ -354,10 +368,11 @@ async fn mount_advisor(server: &MockServer, script: &Arc<Mutex<Script>>, index: 
             if !String::from_utf8_lossy(&request.body).contains("target_symbol") {
                 return completion("READY".to_string());
             }
-            let (answer, delay, hook) = {
+            let (reply, delay, hook) = {
                 let mut script = script.lock().unwrap();
+                let usual = Reply::Say(script.answers[index].clone());
                 (
-                    script.answers[index].clone(),
+                    script.next[index].pop_front().unwrap_or(usual),
                     script.answer_delay,
                     script.when_asked.take(),
                 )
@@ -365,9 +380,16 @@ async fn mount_advisor(server: &MockServer, script: &Arc<Mutex<Script>>, index: 
             if let Some(hook) = hook {
                 hook();
             }
+            let answer = match reply {
+                Reply::Say(answer) => answer,
+                Reply::Fail => return ResponseTemplate::new(500),
+                Reply::Silence => {
+                    return ResponseTemplate::new(500).set_delay(Duration::from_secs(3_600));
+                }
+            };
             let content = json!({
                 "action": answer.action, "confidence": answer.confidence,
-                "reasoning": "test", "suggested_amount_usd": null,
+                "reasoning": answer.reasoning, "suggested_amount_usd": null,
                 "risk_score": answer.risk, "risk_flags": [], "target_symbol": answer.target
             });
             completion(content.to_string()).set_delay(delay)
@@ -393,8 +415,10 @@ impl World {
             octobot_prices: HashMap::new(),
             portfolio: cash_only(),
             answers,
+            next: Default::default(),
             answer_delay: Duration::ZERO,
             when_asked: None,
+            when_decided: None,
             failing: HashSet::new(),
             refused: None,
             unnamed: false,
@@ -450,16 +474,22 @@ impl World {
             5.0,
             venue_tickers::DEFAULT_MAX_QUOTE_VOLUME_BTC_MULTIPLE,
         );
-        Self {
+        let quorum = config.advisor_early_quorum;
+        let services = LoopServices {
             octobot: OctobotClient::new(&venue.uri(), None, 5.0)
                 .with_market_screen(&[], Some(venue_tickers.clone())),
             venue_tickers,
             venue_assets: VenueAssetClient::disabled(),
             venue_candles: VenueCandleClient::disabled(),
             refiner: RefinerClient::new("http://127.0.0.1:9", None, 1.0),
-            fuzzy_engine: FuzzyEngine::new(),
-            advisor: TradingAdvisor::new(service, 30.0, 60.0, config.advisor_early_quorum, 8),
-            decision_engine: DecisionEngine::new(config.fuzzy_weight),
+            fuzzy_engine: Arc::new(FuzzyEngine::new()),
+            advisor: TradingAdvisor::new(service.clone(), 30.0, 60.0, quorum, 8),
+            decision_engine: Arc::new(DecisionEngine::new(config.fuzzy_weight)),
+            market_data_lake: None,
+        };
+        Self {
+            gail: service,
+            services,
             script,
             venue,
             _advisors: advisors,
@@ -473,55 +503,87 @@ impl World {
         self.script.lock().unwrap()
     }
 
-    /// One cycle of the evaluation loop.
+    /// One cycle of the evaluation loop, with the second round if it names a
+    /// candidate.
     async fn evaluate(&self) {
+        let candidate = self.first_round().await;
+        self.second_rounds(candidate.into_iter().collect()).await;
+    }
+
+    /// An evaluation alone.
+    async fn first_round(&self) -> Option<second_round::Candidate> {
         let data_path = PathBuf::from(&self.config.data_path);
         run_single_evaluation(
             &self.config,
             &self.state,
             EvaluationServices {
-                octobot: &self.octobot,
-                venue_tickers: &self.venue_tickers,
-                venue_assets: &self.venue_assets,
-                venue_candles: &self.venue_candles,
-                refiner: &self.refiner,
-                fuzzy_engine: &self.fuzzy_engine,
-                advisor: &self.advisor,
-                decision_engine: &self.decision_engine,
-                market_data_lake: None,
+                services: self.services.borrowed(),
                 data_path: &data_path,
                 primary_advisory_task: &mut None,
             },
         )
-        .await;
+        .await
     }
 
     /// A finished review hands its choices to the loop.
     async fn finish_review(&self, kind: MaintenanceKind, decisions: Vec<TradeDecision>) {
+        let candidates = self.review_candidates(kind, decisions).await;
+        self.second_rounds(candidates).await;
+    }
+
+    async fn review_candidates(
+        &self,
+        kind: MaintenanceKind,
+        decisions: Vec<TradeDecision>,
+    ) -> Vec<second_round::Candidate> {
         complete_maintenance_review(
             Ok(MaintenanceReviewResult {
                 kind,
                 decisions,
-                model_fingerprint: self.advisor.qualification_fingerprint(),
+                model_fingerprint: self.services.advisor.qualification_fingerprint(),
             }),
             &self.config,
             &self.state,
-            self.services(),
+            self.services.borrowed(),
         )
-        .await;
+        .await
     }
 
-    fn services(&self) -> MaintenanceServices<'_> {
-        MaintenanceServices {
-            octobot: &self.octobot,
-            venue_tickers: &self.venue_tickers,
-            venue_assets: &self.venue_assets,
-            venue_candles: &self.venue_candles,
-            refiner: &self.refiner,
-            fuzzy_engine: &self.fuzzy_engine,
-            advisor: &self.advisor,
-            decision_engine: &self.decision_engine,
-            market_data_lake: None,
+    /// Start a second round about the first of `candidates`, as the loop does.
+    async fn start_second_round(
+        &self,
+        candidates: Vec<second_round::Candidate>,
+    ) -> second_round::SecondRounds {
+        let config = Arc::new(self.config.clone());
+        let mut rounds = second_round::SecondRounds::new();
+        for candidate in candidates {
+            rounds
+                .offer(candidate, &config, &self.state, &self.services)
+                .await;
+        }
+        rounds
+    }
+
+    /// Wait for the second answer and act on it.
+    async fn end_second_round(&self, rounds: &mut second_round::SecondRounds) {
+        let finished = rounds.wait_ready().await;
+        let services = self.services.borrowed();
+        let order = second_round::settle(finished, &self.config, &self.state, services).await;
+        let hook = self.script().when_decided.take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        if let Some(order) = order {
+            order
+                .place(services.octobot, &self.state, &self.config)
+                .await;
+        }
+    }
+
+    async fn second_rounds(&self, candidates: Vec<second_round::Candidate>) {
+        let mut rounds = self.start_second_round(candidates).await;
+        if rounds.is_pending() {
+            self.end_second_round(&mut rounds).await;
         }
     }
 
@@ -599,7 +661,8 @@ impl World {
 
     /// The orders the trend overlay wants now.
     async fn plan_trend(&self) -> Vec<TradeDecision> {
-        plan_portfolio_pruning_cycle(&self.config, &self.state, self.services(), false).await
+        plan_portfolio_pruning_cycle(&self.config, &self.state, self.services.borrowed(), false)
+            .await
     }
 
     /// Hand trend orders to the loop.
@@ -763,7 +826,7 @@ async fn a_round_without_news_still_orders() {
             .mount(&service)
             .await;
         let mut world = World::new(all(Answer::new("strong_buy", QUIET, 0.9, 0.2))).await;
-        world.refiner = RefinerClient::new(&service.uri(), None, 1.0);
+        world.services.refiner = RefinerClient::new(&service.uri(), None, 1.0);
         world.evaluate().await;
         assert_eq!(world.orders().await, ["buy QUIET/USDT"], "{status}");
         let requests = service.received_requests().await.unwrap();
@@ -825,7 +888,14 @@ async fn an_old_review_choice_is_ordered_only_after_a_fresh_round() {
     let world = World::new(all(Answer::new("strong_buy", QUIET, 0.9, 0.2))).await;
     // Chosen 16 minutes ago at another price: worthless as it is.
     let choice = review_choice(TradeAction::Buy, QUIET, 9.0, 961.0);
-    execute_if_warranted(&world.octobot, &choice, &world.state, &world.config, None).await;
+    execute_if_warranted(
+        &world.services.octobot,
+        &choice,
+        &world.state,
+        &world.config,
+        None,
+    )
+    .await;
     assert_eq!(world.orders().await, Vec::<String>::new());
     assert!(world.log().await.contains("advisory expired"));
 
@@ -843,7 +913,7 @@ async fn an_old_review_choice_is_ordered_only_after_a_fresh_round() {
     let path = order.path.as_ref().unwrap();
     assert!(
         path.decision_age_seconds < world.config.advisory_ttl_seconds,
-        "the age counts from the fresh round: {path:?}"
+        "the age counts from the second round: {path:?}"
     );
     assert!((order.entry_price - 10.0).abs() < 1e-9, "today's price");
 }
@@ -870,17 +940,17 @@ async fn a_choice_the_fresh_look_does_not_support_is_dropped_with_the_reason() {
         (
             "the advisors changed their mind",
             |script| script.answers = all(Answer::hold()),
-            "the fresh round says hold",
+            "the second round says hold",
         ),
         (
             "the advisors now want to sell it",
             |script| script.answers = all(Answer::new("strong_sell", QUIET, 0.9, 0.2)),
-            "the fresh round says",
+            "the second round says",
         ),
         (
             "the advisors now name another coin",
             |script| script.answers = all(Answer::new("strong_buy", TOP, 0.9, 0.2)),
-            "the fresh round says hold",
+            "the second round says hold",
         ),
         (
             "only one advisor still names it",
@@ -888,7 +958,7 @@ async fn a_choice_the_fresh_look_does_not_support_is_dropped_with_the_reason() {
                 let named = |target: &str| Answer::new("strong_buy", target, 0.9, 0.2);
                 script.answers = [named(QUIET), named(TOP), named(TOP)];
             },
-            "fresh",
+            "second",
         ),
         (
             "there is no price",
@@ -913,7 +983,7 @@ async fn a_choice_the_fresh_look_does_not_support_is_dropped_with_the_reason() {
         assert_eq!(world.orders().await, Vec::<String>::new(), "{case}");
         let log = world.log().await;
         assert!(
-            log.contains("Discovery choice Buy binance/QUIET/USDT dropped: ")
+            log.contains("Discovery choice buy binance/QUIET/USDT dropped: ")
                 && log.contains(reason),
             "{case}: {log}"
         );
@@ -960,16 +1030,14 @@ async fn a_confirmed_choice_still_respects_the_venue_minimum() {
         config.micro_trade_max_usd = 5.0;
     })
     .await;
-    world.octobot =
-        world
-            .octobot
-            .clone()
-            .with_venue_order_rules(venue_order_rules::VenueOrderRules::new(
-                false,
-                &HashMap::new(),
-                &HashMap::from([("binance".to_string(), 10.0)]),
-                1.0,
-            ));
+    world.services.octobot = world.services.octobot.clone().with_venue_order_rules(
+        venue_order_rules::VenueOrderRules::new(
+            false,
+            &HashMap::new(),
+            &HashMap::from([("binance".to_string(), 10.0)]),
+            1.0,
+        ),
+    );
     let choice = review_choice(TradeAction::Buy, QUIET, 10.0, 961.0);
     world
         .finish_review(MaintenanceKind::Discovery, vec![choice])
@@ -1004,7 +1072,7 @@ async fn pruning_sells_only_what_is_still_held() {
     );
 }
 
-/// The review's own minimum score applies to the fresh round as well.
+/// The review's own minimum score applies to the second round as well.
 #[tokio::test]
 async fn a_choice_whose_fresh_score_is_too_low_is_dropped() {
     let pruning = MaintenanceKind::Pruning {
@@ -1085,7 +1153,8 @@ async fn an_override_arriving_mid_review_waits_for_the_loop() {
     // While discovery scores its candidates ...
     arrive(&world);
     let planned =
-        plan_non_portfolio_discovery_cycle(&world.config, &world.state, world.services()).await;
+        plan_non_portfolio_discovery_cycle(&world.config, &world.state, world.services.borrowed())
+            .await;
     assert!(world.state.0.lock().await.pending_override.is_some());
     if let Some(choice) = &planned {
         assert!(!choice.override_applied);
@@ -1103,7 +1172,7 @@ async fn an_override_arriving_mid_review_waits_for_the_loop() {
     assert!(world.state.0.lock().await.pending_override.is_some());
     let log = world.log().await;
     assert!(
-        log.contains("stopped during the fresh round: an operator override is pending"),
+        log.contains("stopped during the second round: an operator override is pending"),
         "{log}"
     );
 
@@ -1146,9 +1215,14 @@ async fn nothing_older_than_its_limit_reaches_an_order() {
             .await;
             let mut decision = review_choice(TradeAction::Buy, QUIET, 10.0, advice_age);
             decision.market_fetched_at = Some(now_ts() - price_age);
-            let outcome =
-                execute_if_warranted(&world.octobot, &decision, &world.state, &world.config, None)
-                    .await;
+            let outcome = execute_if_warranted(
+                &world.services.octobot,
+                &decision,
+                &world.state,
+                &world.config,
+                None,
+            )
+            .await;
             let case = format!("live {live}, advice {advice_age} s, price {price_age} s");
             let log = world.log().await;
             match refusal {
@@ -1507,13 +1581,13 @@ async fn a_sale_keeps_its_quantity_when_the_price_moves() {
             assert_eq!(order["quantity"].as_f64(), Some(quantity), "{case}");
         }
     }
-    // The review of the holdings sells all of it. The price rises while it asks.
+    // A review sells all of a holding. The price rises after the second round.
     let world = World::with(all(Answer::new("strong_sell", QUIET, 0.9, 0.2)), |config| {
         config.portfolio_pruning_min_composite_score = 0.3
     })
     .await;
     world.set_portfolio(holding("QUIET", 2.0, 20.0));
-    world.when_asked(|script| {
+    world.when_decided(|script| {
         script.portfolio = holding("QUIET", 2.0, 22.0);
         script.prices.insert(QUIET, 11.0);
     });
@@ -1717,7 +1791,7 @@ async fn after_a_restart_the_first_order_waits_for_a_new_reading() {
     world.script().answers = all(Answer::new("strong_buy", TOP, 0.9, 0.2));
     world.script().failing = HashSet::from([REFRESH]);
     // Everything works again when the purchase is due: too late.
-    world.when_asked(|script| script.failing.clear());
+    world.when_decided(|script| script.failing.clear());
     world.evaluate().await;
     let log = world.log().await;
     assert_eq!(world.orders().await, ["buy QUIET/USDT"], "{log}");
@@ -1939,7 +2013,13 @@ impl World {
         script.page = page;
     }
 
-    /// The holdings change while the advisors are asked.
+    /// Something changes between the decision of the second round and its order.
+    fn when_decided(&self, change: impl FnOnce(&mut Script) + Send + 'static) {
+        let script = self.script.clone();
+        self.script().when_decided = Some(Box::new(move || change(&mut script.lock().unwrap())));
+    }
+
+    /// The holdings change while the advisors are first asked.
     fn when_asked(&self, change: impl FnOnce(&mut Script) + Send + 'static) {
         let script = self.script.clone();
         self.script().when_asked = Some(Box::new(move || change(&mut script.lock().unwrap())));
@@ -2230,10 +2310,10 @@ async fn the_trend_rule_counts_a_coin_without_a_value() {
     assert_eq!(world.orders().await, ["sell TOP/USDT"]);
 }
 
-/// The holdings fail when the cycle starts and can be read when it buys. The
-/// purchase is checked against what is there now.
+/// The holdings fail when the cycle starts and can be read after the first
+/// round. The purchase is planned on what is there then.
 #[tokio::test]
-async fn a_purchase_planned_without_holdings_is_checked_against_the_new_ones() {
+async fn a_coin_named_without_holdings_is_bought_by_the_new_ones() {
     for (live, limit) in [(true, 1), (true, 2), (false, 1), (false, 2)] {
         let world = World::with(wants(QUIET), |config| {
             unhurried(config);
@@ -2258,11 +2338,9 @@ async fn a_purchase_planned_without_holdings_is_checked_against_the_new_ones() {
         // No paper order either, unless the new holdings allow it.
         let counted = intents(&current) - before;
         assert_eq!(counted, u64::from(!live && allowed), "{case}: {log}");
-        assert_eq!(
-            log.contains("max open positions reached (1/1)"),
-            !allowed,
-            "{case}: {log}"
-        );
+        let refused =
+            "the second round says hold binance/QUIET/USDT: Max open positions reached (1/1)";
+        assert_eq!(log.contains(refused), !allowed, "{case}: {log}");
 
         // Every record of this cycle says what it rests on.
         let old = Some("old".to_string());
@@ -2279,7 +2357,7 @@ async fn a_purchase_planned_without_holdings_is_checked_against_the_new_ones() {
             &current.evidence.shadow_outcomes
         };
         let markouts: Vec<_> = ledger.observations.iter().map(|m| &m.holdings).collect();
-        assert_eq!(markouts, vec![&old; usize::from(allowed)], "{case}");
+        assert_eq!(markouts, vec![&None; usize::from(allowed)], "{case}");
         drop(current);
         let asked = world._advisors[0].received_requests().await.unwrap();
         assert!(asked.iter().any(|request| {
@@ -2289,28 +2367,38 @@ async fn a_purchase_planned_without_holdings_is_checked_against_the_new_ones() {
     }
 }
 
-/// The reverse: a good reading at the start and none at the purchase.
+/// The reverse: a good reading at the start and none for the second round, or
+/// none at the purchase.
 #[tokio::test]
-async fn nothing_is_bought_if_the_holdings_fail_at_the_purchase() {
-    let world = World::with(wants(QUIET), unhurried).await;
-    world.when_asked(|script| {
-        script.failing.insert(HOLDINGS);
-    });
-    world.evaluate().await;
-    let log = world.log().await;
-    assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
-    let current = world.state.0.lock().await;
-    assert!(current.status_snapshot(true).holdings.old);
-    assert_eq!(current.risk_gate.pending.back().unwrap().holdings, None);
+async fn nothing_is_bought_if_the_holdings_fail_later() {
+    for at_the_purchase in [false, true] {
+        let world = World::with(wants(QUIET), unhurried).await;
+        let fail = |script: &mut Script| {
+            script.failing.insert(HOLDINGS);
+        };
+        if at_the_purchase {
+            world.when_decided(fail);
+        } else {
+            world.when_asked(fail);
+        }
+        world.evaluate().await;
+        let log = world.log().await;
+        assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
+        let dropped = log.contains("choice buy binance/QUIET/USDT dropped: holdings unavailable");
+        assert_eq!(dropped, !at_the_purchase, "{log}");
+        let current = world.state.0.lock().await;
+        assert!(current.status_snapshot(true).holdings.old);
+        assert_eq!(current.risk_gate.pending.back().unwrap().holdings, None);
+    }
 }
 
-/// Something else was bought while the advisors were asked.
+/// Something else was bought since the second round decided.
 #[tokio::test]
 async fn a_purchase_respects_what_was_bought_meanwhile() {
     // The limit on positions, for advised and reviewed purchases.
     for review in [false, true] {
         let world = World::with(wants(QUIET), one_position).await;
-        world.when_asked(|script| script.portfolio = holding("TOP", 0.4, 40.0));
+        world.when_decided(|script| script.portfolio = holding("TOP", 0.4, 40.0));
         if review {
             world.review_buys(QUIET, 10.0).await;
         } else {
@@ -2322,20 +2410,30 @@ async fn a_purchase_respects_what_was_bought_meanwhile() {
     }
     // The same coin: a review buys only what is not held, with a value or not.
     for valued in [&["QUIET", "USDT"][..], &["USDT"]] {
-        let world = World::with(wants(QUIET), unhurried).await;
-        let (amounts, page) = on_a_page(&holding("QUIET", 4.0, 40.0), valued);
-        world.when_asked(move |script| {
-            script.portfolio = amounts;
-            script.page = page;
-        });
-        world.review_buys(QUIET, 10.0).await;
-        let log = world.log().await;
-        assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
-        assert!(log.contains("QUIET is held already"), "{log}");
+        for (decided, refused) in [
+            (true, "QUIET is held already"),
+            (false, "discovery may not buy it any more"),
+        ] {
+            let world = World::with(wants(QUIET), unhurried).await;
+            let (amounts, page) = on_a_page(&holding("QUIET", 4.0, 40.0), valued);
+            let buys = move |script: &mut Script| {
+                script.portfolio = amounts;
+                script.page = page;
+            };
+            if decided {
+                world.when_decided(buys);
+            } else {
+                world.when_asked(buys);
+            }
+            world.review_buys(QUIET, 10.0).await;
+            let log = world.log().await;
+            assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
+            assert!(log.contains(refused), "{log}");
+        }
     }
     // The advised purchase of a coin that is held already is allowed, as ever.
     let world = World::with(wants(QUIET), unhurried).await;
-    world.when_asked(|script| script.portfolio = holding("QUIET", 4.0, 40.0));
+    world.when_decided(|script| script.portfolio = holding("QUIET", 4.0, 40.0));
     world.evaluate().await;
     assert_eq!(world.orders().await, ["buy QUIET/USDT"]);
 }
@@ -2626,7 +2724,7 @@ async fn nothing_is_bought_on_a_venue_that_is_gone() {
         log.matches("USDT balance unavailable after portfolio refresh")
             .count()
     };
-    world.when_asked(|script| script.portfolio = book(&[FAR_CASH]));
+    world.when_decided(|script| script.portfolio = book(&[FAR_CASH]));
     world.evaluate().await;
     assert_eq!(refused().await, 1, "advised");
     world.review_buys(QUIET, 10.0).await;
@@ -2638,7 +2736,7 @@ async fn nothing_is_bought_on_a_venue_that_is_gone() {
 
     let world = World::with(wants(TOP), unhurried).await;
     world.set_portfolio(book(&[CASH, FAR_CASH, ("bitget", "TOP", 0.4, 40.0)]));
-    world.when_asked(|script| script.portfolio = book(&[CASH]));
+    world.when_decided(|script| script.portfolio = book(&[CASH]));
     world.evaluate().await;
     let log = world.log().await;
     assert_eq!(world.orders().await, Vec::<String>::new(), "{log}");
@@ -2770,8 +2868,13 @@ async fn nothing_is_bought_if_the_refresh_before_it_fails() {
                 let mut decision = review_choice(TradeAction::Buy, QUIET, 10.0, 0.0);
                 decision.sized_on_holding = Some(0.0);
                 let config = &world.config;
-                let outcome =
-                    execute_if_warranted(&world.octobot, &decision, &world.state, config, None);
+                let outcome = execute_if_warranted(
+                    &world.services.octobot,
+                    &decision,
+                    &world.state,
+                    config,
+                    None,
+                );
                 outcome.await;
             }
             _ => {
@@ -2783,10 +2886,10 @@ async fn nothing_is_bought_if_the_refresh_before_it_fails() {
         };
 
         let before = bought().await;
-        // The evaluation itself still had a good reading.
+        // Both rounds still had a good reading.
         let from_the_loop = ["advised", "on paper"].contains(&kind);
         if from_the_loop {
-            world.when_asked(|script| {
+            world.when_decided(|script| {
                 script.failing.insert(REFRESH);
             });
         } else {
@@ -2852,7 +2955,7 @@ async fn a_sale_goes_on_with_old_holdings_and_is_marked() {
             world.order_trend(planned).await;
         } else {
             world.script().answers = all(Answer::new("strong_sell", symbol, 0.9, 0.2));
-            world.when_asked(move |script| {
+            world.when_decided(move |script| {
                 if broken {
                     script.failing.insert(REFRESH);
                 }

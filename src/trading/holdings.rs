@@ -152,10 +152,13 @@ impl HoldingsGaps {
             lines.push("No current values: they use earlier prices or are missing.".to_string());
         }
         for (name, venue) in &self.missing_venues {
-            let mut coins: Vec<_> = held(&venue.currencies).map(|(asset, _)| asset).collect();
+            let mut coins: Vec<_> = held(&venue.currencies)
+                .map(|(asset, _)| advisor::plain_name(&asset))
+                .collect();
             coins.sort();
             lines.push(format!(
-                "Not listed below: the holdings on {name}, last read {}: {}",
+                "Not listed below: the holdings on {}, last read {}: {}",
+                advisor::plain_name(name),
                 utc(venue.read_at),
                 if coins.is_empty() {
                     "none".to_string()
@@ -166,7 +169,8 @@ impl HoldingsGaps {
         }
         for name in &self.unread_venues {
             lines.push(format!(
-                "Not listed below: the holdings on {name}, not known."
+                "Not listed below: the holdings on {}, not known.",
+                advisor::plain_name(name)
             ));
         }
         lines
