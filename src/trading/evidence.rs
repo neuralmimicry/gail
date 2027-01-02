@@ -141,7 +141,7 @@ impl RoundRecord {
 
     /// Whether the advisors said the same in both rounds. Unlike the decision,
     /// their own signal does not depend on a cooldown or on open positions.
-    fn same_advice(&self, other: &Self) -> bool {
+    pub(super) fn same_advice(&self, other: &Self) -> bool {
         let side = |round: &Self| trade_action_side(&signal_to_action(round.ai_signal));
         side(self) == side(other)
             && (side(self).is_none() || names_coin(&other.symbol, &self.symbol))
@@ -159,10 +159,13 @@ pub struct AdvisedTrade {
     /// Why the advisor gate stopped the first round, if it did.
     pub gate_reason: Option<String>,
     pub first_round: RoundRecord,
-    /// `None` if the advisors were not asked or did not answer a second time.
+    /// `None` if the advisors were not asked a second time, or not all of them
+    /// answered.
     pub second_round: Option<RoundRecord>,
     /// How the second round ended (`second_round::End`), once it has.
     pub result: Option<String>,
+    /// Why there was no order, or what came of it.
+    pub outcome: Option<String>,
 }
 
 /// Persisted evidence (`TradingState::evidence`).
@@ -206,6 +209,7 @@ impl EvidenceState {
         first: &RoundRecord,
         second: Option<&RoundRecord>,
         result: &str,
+        outcome: Option<&str>,
     ) {
         let open = self
             .advised_trades
@@ -215,6 +219,15 @@ impl EvidenceState {
         if let Some(trade) = open {
             trade.second_round = second.cloned();
             trade.result = Some(result.to_string());
+            trade.outcome = outcome.map(str::to_string);
+        }
+    }
+
+    /// What the execution did with a trade the second round supported.
+    pub fn note_outcome(&mut self, first: &RoundRecord, outcome: &str) {
+        let mut trades = self.advised_trades.iter_mut().rev();
+        if let Some(trade) = trades.find(|trade| trade.first_round == *first) {
+            trade.outcome = Some(outcome.to_string());
         }
     }
 
@@ -601,6 +614,7 @@ mod tests {
                 first_round: first(at),
                 second_round: None,
                 result: None,
+                outcome: None,
             });
         }
         let second = [
@@ -622,10 +636,11 @@ mod tests {
             (4.0, None, "timed_out"),
         ];
         for (at, said, result) in &second {
-            evidence.end_second_round(&first(*at), said.as_ref(), result);
+            evidence.end_second_round(&first(*at), said.as_ref(), result, Some("why"));
             let kept = &evidence.advised_trades[*at as usize - 1];
             assert_eq!(kept.second_round, *said);
             assert_eq!(kept.result.as_deref(), Some(*result));
+            assert_eq!(kept.outcome.as_deref(), Some("why"));
         }
         assert_eq!(evidence.advised_trades[4].result, None);
         // It is kept over a restart.

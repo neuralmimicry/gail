@@ -673,14 +673,14 @@ async fn run_evaluation_loop(
                 state.persist(&data_path).await;
                 break;
             }
-            finished = second_rounds.wait_ready() => LoopWake::SecondRound(finished),
+            finished = second_rounds.wait_ready() => LoopWake::SecondRound(Box::new(finished)),
             result = maintenance_review.wait_ready() => LoopWake::Review(result),
             Some(()) = evaluation_rx.recv() => LoopWake::Evaluation,
             _ = tick.tick() => LoopWake::Evaluation,
         };
         match wake {
             LoopWake::SecondRound(finished) => {
-                second_round::complete(finished, &config, &state, services.borrowed()).await;
+                second_round::complete(*finished, &config, &state, services.borrowed()).await;
                 state.persist(&data_path).await;
                 // A review that is due may have waited for this round.
                 if !state.0.lock().await.paused {
@@ -817,7 +817,7 @@ async fn run_evaluation_loop(
 /// What the evaluation loop does next.
 enum LoopWake {
     Evaluation,
-    SecondRound(second_round::Finished),
+    SecondRound(Box<second_round::Finished>),
     Review(Result<MaintenanceReviewResult, tokio::task::JoinError>),
 }
 
@@ -5246,6 +5246,20 @@ pub(crate) enum ExecutionOutcome {
     /// before OctoBot was called (`checked_by: "gail"`). The intent lease
     /// was released.
     RejectedBelowVenueMinimum(VenueMinimumRejection),
+}
+
+impl ExecutionOutcome {
+    /// For a record that outlives the log.
+    fn summary(&self) -> &'static str {
+        match self {
+            Self::NotExecuted => "stopped by a check right before the order; the log says which",
+            Self::Paper { .. } => "recorded on paper",
+            Self::Placed { .. } => "ordered",
+            Self::Uncertain => "sent, but it failed or its answer was lost",
+            Self::Held => "held back until the holdings show or allow it",
+            Self::RejectedBelowVenueMinimum(_) => "below the smallest order of the venue",
+        }
+    }
 }
 
 /// Paper-qualification state after one paper intent was observed.

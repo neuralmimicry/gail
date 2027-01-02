@@ -43,13 +43,12 @@ impl<T: Send + 'static> ReadOnlyReview<T> {
         result
     }
 
-    /// Stop the work and wait until it has stopped. Nothing it was about to do
-    /// happens afterwards, and a result that was ready is dropped.
-    pub(super) async fn cancel(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-            let _ = task.await;
-        }
+    /// Stop the work and wait until it has stopped: nothing it was about to do
+    /// happens afterwards. Returns a result that was ready already.
+    pub(super) async fn cancel(&mut self) -> Option<T> {
+        let task = self.task.take()?;
+        task.abort();
+        task.await.ok()
     }
 }
 
@@ -116,6 +115,21 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(completed, 42);
+        assert!(!worker.is_pending());
+    }
+
+    /// Work that is under way ends without a result; one that was ready is not
+    /// lost.
+    #[tokio::test]
+    async fn cancel_stops_the_work_and_returns_a_result_that_was_ready() {
+        let mut worker = ReadOnlyReview::new();
+        assert_eq!(worker.cancel().await, None);
+        worker.start(std::future::pending::<u8>());
+        tokio::task::yield_now().await;
+        assert_eq!(worker.cancel().await, None);
+        worker.start(async { 42 });
+        tokio::task::yield_now().await;
+        assert_eq!(worker.cancel().await, Some(42));
         assert!(!worker.is_pending());
     }
 

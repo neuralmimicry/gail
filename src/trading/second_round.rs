@@ -19,7 +19,9 @@
 //! There is at most one second round, and a due evaluation goes before it.
 //!
 //! What both rounds said is kept in `EvidenceState::advised_trades`, which
-//! shows how often the advisors want the same trade without the news.
+//! shows how often the advisors want the same trade without the news. Every
+//! complete second answer is kept, whatever became of the trade, or that share
+//! would be wrong.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -141,12 +143,15 @@ enum End {
     Supported,
     /// Supported, but stopped by the advisor gates: a record on paper.
     Gated,
+    /// The advisors say something else without the news.
     OtherAnswer,
     LowScore,
     NoAnswer,
     TooFewAnswers,
     TimedOut,
     NoCurrentData,
+    /// The coin may not be traded now, or the advisors say the same and Gail's
+    /// own rules make no order of it.
     NotAllowed,
     Stopped,
     EvaluationDue,
@@ -190,12 +195,12 @@ pub(super) struct Refusal {
     end: End,
     reason: String,
     /// What the second round comes to, if it got that far.
-    second: Option<RoundRecord>,
+    second: Option<Box<RoundRecord>>,
 }
 
 impl Refusal {
     fn after(mut self, decision: &TradeDecision) -> Self {
-        self.second = Some(RoundRecord::of(decision));
+        self.second = Some(Box::new(RoundRecord::of(decision)));
         self
     }
 }
@@ -205,6 +210,23 @@ pub(super) struct SecondAnswer {
     /// `None`: the quant strategy leads, and no advisor is asked.
     round: Option<advisor::AiConsensus>,
     at: f64,
+}
+
+impl SecondAnswer {
+    /// What the advisors say about the candidate's coin, as a hold: nothing is
+    /// decided from it yet. `None`: no advisor was asked.
+    fn undecided(&self, candidate: &Candidate) -> Option<Box<RoundRecord>> {
+        let named = |hint: &str| names_coin(hint, &candidate.first.symbol);
+        let (advice, _) = advisor::advice_for_coin(self.round.as_ref()?, named);
+        Some(Box::new(RoundRecord::of(&TradeDecision {
+            exchange: candidate.first.exchange.clone(),
+            symbol: candidate.first.symbol.clone(),
+            ai_signal: advice.signal,
+            ai_confidence: advice.confidence,
+            created_at: self.at,
+            ..TradeDecision::hold("")
+        })))
+    }
 }
 
 /// A second round that has ended, for the loop.
@@ -271,9 +293,10 @@ impl SecondRounds {
     /// An evaluation is due: it goes first, and the candidate lapses. Nothing
     /// of its round is still under way when this returns.
     pub(super) async fn lapse(&mut self, state: &SharedTradingState) {
-        self.worker.cancel().await;
+        let answer = self.worker.cancel().await.and_then(Result::ok);
         if let Some(candidate) = self.candidate.take() {
-            let due = End::EvaluationDue.because("an evaluation is due and goes first");
+            let mut due = End::EvaluationDue.because("an evaluation is due and goes first");
+            due.second = answer.and_then(|answer| answer.undecided(&candidate));
             refuse(state, &candidate, &due).await;
         }
     }
@@ -624,9 +647,9 @@ async fn own_regime_tags(state: &SharedTradingState) -> RegimeTags {
 
 /// An order the second round supports.
 pub(super) struct Supported {
+    candidate: Candidate,
     decision: TradeDecision,
     gate: GateRecord,
-    model_fingerprint: Option<String>,
 }
 
 impl Supported {
@@ -637,16 +660,19 @@ impl Supported {
         state: &SharedTradingState,
         config: &TradingConfig,
     ) {
-        let fingerprint = self.model_fingerprint.as_deref();
-        execute_with_gate_record(
+        let outcome = execute_with_gate_record(
             octobot,
             &self.decision,
             state,
             config,
-            fingerprint,
+            self.candidate.model_fingerprint.as_deref(),
             &self.gate,
         )
         .await;
+        if self.gate.blocked.is_none() {
+            let evidence = &mut state.0.lock().await.evidence;
+            evidence.note_outcome(&self.candidate.first, outcome.summary());
+        }
     }
 }
 
@@ -671,7 +697,8 @@ pub(super) async fn settle(
     services: MaintenanceServices<'_>,
 ) -> Option<Supported> {
     let Finished { candidate, answer } = finished;
-    let advisors_answered = matches!(&answer, Ok(answer) if answer.round.is_some());
+    let undecided = answer.as_ref().ok();
+    let undecided = undecided.and_then(|answer| answer.undecided(&candidate));
     let fingerprint = candidate.model_fingerprint.as_deref();
     let stopped = || async {
         let current = state.0.lock().await;
@@ -693,7 +720,13 @@ pub(super) async fn settle(
     let (decision, gate) = match decided {
         Ok(decided) => decided,
         Err(mut refusal) => {
-            refusal.second = refusal.second.filter(|_| advisors_answered);
+            refusal.second = undecided.map(|said| refusal.second.unwrap_or(said));
+            let second = refusal.second.as_deref();
+            if refusal.end == End::OtherAnswer
+                && second.is_some_and(|second| candidate.first.same_advice(second))
+            {
+                refusal.end = End::NotAllowed;
+            }
             refuse(state, &candidate, &refusal).await;
             return None;
         }
@@ -703,8 +736,9 @@ pub(super) async fn settle(
     } else {
         End::Supported
     };
-    let second = advisors_answered.then(|| RoundRecord::of(&decision));
-    close(state, &candidate, end, second.as_ref()).await;
+    let second = undecided.map(|_| RoundRecord::of(&decision));
+    let outcome = gate.blocked.as_deref();
+    close(state, &candidate, end, second.as_ref(), outcome).await;
     let verdict = match &gate.blocked {
         Some(reason) => format!("supports it, but it is only recorded: {reason}"),
         None => "supports it".to_string(),
@@ -730,15 +764,16 @@ pub(super) async fn settle(
         )
         .await;
     Some(Supported {
+        candidate,
         decision,
         gate,
-        model_fingerprint: candidate.model_fingerprint,
     })
 }
 
 /// The candidate is not ordered: one line with the reason, and a count.
 async fn refuse(state: &SharedTradingState, candidate: &Candidate, refusal: &Refusal) {
-    close(state, candidate, refusal.end, refusal.second.as_ref()).await;
+    let second = refusal.second.as_deref();
+    close(state, candidate, refusal.end, second, Some(&refusal.reason)).await;
     state
         .log_skip(
             "info",
@@ -775,10 +810,11 @@ async fn close(
     candidate: &Candidate,
     end: End,
     second: Option<&RoundRecord>,
+    outcome: Option<&str>,
 ) {
     ENDS[end as usize].fetch_add(1, Relaxed);
     let evidence = &mut state.0.lock().await.evidence;
-    evidence.end_second_round(&candidate.first, second, end.name());
+    evidence.end_second_round(&candidate.first, second, end.name(), outcome);
 }
 
 const SIDES: [&str; 2] = ["buy", "sell"];
@@ -805,6 +841,7 @@ pub(super) async fn note_advised(state: &SharedTradingState, candidate: &Candida
         first_round: candidate.first.clone(),
         second_round: None,
         result: None,
+        outcome: None,
     });
     current.log(
         "info",

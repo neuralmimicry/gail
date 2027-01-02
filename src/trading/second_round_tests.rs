@@ -143,15 +143,16 @@ fn on_paper(config: &mut TradingConfig) {
 /// whatever the first answer was, so nothing of that answer can be in it.
 #[tokio::test]
 async fn the_second_question_holds_nothing_of_the_first_answer_or_the_news() {
+    // Numbers that stand nowhere else in a question.
     let answers = [
-        Answer::new("strong_buy", QUIET, 0.9, 0.2),
+        Answer::new("strong_buy", QUIET, 0.9173, 0.2139),
         Answer {
             reasoning: PLANTED,
-            ..Answer::new("strong_buy", QUIET, 0.97, 0.13)
+            ..Answer::new("strong_buy", QUIET, 0.9641, 0.1327)
         },
         Answer {
             reasoning: PLANTED,
-            ..Answer::new("strong_sell", QUIET, 0.91, 0.17)
+            ..Answer::new("strong_sell", QUIET, 0.9086, 0.1759)
         },
     ];
     let mut second_questions = Vec::new();
@@ -318,6 +319,12 @@ async fn an_order_needs_the_same_trade_from_a_full_second_round() {
                 let same = usize::from(matches!(end, "supported" | "gated"));
                 let other = usize::from(end == "other_answer");
                 assert_eq!(kept.second_round.is_some(), same + other == 1, "{case}");
+                let outcome = kept.outcome.as_deref().unwrap_or_default();
+                match (end, live) {
+                    ("supported", true) => assert_eq!(outcome, "ordered", "{case}"),
+                    ("supported", false) => assert_eq!(outcome, "recorded on paper", "{case}"),
+                    _ => assert!(!outcome.is_empty(), "{case}"),
+                }
                 let status = world.state.0.lock().await.evidence.status_json();
                 let shown = &status["second_rounds"];
                 assert_eq!(shown["trades_named"], 1, "{case}");
@@ -346,6 +353,82 @@ async fn a_gate_that_stopped_the_first_round_still_counts() {
     assert_eq!(world.records().await, (0, 1), "{log}");
 }
 
+/// The advisors say the same again, and something else stops the order. Their
+/// answer is kept with the reason and counts as the same advice; without it
+/// the news would seem to change the advice more, or less, than it does.
+#[tokio::test]
+async fn a_second_answer_is_kept_whatever_stops_the_order() {
+    let cases = [
+        ("positions", "not_allowed", "Max open positions reached"),
+        ("cooldown", "not_allowed", "Cooldown"),
+        ("edge", "not_allowed", "Expected net edge"),
+        ("trend", "not_allowed", "regime overlay"),
+        ("price", "no_current_data", "no current price"),
+        ("pause", "stopped", "stopped during the second round"),
+        ("smallest order", "supported", "below the smallest order"),
+        ("an evaluation", "evaluation_due", "an evaluation is due"),
+    ];
+    for (stop, end, reason) in cases {
+        let mut world = World::with(wants(QUIET), |config| {
+            trend_overlay(config);
+            config.min_trade_interval_seconds = 3_600;
+        })
+        .await;
+        let candidate = world.first_round().await;
+        assert!(candidate.is_some(), "{stop}: {}", world.log().await);
+        let mut rounds = world
+            .start_second_round(candidate.into_iter().collect())
+            .await;
+        if stop == "an evaluation" {
+            until(&world, "the second question", async || {
+                world.questions(2).await.len() == 2
+            })
+            .await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            rounds.lapse(&world.state).await;
+        } else {
+            let finished = rounds.wait_ready().await;
+            match stop {
+                "positions" => world.config.max_open_positions = 0,
+                "cooldown" => world.state.0.lock().await.last_trade_at = Some(now_ts()),
+                "edge" => world.config.minimum_net_edge_bps = 1e6,
+                "trend" => world.set_trend("QUIET", false).await,
+                "price" => {
+                    world.script().prices.remove(QUIET);
+                }
+                "pause" => world.state.0.lock().await.paused = true,
+                _ => {
+                    let mut floors = world.config.clone();
+                    floors.venue_order_rules_enabled = false;
+                    floors
+                        .venue_min_order_cost_usd
+                        .insert("binance".to_string(), 1e6);
+                    let rules = venue_order_rules::VenueOrderRules::from_config(&floors);
+                    let octobot = world.services.octobot.clone();
+                    world.services.octobot = octobot.with_venue_order_rules(rules);
+                }
+            }
+            let services = world.services.borrowed();
+            second_round::complete(finished, &world.config, &world.state, services).await;
+        }
+        let log = world.log().await;
+        assert!(world.orders().await.is_empty(), "{stop}: {log}");
+        assert_eq!(world.end().await, end, "{stop}: {log}");
+        let kept = world.advised().await;
+        assert_eq!(kept.result.as_deref(), Some(end), "{stop}");
+        let outcome = kept.outcome.unwrap_or_default();
+        assert!(outcome.contains(reason), "{stop}: {outcome}");
+        let said = kept.second_round.unwrap_or_else(|| panic!("{stop}: {log}"));
+        assert!(said.ai_signal > 0.5 && said.symbol == QUIET, "{stop}");
+        let status = world.state.0.lock().await.evidence.status_json();
+        let shown = &status["second_rounds"];
+        assert_eq!(shown["same_advice_without_news"], 1, "{stop}: {log}");
+        assert_eq!(shown["other_advice_without_news"], 0, "{stop}: {log}");
+        let current = world.state.0.lock().await;
+        assert!(current.outcome_ledger.observations.is_empty(), "{stop}");
+    }
+}
+
 /// The age of the advice counts from the second answer, also while the loop is
 /// busy with something else.
 #[tokio::test]
@@ -366,6 +449,11 @@ async fn an_answer_that_waited_too_long_is_not_used() {
         let log = world.log().await;
         assert_eq!(world.orders().await.len(), usize::from(ordered), "{log}");
         assert_eq!(log.contains("advisory expired"), !ordered, "{log}");
+        let kept = world.advised().await;
+        let stopped = "stopped by a check right before the order; the log says which";
+        let outcome = if ordered { "ordered" } else { stopped };
+        assert_eq!(kept.outcome.as_deref(), Some(outcome));
+        assert!(kept.second_round.is_some());
     }
 }
 
@@ -647,12 +735,10 @@ async fn until(world: &World, what: &str, done: impl AsyncFn() -> bool) {
     panic!("{what} did not happen: {}", world.log().await);
 }
 
-/// The real loop: while the advisors are silent about its candidate it sells
-/// what the trend rule wants to sell. The next evaluation goes before the
-/// candidate, and the one after a full second round orders.
-#[tokio::test]
-async fn the_loop_sells_by_the_trend_while_the_advisors_are_silent() {
-    let world = World::with(wants(QUIET), |config| {
+/// A world for the real loop: evaluations only when asked for, except the one
+/// at its start.
+async fn world_of_the_loop() -> World {
+    let mut world = World::with(wants(QUIET), |config| {
         trend_overlay(config);
         config.evaluation_interval_seconds = 86_400;
         config.token_discovery_enabled = false;
@@ -661,23 +747,24 @@ async fn the_loop_sells_by_the_trend_while_the_advisors_are_silent() {
         config.market_datalake_enabled = false;
         config.market_sampler_interval_seconds = 0;
         config.venue_asset_metadata_endpoints = HashMap::new();
+        config.refiner_base_url = "http://127.0.0.1:9".to_string();
     })
     .await;
-    mount_daily_closes(&world.venue).await;
-    world.script().portfolio = holding("TOP", 0.4, 40.0);
-    world.next(say(Answer::new("strong_buy", QUIET, 0.9, 0.2)));
-    world.next(silence());
-
-    let mut config = world.config.clone();
-    config.venue_ticker_endpoints =
+    world.config.venue_ticker_endpoints =
         HashMap::from(["binance", "bitget"].map(|name| (name.to_string(), world.venue.uri())));
-    config.refiner_base_url = "http://127.0.0.1:9".to_string();
-    qualify_fixture_for_live(&world.state, &config).await;
-    let (_shutdown, shutdown_rx) = watch::channel(());
+    world.script().portfolio = holding("TOP", 0.4, 40.0);
+    world
+}
+
+/// Start the real loop. It evaluates once, and again for each message sent; it
+/// ends when the second part is dropped.
+async fn start_the_loop(world: &World) -> (mpsc::Sender<()>, watch::Sender<()>) {
+    qualify_fixture_for_live(&world.state, &world.config).await;
+    let (shutdown, shutdown_rx) = watch::channel(());
     let (evaluate, evaluation_rx) = mpsc::channel(1);
     let (backtest_requests, backtest_rx) = backtest_worker::BacktestRequests::channel();
-    let running = tokio::spawn(run_evaluation_loop(
-        Arc::new(config),
+    tokio::spawn(run_evaluation_loop(
+        Arc::new(world.config.clone()),
         world.state.clone(),
         world.gail.clone(),
         shutdown_rx,
@@ -685,6 +772,20 @@ async fn the_loop_sells_by_the_trend_while_the_advisors_are_silent() {
         backtest_requests,
         backtest_rx,
     ));
+    (evaluate, shutdown)
+}
+
+/// The real loop: while the advisors are silent about its candidate it sells
+/// what the trend rule wants to sell. The next evaluation goes before the
+/// candidate, and the one after a full second round orders.
+#[tokio::test]
+async fn the_loop_sells_by_the_trend_while_the_advisors_are_silent() {
+    let world = world_of_the_loop().await;
+    mount_daily_closes(&world.venue).await;
+    world.set_trend("TOP", false).await;
+    world.next(say(Answer::new("strong_buy", QUIET, 0.9, 0.2)));
+    world.next(silence());
+    let (evaluate, _running) = start_the_loop(&world).await;
 
     until(&world, "the trend sale", async || {
         world.orders().await == ["sell TOP/USDT"]
@@ -699,10 +800,49 @@ async fn the_loop_sells_by_the_trend_while_the_advisors_are_silent() {
         world.orders().await == ["sell TOP/USDT", "buy QUIET/USDT"]
     })
     .await;
-    running.abort();
     let log = world.log().await;
     let lapsed = log.find("dropped: an evaluation is due and goes first");
     let supported = log.find("the second round supports it");
     assert!(lapsed.is_some() && lapsed < supported, "{log}");
     assert_eq!(world.questions(0).await.len(), 4, "{log}");
+}
+
+/// The trend turns only after the loop has looked for the orders of the trend
+/// rule. The sale is not lost: it goes out with the next evaluation, although
+/// the advisors are silent about that one's candidate too.
+#[tokio::test]
+async fn a_trend_that_turns_after_the_look_sells_with_the_next_evaluation() {
+    let world = world_of_the_loop().await;
+    for _ in 0..2 {
+        world.next(say(Answer::new("strong_buy", QUIET, 0.9, 0.2)));
+        world.next(silence());
+    }
+    let (evaluate, _running) = start_the_loop(&world).await;
+
+    // The last thing an evaluation logs before it looks.
+    until(&world, "the first evaluation", async || {
+        let log = world.log().await;
+        log.contains("TRADING_EVIDENCE_REFRESHED") && world.questions(0).await.len() == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    world.set_trend("TOP", false).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let log = world.log().await;
+    assert!(world.orders().await.is_empty(), "{log}");
+    assert!(world.end().await.is_empty(), "{log}");
+
+    evaluate.send(()).await.unwrap();
+    until(&world, "the trend sale", async || {
+        world.orders().await == ["sell TOP/USDT"]
+    })
+    .await;
+    let log = world.log().await;
+    assert_eq!(world.end().await, "evaluation_due", "{log}");
+    assert_eq!(log.matches("the advisors are asked again").count(), 2);
+    until(&world, "the second silent question", async || {
+        world.questions(0).await.len() == 4
+    })
+    .await;
+    assert_eq!(world.orders().await, ["sell TOP/USDT"]);
 }

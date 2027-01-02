@@ -56,8 +56,13 @@ review that needs the advisors starts while a second round runs.
 `gail_trading_second_rounds_total{result}` and
 `gail_trading_advised_trades_total{side,trend}`; the second one counts what the
 trend rule says about each named coin. The last 500 named trades are kept with
-both answers, and `evidence.second_rounds` in `/v1/trading/status` shows how
-often the advisors said the same without the news. Only named trades are asked
+both answers and with what became of the trade (`outcome`): the reason there was
+no order, or what the execution did. Every complete second answer is kept, also
+when a limit, the trend rule, a missing price or the next evaluation stopped the
+order. If the advisors say the same and Gail's own rules make no order of it, the
+result is `not_allowed`, not `other_answer`. `evidence.second_rounds` in
+`/v1/trading/status` shows how often the advisors said the same without the
+news; an incomplete answer is not in that number. Only named trades are asked
 about twice, and prices and the model's own variation also differ between the
 rounds, so that number is an upper limit for the effect of the news, not the
 effect itself. In the request ledger, `advisory_round` is `first` or
